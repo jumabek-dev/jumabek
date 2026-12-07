@@ -2,14 +2,17 @@ use chrono::Local;
 use jumabek_sdk::{SkillError, SkillOutput};
 
 use crate::configs::Config;
-use crate::core::agents::{AgentEntry, AgentRegistry, State as AgentState};
+use crate::core::agents::{AgentEntry, AgentRegistry, Kind as AgentKind, State as AgentState};
 use crate::core::context::ContextBuilder;
-use crate::core::intelligence::{Level, Reason, Standing};
+use crate::core::events::{EventKind, EventLog};
+use crate::core::intelligence::{Level, Standing};
 use crate::core::jobs::{JobStore, NewJob, Schedule, State};
 use crate::core::languages::Language;
 use crate::core::llm::{LlmClient, RequestTarget};
+use crate::core::mailbox::{self, MailKind, Mailbox, NewMail};
 use crate::core::planner;
 use crate::core::profile;
+use crate::core::roles;
 use crate::core::safety;
 use crate::core::scheduler::Notifier;
 use crate::core::self_improvement::{Chunk, Outcome, Progress, SelfImprovement};
@@ -17,11 +20,14 @@ use crate::core::task::{
     ActionType, AgentResponse, Constraints, Grant, InterfaceMode, Origin, SystemInfo, TaskObject,
     TaskObjectSkill, TaskObjectSkillMethod,
 };
+use crate::core::work_mode::{self, WorkMode};
 use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
 use crate::memory::{Memory, NewMessage, Role};
 use crate::skill_layer::SkillRegistry;
 use crate::skill_layer::rpc_client::SkillRpcClient;
+pub use control::Seen;
+use control::{Flow, STOPPED, kind_of, run_stoppably};
 use jumabek_sdk::SkillModule;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -29,8 +35,6 @@ use tokio::sync::RwLock;
 const INDEXED_CONTENT_LIMIT: usize = 2_000;
 
 const SKILL_METHOD_BUDGET: usize = 2_000;
-
-const REPORTS_KEPT: usize = 20;
 
 const THREAD_MESSAGES: u32 = 60;
 
@@ -51,7 +55,7 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 17] = [
+pub const CAPABILITIES: [&str; 23] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
@@ -60,6 +64,13 @@ pub const CAPABILITIES: [&str; 17] = [
     "Forget",
     "RequestInboxKey",
     "SpawnAgent",
+    "MessageAgent",
+    "AgentStatus",
+    "StopAgent",
+    "PauseAgent",
+    "ResumeAgent",
+    "AttachContext",
+    "NotifyParent",
     "PostToBoard",
     "AskAgent",
     "RequestGrant",
@@ -67,7 +78,6 @@ pub const CAPABILITIES: [&str; 17] = [
     "ScheduleJob",
     "ManageJobs",
     "GenerateChunk",
-    "Switch",
     "RespondToUser",
 ];
 
@@ -75,7 +85,9 @@ const MAX_DEPTH: u32 = 2;
 
 const CIRCLING_REPEATS: usize = 3;
 
-const CIRCLING_FALLBACK_PERCENT: u32 = 85;
+const CIRCLING_NOTE: &str = "\n[CIRCLING] you have sent the same thing several turns in a row and \
+     it is not getting you anywhere. Try something different, or finish with what you have and \
+     say what is missing.";
 
 const STALL_FINGERPRINT: &str = "__stall__";
 
@@ -144,7 +156,10 @@ fn within_budget(registry: &SkillRegistry) -> std::collections::HashSet<String> 
     chosen
 }
 
-fn model_for(config: &Config, level: Level) -> String {
+fn model_for(config: &Config, level: Level, role_model: Option<&str>) -> String {
+    if let Some(own) = role_model {
+        return own.to_string();
+    }
     let named = config.llm.intelligence.model(level);
     if named.is_empty() {
         config.llm.model.clone()
@@ -162,7 +177,7 @@ fn context_limit_for(config: &Config, level: Level) -> u32 {
         .unwrap_or(config.llm.context_token_limit)
 }
 
-fn target_for(config: &Config, level: Level) -> RequestTarget {
+fn target_for(config: &Config, level: Level, role_model: Option<&str>) -> RequestTarget {
     let overrides = config.llm.intelligence.endpoint(level);
 
     let base_uri = overrides
@@ -182,7 +197,7 @@ fn target_for(config: &Config, level: Level) -> RequestTarget {
 
     RequestTarget {
         protocol,
-        model: model_for(config, level),
+        model: model_for(config, level, role_model),
         endpoint: crate::core::llm::chat_endpoint(base_uri, protocol),
         api_key: config.api_key_for(level).to_string(),
         reasoning_effort: reasoning_effort.trim().to_string(),
@@ -201,37 +216,19 @@ pub struct Agent {
     llm: RwLock<LlmClient>,
     context: RwLock<ContextBuilder>,
     mode: RwLock<InterfaceMode>,
-    intelligence: RwLock<Standing>,
-    refund_iteration: RwLock<bool>,
+    work_mode: RwLock<WorkMode>,
     session_id: String,
     agents: Arc<AgentRegistry>,
     me: std::sync::OnceLock<std::sync::Weak<Agent>>,
     notifier: std::sync::RwLock<Arc<dyn Notifier>>,
-    reports: RwLock<Vec<Letter>>,
+    mailbox: Mailbox,
+    events: EventLog,
+    urgent: tokio::sync::Notify,
+    root_turn: tokio::sync::Mutex<()>,
     board: crate::core::board::Board,
-    discussions: RwLock<std::collections::HashMap<String, u32>>,
     memberships: RwLock<std::collections::HashMap<String, String>>,
     project: RwLock<Option<String>>,
     waiting: crate::core::asking::Waiting,
-}
-
-#[derive(Debug, Clone)]
-pub struct Letter {
-    pub to: String,
-    pub text: String,
-    pub narrow: Option<Grant>,
-    pub widen: Option<Grant>,
-}
-
-impl Letter {
-    fn plain(to: &str, text: String) -> Letter {
-        Letter {
-            to: to.to_string(),
-            text,
-            narrow: None,
-            widen: None,
-        }
-    }
 }
 
 enum StepOutcome {
@@ -252,8 +249,10 @@ impl Agent {
             ContextBuilder::new(config.system_prompt.clone(), config.llm.context_token_limit);
         let jobs = JobStore::open(&config.db_path())?;
         let board = crate::core::board::Board::open(&config.db_path())?;
-        let starting = config.llm.intelligence.starting_level();
-        let starting_model = model_for(&config, starting);
+        let agents = AgentRegistry::persistent(&config.db_path())?;
+        let mailbox = Mailbox::open(&config.db_path())?;
+        let events = EventLog::open(&config.db_path())?;
+        let work_mode = config.agent.mode;
 
         let agent = Arc::new(Agent {
             config: RwLock::new(config),
@@ -265,21 +264,16 @@ impl Agent {
             llm: RwLock::new(llm),
             context: RwLock::new(context),
             mode: RwLock::new(mode),
-            intelligence: RwLock::new(Standing {
-                level: starting,
-                model: starting_model,
-                changed_from: None,
-                why: None,
-                reason: None,
-            }),
-            refund_iteration: RwLock::new(false),
+            work_mode: RwLock::new(work_mode),
             session_id: uuid::Uuid::new_v4().to_string(),
-            agents: Arc::new(AgentRegistry::new()),
+            agents: Arc::new(agents),
             me: std::sync::OnceLock::new(),
             notifier: std::sync::RwLock::new(Arc::new(crate::core::scheduler::PlainNotifier)),
-            reports: RwLock::new(Vec::new()),
+            mailbox,
+            events,
+            urgent: tokio::sync::Notify::new(),
+            root_turn: tokio::sync::Mutex::new(()),
             board,
-            discussions: RwLock::new(std::collections::HashMap::new()),
             memberships: RwLock::new(std::collections::HashMap::new()),
             project: RwLock::new(None),
             waiting: crate::core::asking::Waiting::new(),
@@ -307,20 +301,6 @@ impl Agent {
         self.me.get().and_then(std::sync::Weak::upgrade)
     }
 
-    async fn leave_report(&self, for_agent: &str, text: String) {
-        self.post_letter(Letter::plain(for_agent, text)).await;
-    }
-
-    async fn post_letter(&self, letter: Letter) {
-        let mut waiting = self.reports.write().await;
-        queue_report(&mut waiting, letter);
-    }
-
-    async fn take_reports(&self, for_agent: &str) -> Vec<Letter> {
-        let mut waiting = self.reports.write().await;
-        drain_reports(&mut waiting, for_agent)
-    }
-
     fn notifier_handle(&self) -> Arc<dyn Notifier> {
         match self.notifier.read() {
             Ok(current) => Arc::clone(&current),
@@ -335,11 +315,12 @@ impl Agent {
         {
             let current = self.config.read().await;
 
-            if current.agent.max_iterations != fresh.agent.max_iterations {
+            if current.agent.mode != fresh.agent.mode {
                 changed.push(format!(
-                    "max_iterations {} -> {}",
-                    current.agent.max_iterations, fresh.agent.max_iterations
+                    "mode {} -> {}",
+                    current.agent.mode, fresh.agent.mode
                 ));
+                *self.work_mode.write().await = fresh.agent.mode;
             }
             if current.agent.max_fix_iterations != fresh.agent.max_fix_iterations {
                 changed.push(format!(
@@ -436,104 +417,14 @@ impl Agent {
         restarted
     }
 
-    pub async fn levels_enabled(&self) -> bool {
-        self.config.read().await.llm.intelligence.enabled()
-    }
-
-    pub async fn level(&self) -> Level {
-        self.intelligence.read().await.level
-    }
-
-    async fn move_to(&self, level: Level, reason: Reason) -> bool {
-        if !self.levels_enabled().await {
-            return false;
-        }
-
-        let mut standing = self.intelligence.write().await;
-        if standing.level == level {
-            return false;
-        }
-
-        if level < standing.level && !reason.may_go_down() {
-            return false;
-        }
-
-        let from = standing.level;
-        standing.changed_from = Some(from);
-        standing.why = Some(reason.explain().to_string());
-        standing.reason = Some(reason);
-        standing.level = level;
-        standing.model = model_for(&*self.config.read().await, level);
-        drop(standing);
-
-        if reason.refunds_the_iteration() {
-            *self.refund_iteration.write().await = true;
-        }
-
-        true
-    }
-
-    async fn escalate(&self, ui: &mut dyn UserInterface, reason: Reason) -> JumabekResult<()> {
-        let target = reason.escalation_from(self.level().await);
-
-        if self.move_to(target, reason).await {
-            let standing = self.intelligence.read().await;
-            ui.show_status(&format!(
-                "intelligence {} · {}",
-                standing.model,
-                reason.explain()
-            ))
-            .await?;
-        }
-
-        Ok(())
-    }
-
-    async fn reset_level(&self, task: &TaskObject) {
-        if !self.levels_enabled().await {
-            return;
-        }
-
-        let unattended = task.grant.is_some() || task.origin.is_some();
-        let wanted = if unattended {
-            Level::Low
-        } else {
-            self.config.read().await.llm.intelligence.starting_level()
-        };
-
-        let reason = if unattended {
-            Reason::NobodyWatching
-        } else {
-            Reason::TaskFinished
-        };
-
-        self.move_to(wanted, reason).await;
-        let mut standing = self.intelligence.write().await;
-        standing.changed_from = None;
-        standing.why = None;
-        standing.reason = None;
-        drop(standing);
-        *self.refund_iteration.write().await = false;
-    }
-
-    async fn standing_for_task(&self) -> Option<Standing> {
-        if !self.levels_enabled().await {
-            return None;
-        }
-
-        let mut standing = self.intelligence.write().await;
-        let snapshot = standing.clone();
-        standing.changed_from = None;
-        standing.why = None;
-        standing.reason = None;
-        Some(snapshot)
-    }
-
-    async fn current_model(&self) -> Option<String> {
-        if !self.levels_enabled().await {
-            return None;
-        }
-        Some(self.intelligence.read().await.model.clone())
+    /// The role `task` works as. A task nobody gave a role acts as a doer.
+    async fn role_of(&self, task: &TaskObject) -> roles::Role {
+        let config = self.config.read().await;
+        task.role
+            .as_deref()
+            .and_then(|name| roles::resolve(&config, name))
+            .or_else(|| roles::resolve(&config, roles::DOER))
+            .expect("the doer is built in")
     }
 
     pub async fn inbox_grants(
@@ -544,6 +435,14 @@ impl Agent {
 
     pub async fn set_mode(&self, mode: InterfaceMode) {
         *self.mode.write().await = mode;
+    }
+
+    pub async fn work_mode(&self) -> WorkMode {
+        *self.work_mode.read().await
+    }
+
+    pub async fn set_work_mode(&self, mode: WorkMode) {
+        *self.work_mode.write().await = mode;
     }
 
     pub fn memory(&self) -> &Memory {
@@ -565,9 +464,13 @@ impl Agent {
         origin: Origin,
     ) -> JumabekResult<String> {
         let mut detached = crate::core::scheduler::detached_ui();
-        let mut job_task = self.new_task(&uuid::Uuid::new_v4().to_string(), task).await;
-        job_task.agent_id = format!("inbox:{}", origin.source);
+        let notes = self.notes_block(&thread_key(&origin)).await;
+        let mut job_task = self
+            .new_task(&uuid::Uuid::new_v4().to_string(), format!("{task}{notes}"))
+            .await;
+        job_task.agent_id = format!("{}:{}", thread_key(&origin), uuid::Uuid::new_v4());
         job_task.parent_task_id = Some(thread_key(&origin));
+        job_task.role = Some(roles::for_unattended(&grant).to_string());
         job_task.grant = Some(grant);
         job_task.origin = Some(origin);
         Ok(self.run(&mut detached, job_task).await?.text)
@@ -580,13 +483,20 @@ impl Agent {
         grant: Grant,
         job_id: i64,
     ) -> JumabekResult<String> {
-        let mut job_task = self.new_task(&uuid::Uuid::new_v4().to_string(), task).await;
-        job_task.agent_id = format!("job:{}", job_id);
+        let notes = self.notes_block(&format!("job:{}", job_id)).await;
+        let mut job_task = self
+            .new_task(&uuid::Uuid::new_v4().to_string(), format!("{task}{notes}"))
+            .await;
+        job_task.agent_id = format!("job:{}:{}", job_id, uuid::Uuid::new_v4());
+        job_task.role = Some(roles::for_unattended(&grant).to_string());
         job_task.grant = Some(grant);
         Ok(self.run(ui, job_task).await?.text)
     }
 
     pub async fn handle(&self, ui: &mut dyn UserInterface, request: String) -> JumabekResult<()> {
+        // The root does one thing at a time: a turn the user starts and a turn
+        // an urgent note starts wait for each other rather than running together.
+        let _turn = self.root_turn.lock().await;
         let task_id = uuid::Uuid::new_v4().to_string();
         let task = self.new_task(&task_id, request).await;
         self.run(ui, task).await.map(|_| ())
@@ -598,42 +508,109 @@ impl Agent {
         task: TaskObject,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JumabekResult<Ended>> + Send + 'a>>
     {
+        self.run_as(ui, task, AgentState::Running)
+    }
+
+    /// `starting` is `Paused` for an agent that was held when the program last
+    /// stopped: it picks up held.
+    fn run_as<'a>(
+        &'a self,
+        ui: &'a mut dyn UserInterface,
+        task: TaskObject,
+        starting: AgentState,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JumabekResult<Ended>> + Send + 'a>>
+    {
         let caller = task.agent_id.clone();
         let parent = crate::skill_layer::current_caller();
-        Box::pin(crate::skill_layer::CALLER.scope(caller, self.watched(ui, task, parent)))
+        Box::pin(crate::skill_layer::CALLER.scope(caller, async move {
+            let handle = self.register_task(&task, parent, starting).await;
+            self.watched(ui, task, handle).await
+        }))
+    }
+
+    /// For an agent that was written down before it started running, so that
+    /// whoever started it can address it from the moment it exists.
+    fn run_registered<'a>(
+        &'a self,
+        ui: &'a mut dyn UserInterface,
+        task: TaskObject,
+        handle: crate::core::agents::Handle,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JumabekResult<Ended>> + Send + 'a>>
+    {
+        let caller = task.agent_id.clone();
+        Box::pin(crate::skill_layer::CALLER.scope(caller, self.watched(ui, task, handle)))
+    }
+
+    async fn register_task(
+        &self,
+        task: &TaskObject,
+        parent: Option<String>,
+        starting: AgentState,
+    ) -> crate::core::agents::Handle {
+        let kind = kind_of(task);
+
+        // A job or an inbox run belongs to the process rather than to whoever
+        // happened to be talking when it started, and reports to the root.
+        let parent = match kind {
+            AgentKind::Main => None,
+            AgentKind::Job | AgentKind::Inbox => Some(self.session_id.clone()),
+            AgentKind::Sub => parent,
+        };
+
+        self.agents
+            .register(
+                AgentEntry::new(&task.agent_id, &task.message)
+                    .of_kind(kind)
+                    .under(parent, task.depth)
+                    .working_on(&task.task_id, serde_json::to_string(task).ok())
+                    .starting_as(starting)
+                    .belonging(
+                        task.group.as_ref().map(|group| group.id.clone()),
+                        task.role.clone(),
+                    ),
+            )
+            .await
     }
 
     async fn watched(
         &self,
         ui: &mut dyn UserInterface,
         task: TaskObject,
-        parent: Option<String>,
+        handle: crate::core::agents::Handle,
     ) -> JumabekResult<Ended> {
         let agent_id = task.agent_id.clone();
+        let kind = kind_of(&task);
 
-        self.agents
-            .register(
-                AgentEntry::new(&agent_id, &task.message)
-                    .under(parent, task.depth)
-                    .belonging(
-                        task.group.as_ref().map(|group| group.id.clone()),
-                        task.role.clone(),
-                    )
-                    .allowed(task.constraints.max_iterations),
-            )
+        self.note(
+            &agent_id,
+            EventKind::Status,
+            &format!("started · {}", first_line(&task.message)),
+        )
+        .await;
+
+        let outcome = crate::core::control::CANCEL
+            .scope(handle.cancel.clone(), self.run_loop(ui, task))
             .await;
 
-        let outcome = self.run_loop(ui, task).await;
-
-        self.agents
-            .finished(
-                &agent_id,
-                match &outcome {
-                    Ok(ended) if ended.finished => AgentState::Finished,
-                    _ => AgentState::Failed,
-                },
-            )
-            .await;
+        let stopped = handle.cancel.is_cancelled();
+        let state = match &outcome {
+            _ if kind == AgentKind::Main => AgentState::Waiting,
+            _ if stopped => AgentState::Stopped,
+            Ok(ended) if ended.finished => AgentState::Finished,
+            _ => AgentState::Failed,
+        };
+        self.agents.finished(&agent_id, state).await;
+        self.note(
+            &agent_id,
+            EventKind::Status,
+            match (&outcome, stopped) {
+                (_, true) => "stopped",
+                (Ok(ended), _) if ended.finished => "finished",
+                (Ok(_), _) => "gave up",
+                (Err(_), _) => "failed",
+            },
+        )
+        .await;
 
         outcome
     }
@@ -647,18 +624,21 @@ impl Agent {
         ui: &mut dyn UserInterface,
         mut task: TaskObject,
     ) -> JumabekResult<Ended> {
-        let step = self.config.read().await.agent.max_iterations;
-        let mut budget = step;
         let mut last_message = String::new();
         let mut recent_calls: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
 
-        if task.depth == 0 {
-            self.reset_level(&task).await;
-        }
+        let cancel = self
+            .agents
+            .handle(&task.agent_id)
+            .map(|handle| handle.cancel);
 
         loop {
-            task.intelligence = self.standing_for_task().await;
+            if let Flow::Stop = self.checkpoint(&task).await {
+                return Ok(Ended::stopped(STOPPED.to_string()));
+            }
+
+            task.mode = self.work_mode().await;
             self.agents.iteration(&task.agent_id, task.iteration).await;
             self.agents.doing(&task.agent_id, "thinking").await;
 
@@ -668,21 +648,23 @@ impl Agent {
                 task.group = self.group_view(&id).await;
             }
 
-            let delivered = self.take_reports(&task.agent_id).await;
-            if !delivered.is_empty() {
-                apply_letters(&mut task, &delivered);
-                let text = delivered.iter().map(|l| l.text.clone()).collect();
-                task.system_response = Some(join_reports(task.system_response.take(), text));
-            }
+            self.intake(&mut task).await;
 
-            if let Some(stop) = self.spend_group_iteration(&mut task).await {
-                ui.show_status(&stop).await?;
-                return Ok(Ended::stopped(stop));
-            }
+            self.count_group_iteration(&task).await;
 
             let history = self.history_for(&task).await?;
             let profile = self.profile_block(&task).await;
-            let level = self.level().await;
+            let role = self.role_of(&task).await;
+            let level = role.level;
+            let target = target_for(&*self.config.read().await, level, role.model.as_deref());
+            task.intelligence = if self.config.read().await.llm.intelligence.enabled() {
+                Some(Standing {
+                    level,
+                    model: target.model.clone(),
+                })
+            } else {
+                None
+            };
             let (context, token_limit) = {
                 let config = self.config.read().await;
                 let limit = context_limit_for(&config, level);
@@ -705,14 +687,23 @@ impl Agent {
             }
 
             let drawn_live = ui.streams() && task.depth == 0;
-            let reply = self
-                .ask_until_readable(ui, &built.messages, drawn_live)
-                .await?;
+            let reply = tokio::select! {
+                reply = self.ask_until_readable(ui, &built.messages, &target, drawn_live) => reply?,
+                _ = async {
+                    match &cancel {
+                        Some(cancel) => cancel.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return Ok(Ended::stopped(STOPPED.to_string())),
+            };
             self.log_turn(&task, &reply.response, &reply.raw_content)
                 .await?;
+            if !reply.response.message.trim().is_empty() {
+                self.note(&task.agent_id, EventKind::Llm, &reply.response.message)
+                    .await;
+            }
 
             if let Some(counted) = reply.usage {
-                let target = target_for(&*self.config.read().await, level);
                 if let Err(e) = self
                     .memory
                     .log_usage(
@@ -766,46 +757,23 @@ impl Agent {
                     }
                     return Ok(Ended::stopped(reason));
                 }
-                StepOutcome::Continue(system_response) => {
-                    let mut escalated = false;
-
+                StepOutcome::Continue(mut system_response) => {
                     if let Some(fingerprint) = execute_fingerprint(&reply.response) {
                         recent_calls.push_back(fingerprint);
                         if recent_calls.len() > CIRCLING_REPEATS {
                             recent_calls.pop_front();
                         }
                         if is_circling(&recent_calls) {
-                            self.escalate(ui, Reason::Circling).await?;
                             recent_calls.clear();
-                            escalated = true;
+                            // With no iteration budget to run out, the only thing
+                            // that can break a loop is the model being told it is in one.
+                            system_response.push_str(CIRCLING_NOTE);
                         }
                     } else {
                         recent_calls.clear();
                     }
 
-                    if !escalated
-                        && task.iteration * 100 >= budget * CIRCLING_FALLBACK_PERCENT
-                        && task.iteration + 1 < budget
-                    {
-                        self.escalate(ui, Reason::Circling).await?;
-                    }
-
-                    if std::mem::take(&mut *self.refund_iteration.write().await) {
-                        task.system_response = Some(system_response);
-                        continue;
-                    }
-
                     task.iteration += 1;
-                    if task.iteration >= budget {
-                        if !self.ask_for_more_iterations(ui, &task, budget).await? {
-                            return Ok(Ended::stopped(format!(
-                                "stopped at {} iterations without finishing",
-                                budget
-                            )));
-                        }
-                        budget += step;
-                        task.constraints.max_iterations = budget;
-                    }
                     task.system_response = Some(system_response);
                 }
             }
@@ -823,9 +791,9 @@ impl Agent {
                 .await;
         }
 
-        let history = self.memory.current_session().await?;
-
         if reads_the_whole_session(task) {
+            let history = self.memory.session_without_agents().await?;
+
             let carried = self
                 .memory
                 .previous_session_tail(self.config.read().await.agent.carry_over_messages)
@@ -840,7 +808,10 @@ impl Agent {
             return Ok(all);
         }
 
-        Ok(own_messages(history, &task.task_id))
+        Ok(own_messages(
+            self.memory.task_messages(&task.task_id).await?,
+            &task.task_id,
+        ))
     }
 
     async fn profile_block(&self, task: &TaskObject) -> crate::core::context::Profile {
@@ -873,47 +844,6 @@ impl Agent {
             stable,
             volatile: profile::fetched_block(&fetched),
         }
-    }
-
-    async fn ask_for_more_iterations(
-        &self,
-        ui: &mut dyn UserInterface,
-        task: &TaskObject,
-        used: u32,
-    ) -> JumabekResult<bool> {
-        if task.grant.is_some() {
-            return Ok(false);
-        }
-
-        let carry_on = ui
-            .ask_permission(
-                "keep going",
-                &format!(
-                    "{} iterations have been used and the task is not finished. \
-                     Allowing this grants {} more.",
-                    used,
-                    self.config.read().await.agent.max_iterations
-                ),
-                "low",
-            )
-            .await?;
-
-        let note = if carry_on {
-            format!("user granted more iterations past {}", used)
-        } else {
-            format!("user stopped the task at {} iterations", used)
-        };
-
-        self.memory
-            .log(NewMessage::new(Role::System, &note).task(&task.task_id))
-            .await?;
-
-        if !carry_on {
-            ui.show_status(&format!("stopped at {} iterations", used))
-                .await?;
-        }
-
-        Ok(carry_on)
     }
 
     /// Runs one request, painting the answer as it arrives when the interface
@@ -969,6 +899,7 @@ impl Agent {
         &self,
         ui: &mut dyn UserInterface,
         messages: &[crate::core::task::LlmMessage],
+        target: &RequestTarget,
         live: bool,
     ) -> JumabekResult<crate::core::llm::LlmReply> {
         let mut attempt = 0;
@@ -982,14 +913,10 @@ impl Agent {
                 ));
             }
 
-            let target = target_for(&*self.config.read().await, self.level().await);
-            match self.ask_once(ui, &sent, &target, live).await {
+            match self.ask_once(ui, &sent, target, live).await {
                 Ok(reply) => return Ok(reply),
                 Err(JumabekError::ParseError(detail)) if attempt < PARSE_RETRIES => {
                     attempt += 1;
-                    if attempt >= PARSE_RETRIES {
-                        self.escalate(ui, Reason::UnreadableAnswer).await?;
-                    }
                     ui.show_status(&format!(
                         "unreadable answer, asking again ({}/{}): {}",
                         attempt,
@@ -1004,10 +931,7 @@ impl Agent {
     }
 
     async fn new_task(&self, task_id: &str, request: String) -> TaskObject {
-        let (max_iterations, max_fix_iterations) = {
-            let config = self.config.read().await;
-            (config.agent.max_iterations, config.agent.max_fix_iterations)
-        };
+        let max_fix_iterations = self.config.read().await.agent.max_fix_iterations;
 
         TaskObject {
             task_id: task_id.to_string(),
@@ -1018,19 +942,17 @@ impl Agent {
             system_response: None,
             skills: self.skill_descriptions().await,
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-            constraints: Constraints {
-                max_iterations,
-                max_fix_iterations,
-            },
+            constraints: Constraints { max_fix_iterations },
             iteration: 0,
             fix_iteration: 0,
             depth: 0,
-            role: None,
+            role: Some(roles::ORCHESTRATOR.to_string()),
             group: None,
             grant: None,
             origin: None,
             intelligence: None,
             interface_mode: *self.mode.read().await,
+            mode: self.work_mode().await,
         }
     }
 
@@ -1047,6 +969,7 @@ impl Agent {
         child.agent_id = uuid::Uuid::new_v4().to_string();
         child.parent_task_id = Some(parent.task_id.clone());
         child.depth = parent.depth + 1;
+        child.mode = parent.mode;
 
         child.grant = match self.role_grant(role).await {
             Some(from_role) => Some(match &parent.grant {
@@ -1056,9 +979,11 @@ impl Agent {
             None => parent.grant.clone(),
         };
 
-        if !role.trim().is_empty() {
-            child.role = Some(role.trim().to_string());
-        }
+        child.role = Some(if role.trim().is_empty() {
+            roles::DOER.to_string()
+        } else {
+            role.trim().to_string()
+        });
 
         if let Some(id) = group_id {
             self.join_group(&child.agent_id, &id).await;
@@ -1068,52 +993,16 @@ impl Agent {
         child
     }
 
-    async fn spend_group_iteration(&self, task: &mut TaskObject) -> Option<String> {
-        let id = task.group.as_ref()?.id.clone();
-
-        let group = match self.board.spend(&id).await {
-            Ok(Some(group)) => group,
-            Ok(None) => return None,
-            Err(e) => {
-                self.tell(format!("  x board · {}", e));
-                return None;
-            }
+    /// Counts a turn against the group, for the panel. A group is never stopped
+    /// for taking too many of them.
+    async fn count_group_iteration(&self, task: &TaskObject) {
+        let Some(group) = &task.group else {
+            return;
         };
 
-        if let Some(view) = task.group.as_mut() {
-            view.iterations_left = group.left();
+        if let Err(e) = self.board.spend(&group.id).await {
+            self.tell(format!("  x board · {}", e));
         }
-
-        if !group.exhausted() {
-            return None;
-        }
-
-        let first = self.board.close_group(&id).await.unwrap_or(false);
-        self.leave_group(&task.agent_id).await;
-        task.group = None;
-
-        if first {
-            let _ = self
-                .board
-                .post(
-                    &id,
-                    &task.agent_id,
-                    crate::core::board::EVERYONE,
-                    crate::core::board::Kind::Decision,
-                    &format!(
-                        "the group ran out of its shared {} iterations and was stopped",
-                        group.budget
-                    ),
-                )
-                .await;
-        }
-
-        Some(format!(
-            "the group working on '{}' used all {} of its shared iterations and was stopped. \
-             Whatever is on the board is what it got.",
-            first_line(&group.goal),
-            group.budget
-        ))
     }
 
     async fn use_board(
@@ -1204,77 +1093,36 @@ impl Agent {
             );
         };
 
-        let pair = discussion_key(&group.id, &task.agent_id, &target.agent_id);
-        let allowed = self.config.read().await.agent.discussion_turns;
-        let spent = {
-            let mut talking = self.discussions.write().await;
-            let count = talking.entry(pair).or_insert(0);
-            *count += 1;
-            *count
-        };
-
-        if spent > allowed {
-            let _ = self
-                .board
-                .post(
-                    &group.id,
-                    &task.agent_id,
-                    crate::core::board::EVERYONE,
-                    crate::core::board::Kind::Decision,
-                    &format!(
-                        "the exchange with {} was closed after {} turns without agreement;                          it goes to whoever spawned us",
-                        short_id(&target.agent_id),
-                        allowed
-                    ),
-                )
-                .await;
-
-            if let Some(parent) = &target.parent_id {
-                self.leave_report(
-                    parent,
+        let sent = self
+            .deliver(
+                NewMail::new(
+                    target.agent_id.clone(),
+                    mailbox::SYSTEM,
+                    MailKind::Notify,
                     format!(
-                        "[GROUP] {} and {} talked past each other for {} turns and were stopped.                          The disagreement is yours to settle; their board has the record.",
+                        "[FROM {}{}] {}\nAnswer with AskAgent to '{}' if it needs an answer, and \
+                         put anything the group should keep on the board.",
                         short_id(&task.agent_id),
-                        short_id(&target.agent_id),
-                        allowed
+                        match &task.role {
+                            Some(role) => format!(" the {}", role),
+                            None => String::new(),
+                        },
+                        message.trim(),
+                        task.agent_id
                     ),
                 )
-                .await;
-            }
-
-            return format!(
-                "[ASK REFUSED] you and {} have used all {} turns of this exchange. It is closed, \
-                 a decision is on the board and it has gone up to whoever spawned you. Work with \
-                 what you have.",
-                short_id(&target.agent_id),
-                allowed
-            );
+                .narrowing(task.grant.clone())
+                .confined(control::is_confined(task)),
+            )
+            .await;
+        if let Err(why) = sent {
+            return why;
         }
 
-        self.post_letter(Letter {
-            to: target.agent_id.clone(),
-            text: format!(
-                "[FROM {}{}] {}\nAnswer with AskAgent to '{}' if it needs an answer, and put \
-                 anything the group should keep on the board.",
-                short_id(&task.agent_id),
-                match &task.role {
-                    Some(role) => format!(" the {}", role),
-                    None => String::new(),
-                },
-                message.trim(),
-                task.agent_id
-            ),
-            narrow: task.grant.clone(),
-            widen: None,
-        })
-        .await;
-
         format!(
-            "[ASK] sent to {}. Its answer reaches you on a later turn; {} of {} turns of this \
-             exchange are left. It works under your rights as well as its own while it answers.",
-            short_id(&target.agent_id),
-            allowed.saturating_sub(spent),
-            allowed
+            "[ASK] sent to {}. Its answer reaches you on a later turn. It works under your \
+             rights as well as its own while it answers.",
+            short_id(&target.agent_id)
         )
     }
 
@@ -1323,6 +1171,7 @@ impl Agent {
                      until you do.\n  id: {}",
                     tag, said, id
                 ),
+                control::is_confined(task),
             )
             .await;
         }
@@ -1441,6 +1290,7 @@ impl Agent {
                             wanted.describe(),
                             why
                         ),
+                        control::is_confined(task),
                     )
                     .await;
                 }
@@ -1466,20 +1316,22 @@ impl Agent {
         }
 
         {
-            let allowed = ui
-                .ask_permission(
-                    &format!("widen its own rights to {}", wanted.describe()),
-                    why,
-                    "high",
-                )
-                .await?;
+            let auto = task.mode.grants_permission_requests();
+            let allowed = auto
+                || ui
+                    .ask_permission(
+                        &format!("widen its own rights to {}", wanted.describe()),
+                        why,
+                        "high",
+                    )
+                    .await?;
 
             self.audit(
                 &task.agent_id,
                 wanted,
                 why,
                 if allowed { "granted" } else { "refused" },
-                "user",
+                if auto { "user (auto mode)" } else { "user" },
             )
             .await;
 
@@ -1496,13 +1348,17 @@ impl Agent {
     }
 
     async fn widen_grant(&self, task: &TaskObject, wanted: &Grant, said: &str) {
-        self.post_letter(Letter {
-            to: task.agent_id.clone(),
-            text: format!("[RIGHTS] {} {}", said, wanted.describe()),
-            narrow: None,
-            widen: Some(wanted.clone()),
-        })
-        .await;
+        let _ = self
+            .deliver(
+                NewMail::new(
+                    task.agent_id.clone(),
+                    mailbox::SYSTEM,
+                    MailKind::Notify,
+                    format!("[RIGHTS] {} {}", said, wanted.describe()),
+                )
+                .widening(wanted.clone()),
+            )
+            .await;
     }
 
     async fn audit(&self, who: &str, wanted: &Grant, why: &str, verdict: &str, by: &str) {
@@ -1517,23 +1373,17 @@ impl Agent {
 
     async fn parent_of(&self, agent_id: &str) -> Option<String> {
         self.agents
-            .snapshot()
+            .get(agent_id)
             .await
-            .into_iter()
-            .find(|entry| entry.agent_id == agent_id)
             .and_then(|entry| entry.parent_id)
     }
 
     async fn role_exists(&self, name: &str) -> bool {
-        self.config.read().await.roles.contains_key(name)
+        roles::resolve(&*self.config.read().await, name).is_some()
     }
 
     async fn role_names(&self) -> String {
-        let config = self.config.read().await;
-        if config.roles.is_empty() {
-            return "none are configured".to_string();
-        }
-        config.roles.keys().cloned().collect::<Vec<_>>().join(", ")
+        roles::names(&*self.config.read().await).join(", ")
     }
 
     async fn role_grant(&self, name: &str) -> Option<Grant> {
@@ -1541,19 +1391,15 @@ impl Agent {
         if name.is_empty() {
             return None;
         }
-        self.config.read().await.roles.get(name).map(|r| r.grant())
+        roles::resolve(&*self.config.read().await, name)?.grant
     }
 
     async fn role_prompt(&self, name: Option<&String>) -> String {
         let Some(name) = name else {
             return String::new();
         };
-        self.config
-            .read()
-            .await
-            .roles
-            .get(name)
-            .map(|role| role.prompt.clone())
+        roles::resolve(&*self.config.read().await, name)
+            .map(|role| role.prompt)
             .unwrap_or_default()
     }
 
@@ -1562,13 +1408,8 @@ impl Agent {
             return Some(group.id.clone());
         }
 
-        let budget = self.config.read().await.agent.group_iteration_budget;
-        if budget == 0 {
-            return None;
-        }
-
         let id = format!("g-{}", &task.task_id[..task.task_id.len().min(8)]);
-        if let Err(e) = self.board.open_group(&id, &task.message, budget).await {
+        if let Err(e) = self.board.open_group(&id, &task.message).await {
             self.tell(format!("  x board · could not open a group: {}", e));
             return None;
         }
@@ -1588,17 +1429,11 @@ impl Agent {
         self.memberships.read().await.get(agent_id).cloned()
     }
 
-    async fn leave_group(&self, agent_id: &str) {
-        self.memberships.write().await.remove(agent_id);
-    }
-
     async fn group_view(&self, id: &str) -> Option<crate::core::task::GroupView> {
         let group = self.board.group(id).await.ok().flatten()?;
-        let left = group.left();
         Some(crate::core::task::GroupView {
             id: group.id,
             goal: group.goal,
-            iterations_left: left,
             members: self
                 .agents
                 .snapshot()
@@ -1637,6 +1472,7 @@ impl Agent {
                                 method: m.method,
                                 description: m.description,
                                 args_description: m.args_description,
+                                read_only: m.read_only,
                             })
                             .collect()
                     } else {
@@ -1668,11 +1504,6 @@ impl Agent {
         let task_json = serde_json::to_string(task)
             .map_err(|e| JumabekError::ParseError(format!("cannot encode task object: {}", e)))?;
         let level = task.intelligence.as_ref().map(|s| s.level.id().to_string());
-        let change = task
-            .intelligence
-            .as_ref()
-            .and_then(|s| s.reason)
-            .map(|r| r.id().to_string());
 
         self.memory
             .log(
@@ -1689,7 +1520,6 @@ impl Agent {
                     .task(&task.task_id)
                     .parent(task.parent_task_id.clone())
                     .level(level)
-                    .level_change(change)
                     .raw(raw_content.to_string()),
             )
             .await?;
@@ -1711,14 +1541,30 @@ impl Agent {
         }
 
         let mut results: Vec<String> = Vec::new();
+        let mut recorded = 0;
 
         for stage in &plan.stages {
+            // The step before this one has finished: whatever it produced is
+            // written down, and this is a place where the agent can be stopped,
+            // held, or asked how it is doing.
+            for result in &results[recorded..] {
+                self.note(&task.agent_id, EventKind::Result, result).await;
+            }
+            recorded = results.len();
+
+            if let Flow::Stop = self.checkpoint(task).await {
+                return Ok(StepOutcome::Aborted(STOPPED.to_string()));
+            }
+
             // A refusal is a result, not the end of the task. An agent told it
             // may not do something can finish with what it has and say so; one
             // whose task is killed loses everything it did up to that point.
             let mut refused = false;
             for action in stage_actions(stage) {
                 if let Some(refusal) = refuse_outside_grant(task, action) {
+                    results.push(refusal);
+                    refused = true;
+                } else if let Some(refusal) = self.refuse_by_mode(task, action).await {
                     results.push(refusal);
                     refused = true;
                 }
@@ -1729,16 +1575,52 @@ impl Agent {
             }
 
             for action in stage_actions(stage) {
-                if let ActionType::ExecuteModule {
+                let ActionType::ExecuteModule {
                     module,
                     method,
                     args,
                     ..
                 } = action
-                    && let Some(outcome) = self.check_safety(ui, task, module, method, args).await?
-                {
+                else {
+                    continue;
+                };
+
+                let flagged = safety::classify(args);
+
+                // Only manual mode ever puts a safety match to somebody. Every other
+                // mode has decided ahead of time that nobody is asked, and a match
+                // is not something to talk past.
+                if task.mode.refuses_safety_matches() {
+                    if let Some(verdict) = flagged {
+                        results.push(format!(
+                            "[REFUSED] a safety rule stops this ({}) and in {} mode that is \
+                             final: nobody is asked. It was not run: {}",
+                            verdict.reason, task.mode, args
+                        ));
+                        refused = true;
+                    }
+                    continue;
+                }
+
+                if let Some(outcome) = self.check_safety(ui, task, module, method, args).await? {
                     return Ok(outcome);
                 }
+
+                if flagged.is_none()
+                    && task.mode.confirms_every_command()
+                    && !nobody_to_ask(task)
+                    && !self.confirm_command(ui, task, module, method, args).await?
+                {
+                    results.push(format!(
+                        "[PERMISSION ERROR] the user did not allow {}::{}. It was not run.",
+                        module, method
+                    ));
+                    refused = true;
+                }
+            }
+
+            if refused {
+                continue;
             }
 
             if let planner::Stage::Parallel(list) = stage {
@@ -1749,6 +1631,13 @@ impl Agent {
                     )
                     .await;
 
+                self.note(
+                    &task.agent_id,
+                    EventKind::Action,
+                    &format!("{} steps at once", stage_actions(stage).len()),
+                )
+                .await;
+
                 match self.run_parallel(ui, task, list).await? {
                     Ok(mut batch) => results.append(&mut batch),
                     Err(outcome) => return Ok(outcome),
@@ -1758,6 +1647,8 @@ impl Agent {
 
             let action = stage_actions(stage)[0];
             self.agents.doing(&task.agent_id, &action.label()).await;
+            self.note(&task.agent_id, EventKind::Action, &action.label())
+                .await;
 
             match action {
                 ActionType::RespondToUser => {}
@@ -1782,7 +1673,7 @@ impl Agent {
                         continue;
                     };
 
-                    match skill.execute(method, args).await {
+                    match run_stoppably(skill.execute(method, args)).await {
                         Ok(output) => {
                             let text = render_output(output);
                             self.memory
@@ -1812,6 +1703,20 @@ impl Agent {
                     description,
                     risk_level,
                 } => {
+                    if task.mode.grants_permission_requests() {
+                        self.memory
+                            .log(
+                                NewMessage::new(
+                                    Role::System,
+                                    format!("permission granted automatically for '{}'", action),
+                                )
+                                .task(&task.task_id),
+                            )
+                            .await?;
+                        results.push(format!("[PERMISSION] granted: {} (auto mode)", action));
+                        continue;
+                    }
+
                     self.agents.waiting(&task.agent_id, true).await;
 
                     let allowed = if nobody_to_ask(task) {
@@ -1988,10 +1893,9 @@ impl Agent {
 
                         match self.board.entries(&group.id).await {
                             Ok(entries) => results.push(format!(
-                                "[BOARD] group {} · {} · {} shared iterations left · with {}\n{}",
+                                "[BOARD] group {} · {} · with {}\n{}",
                                 group.id,
                                 first_line(&group.goal),
-                                group.iterations_left,
                                 if group.members.is_empty() {
                                     "nobody yet".to_string()
                                 } else {
@@ -2161,11 +2065,42 @@ impl Agent {
                     let wanted = role.trim();
                     if !wanted.is_empty() && !self.role_exists(wanted).await {
                         results.push(format!(
-                            "[SUBAGENT ERROR] there is no role called '{}'. Known roles: {}.                              Spawn without a role to get a plain copy of yourself.",
+                            "[SUBAGENT ERROR] there is no role called '{}'. Known roles: {}. \
+                             Spawn without a role to get a doer.",
                             wanted,
                             self.role_names().await
                         ));
                         continue;
+                    }
+
+                    if wanted == roles::ORCHESTRATOR {
+                        results.push(
+                            "[SUBAGENT ERROR] the orchestrator is the root agent, and there is \
+                             only one. Pick reader, thinker, doer or builder."
+                                .to_string(),
+                        );
+                        continue;
+                    }
+
+                    // Only the orchestrator hands out work wider than its own
+                    // limits; anybody else would be escaping them by proxy.
+                    let mine = self.role_of(task).await;
+                    if mine.name != roles::ORCHESTRATOR {
+                        let asked = if wanted.is_empty() {
+                            roles::DOER
+                        } else {
+                            wanted
+                        };
+                        let theirs = roles::resolve(&*self.config.read().await, asked);
+                        if theirs.is_some_and(|theirs| !theirs.powers.within(mine.powers)) {
+                            results.push(format!(
+                                "[ROLE {}] you may not hand work to a {}: it could do what you \
+                                 may not. Report what needs doing instead.",
+                                mine.name.to_uppercase(),
+                                asked
+                            ));
+                            continue;
+                        }
                     }
 
                     let group_id = self.group_for(task).await;
@@ -2177,43 +2112,27 @@ impl Agent {
                             &task.agent_id,
                             format!(
                                 "[GROUP] you opened group {} for this work. Everything you spawn \
-                                 from here shares it, along with one board and one pot of \
-                                 iterations. RequestData source 'board' reads it.",
+                                 from here shares it, along with one board. RequestData \
+                                 source 'board' reads it.",
                                 id
                             ),
+                            false,
                         )
                         .await;
                     }
                     let child = self
                         .new_child_task(task, subtask, wanted, group_id.clone())
                         .await;
-                    let child_id = child.agent_id.clone();
-                    let shown_id = child_id.clone();
-                    let parent_task = task.task_id.clone();
+                    let shown_id = child.agent_id.clone();
                     let errand = first_line(subtask);
-                    let errand_for_child = errand.clone();
 
-                    let caller = task.agent_id.clone();
-                    let caller_for_report = caller.clone();
-                    tokio::spawn(crate::skill_layer::CALLER.scope(caller, async move {
-                        let mut detached =
-                            crate::core::scheduler::subagent_ui(me.notifier_handle(), &child_id);
-                        let started = std::time::Instant::now();
-                        let outcome = me.run(&mut detached, child).await;
-                        let report = child_report(&errand_for_child, started.elapsed(), &outcome);
-
-                        me.tell(format!("  · {}", first_line(&report)));
-                        me.leave_report(&caller_for_report, format!("[SUBAGENT] {}", report))
-                            .await;
-
-                        if let Err(e) = me
-                            .memory
-                            .log(NewMessage::new(Role::System, &report).task(&parent_task))
-                            .await
-                        {
-                            me.tell(format!("  x subagent · its report was not kept: {}", e));
-                        }
-                    }));
+                    me.launch(
+                        child,
+                        task.agent_id.clone(),
+                        errand.clone(),
+                        AgentState::Running,
+                    )
+                    .await;
 
                     results.push(format!(
                         "[SUBAGENT] {}{} is now working on '{}' on its own. Do not wait for it — \
@@ -2237,6 +2156,34 @@ impl Agent {
                     ));
                 }
 
+                ActionType::MessageAgent { agent_id, text } => {
+                    results.push(self.message_agent(task, agent_id, text).await);
+                }
+
+                ActionType::AgentStatus { agent_id } => {
+                    results.push(self.agent_status(task, agent_id).await);
+                }
+
+                ActionType::StopAgent { agent_id } => {
+                    results.push(self.control_agent(task, agent_id, MailKind::Stop).await);
+                }
+
+                ActionType::PauseAgent { agent_id } => {
+                    results.push(self.control_agent(task, agent_id, MailKind::Pause).await);
+                }
+
+                ActionType::ResumeAgent { agent_id } => {
+                    results.push(self.control_agent(task, agent_id, MailKind::Resume).await);
+                }
+
+                ActionType::AttachContext { target, text } => {
+                    results.push(self.attach_context(task, target, text).await);
+                }
+
+                ActionType::NotifyParent { priority, text } => {
+                    results.push(self.notify_parent(task, priority, text).await);
+                }
+
                 ActionType::PostToBoard {
                     kind,
                     to,
@@ -2258,6 +2205,14 @@ impl Agent {
                     why,
                 } => {
                     let named = id.trim();
+                    if control::unattended() {
+                        results.push(format!(
+                            "[DECIDE REFUSED] #{} waits for the user: this turn began on its \
+                             own and nobody is here to answer for them.",
+                            named
+                        ));
+                        continue;
+                    }
                     let reply = if answer.trim().is_empty() {
                         crate::core::asking::Reply::Allowed(*allow)
                     } else {
@@ -2312,80 +2267,6 @@ impl Agent {
                     results.push(self.expand_grant(ui, task, &wanted, why, *critical).await?);
                 }
 
-                ActionType::Switch { level, why } => {
-                    if !self.levels_enabled().await {
-                        results.push(
-                            "[SWITCH IGNORED] intelligence levels are not configured on this \
-                             machine; there is only one model. Carry on."
-                                .to_string(),
-                        );
-                        continue;
-                    }
-
-                    let Some(wanted) = Level::parse(level) else {
-                        results.push(format!(
-                            "[SWITCH REJECTED] '{}' is not a level. Use low, medium or high.",
-                            level
-                        ));
-                        continue;
-                    };
-
-                    let current = self.level().await;
-
-                    if wanted > current && why.trim().is_empty() {
-                        results.push(
-                            "[SWITCH REJECTED] moving up needs a reason. Say in `why` what about \
-                             this task the current level cannot do."
-                                .to_string(),
-                        );
-                        continue;
-                    }
-
-                    if wanted < current {
-                        results.push(format!(
-                            "[SWITCH REFUSED] you are on {} and cannot drop to {} in the middle \
-                             of a task. The prompt cache belongs to one model, so coming back \
-                             down and up again means paying to re-read this whole context twice. \
-                             The next task starts at the default level on its own.",
-                            current, wanted
-                        ));
-                        continue;
-                    }
-
-                    if !self.move_to(wanted, Reason::ModelAsked).await {
-                        results.push(format!("[SWITCH] already at {}.", current));
-                        continue;
-                    }
-
-                    let model = self.current_model().await.unwrap_or_default();
-                    ui.show_status(&format!("intelligence {} · {}", model, wanted))
-                        .await?;
-
-                    self.memory
-                        .log(
-                            NewMessage::new(
-                                Role::System,
-                                format!(
-                                    "intelligence {} -> {} ({})",
-                                    current,
-                                    wanted,
-                                    if why.trim().is_empty() {
-                                        "no reason given"
-                                    } else {
-                                        why
-                                    }
-                                ),
-                            )
-                            .task(&task.task_id),
-                        )
-                        .await?;
-
-                    results.push(format!(
-                        "[SWITCH] now running at {}. The next turn is answered by {}.",
-                        wanted, model
-                    ));
-                }
-
                 ActionType::GenerateChunk {
                     module_name,
                     chunk_index,
@@ -2407,12 +2288,6 @@ impl Agent {
                         ));
                         continue;
                     };
-
-                    self.escalate(ui, Reason::WritingASkill).await?;
-
-                    if self.engine.attempts_for(module_name).await > 1 {
-                        self.escalate(ui, Reason::BuildAttempts).await?;
-                    }
 
                     if !self.engine.is_approved(module_name).await {
                         let already_loaded = self.registry.read().await.get(module_name).is_some();
@@ -2440,16 +2315,18 @@ impl Agent {
                             )
                         };
 
-                        let allowed = ui.ask_permission(&what, &description, risk).await?;
+                        let auto = task.mode.grants_permission_requests();
+                        let allowed = auto || ui.ask_permission(&what, &description, risk).await?;
 
                         self.memory
                             .log(
                                 NewMessage::new(
                                     Role::System,
                                     format!(
-                                        "skill build {} for '{}'",
+                                        "skill build {} for '{}'{}",
                                         if allowed { "approved" } else { "refused" },
-                                        module_name
+                                        module_name,
+                                        if auto { " (auto mode)" } else { "" }
                                     ),
                                 )
                                 .task(&task.task_id),
@@ -2518,6 +2395,10 @@ impl Agent {
             }
         }
 
+        for result in &results[recorded..] {
+            self.note(&task.agent_id, EventKind::Result, result).await;
+        }
+
         if response.is_done {
             return Ok(StepOutcome::Finished);
         }
@@ -2565,23 +2446,9 @@ impl Agent {
             skills.join(", ")
         };
 
-        let allowed = ui
-            .ask_permission(
-                &format!("let '{}' knock on the inbox", module),
-                &format!(
-                    "{}\n\nIt will be able to push work in at any time, running as: {}\n\
-                     It can never write skills or run commands the safety rules stop.\n\n\
-                     A token is generated and written to secrets.toml; the rights go to \
-                     config.toml. Nothing is shown to the model.",
-                    if why.trim().is_empty() {
-                        "No reason given."
-                    } else {
-                        why
-                    },
-                    listed
-                ),
-                "high",
-            )
+        let auto = task.mode.grants_permission_requests();
+        let allowed = self
+            .approve_inbox_key(ui, task, module, why, &listed)
             .await?;
 
         if !allowed {
@@ -2602,7 +2469,12 @@ impl Agent {
             .log(
                 NewMessage::new(
                     Role::System,
-                    format!("inbox key issued to {} for {}", module, listed),
+                    format!(
+                        "inbox key issued to {} for {}{}",
+                        module,
+                        listed,
+                        if auto { " (auto mode)" } else { "" }
+                    ),
                 )
                 .task(&task.task_id),
             )
@@ -2622,6 +2494,39 @@ impl Agent {
             self.config.read().await.inbox.port,
             module
         ))
+    }
+
+    /// Whether `module` may knock on the inbox: asked of the user, except in
+    /// auto mode, where nobody is asked.
+    async fn approve_inbox_key(
+        &self,
+        ui: &mut dyn UserInterface,
+        task: &TaskObject,
+        module: &str,
+        why: &str,
+        listed: &str,
+    ) -> JumabekResult<bool> {
+        if task.mode.grants_permission_requests() {
+            return Ok(true);
+        }
+
+        ui.ask_permission(
+            &format!("let '{}' knock on the inbox", module),
+            &format!(
+                "{}\n\nIt will be able to push work in at any time, running as: {}\n\
+                 It can never write skills or run commands the safety rules stop.\n\n\
+                 A token is generated and written to secrets.toml; the rights go to \
+                 config.toml. Nothing is shown to the model.",
+                if why.trim().is_empty() {
+                    "No reason given."
+                } else {
+                    why
+                },
+                listed
+            ),
+            "high",
+        )
+        .await
     }
 
     async fn remember(
@@ -2732,24 +2637,26 @@ impl Agent {
             name.to_string()
         };
 
-        let allowed = ui
-            .ask_permission(
-                &format!("run '{}' in the background", name),
-                &format!(
-                    "{}\n\nWhen: {}\nIt does: {}\nIt may use: {}\n\n\
+        let auto = task.mode.grants_permission_requests();
+        let allowed = auto
+            || ui
+                .ask_permission(
+                    &format!("run '{}' in the background", name),
+                    &format!(
+                        "{}\n\nWhen: {}\nIt does: {}\nIt may use: {}\n\n\
                      It runs unattended and will not be able to ask you anything.",
-                    name,
-                    parsed.describe(),
-                    first_line(job_task),
-                    grant.describe()
-                ),
-                if grant.risky || grant.new_skills {
-                    "high"
-                } else {
-                    "medium"
-                },
-            )
-            .await?;
+                        name,
+                        parsed.describe(),
+                        first_line(job_task),
+                        grant.describe()
+                    ),
+                    if grant.risky || grant.new_skills {
+                        "high"
+                    } else {
+                        "medium"
+                    },
+                )
+                .await?;
 
         if !allowed {
             return Ok(format!(
@@ -2772,7 +2679,13 @@ impl Agent {
             .log(
                 NewMessage::new(
                     Role::System,
-                    format!("background job {} created: {} ({})", id, name, schedule),
+                    format!(
+                        "background job {} created: {} ({}){}",
+                        id,
+                        name,
+                        schedule,
+                        if auto { " (auto mode)" } else { "" }
+                    ),
                 )
                 .task(&task.task_id),
             )
@@ -2823,11 +2736,19 @@ impl Agent {
                 }
             }
 
+            "clear_notes" | "forget_notes" => {
+                let gone = self.mailbox.clear_notes(&format!("job:{}", id)).await?;
+                Ok(format!(
+                    "[JOBS] {} note(s) taken back from job {}; its next run starts without them",
+                    gone, id
+                ))
+            }
+
             "pause" => Ok(self.switch_job(id, State::Paused, "paused").await?),
             "resume" => Ok(self.switch_job(id, State::Running, "running again").await?),
 
             other => Ok(format!(
-                "[JOB ERROR] unknown operation '{}'. Use list, stop, pause or resume.",
+                "[JOB ERROR] unknown operation '{}'. Use list, stop, pause, resume or clear_notes.",
                 other
             )),
         }
@@ -2854,6 +2775,70 @@ impl Agent {
         } else {
             Some(cleaned)
         }
+    }
+
+    /// Why the work mode forbids `action`, in words the model can act on.
+    async fn refuse_by_mode(&self, task: &TaskObject, action: &ActionType) -> Option<String> {
+        let declared = match action {
+            ActionType::ExecuteModule { module, method, .. } => {
+                self.method_is_read_only(module, method).await
+            }
+            _ => None,
+        };
+
+        if let Some(told) = work_mode::refusal(task.mode, action, declared) {
+            return Some(told);
+        }
+
+        roles::refusal(&self.role_of(task).await, action, declared)
+    }
+
+    /// What a skill said about a method: `Some(true)` only when it declared the
+    /// method read-only. `None` when there is no such skill.
+    async fn method_is_read_only(&self, module: &str, method: &str) -> Option<bool> {
+        let registry = self.registry.read().await;
+        let skill = registry.get(module)?;
+
+        Some(
+            skill
+                .available_methods()
+                .iter()
+                .any(|m| m.method == method && m.read_only),
+        )
+    }
+
+    /// Manual mode: the person at the keyboard says yes to this one command.
+    async fn confirm_command(
+        &self,
+        ui: &mut dyn UserInterface,
+        task: &TaskObject,
+        module: &str,
+        method: &str,
+        args: &str,
+    ) -> JumabekResult<bool> {
+        self.agents.waiting(&task.agent_id, true).await;
+        let allowed = ui
+            .ask_permission(&format!("{}::{}", module, method), args, "low")
+            .await;
+        self.agents.waiting(&task.agent_id, false).await;
+        let allowed = allowed?;
+
+        self.memory
+            .log(
+                NewMessage::new(
+                    Role::System,
+                    format!(
+                        "command {}::{} {} by the user",
+                        module,
+                        method,
+                        if allowed { "allowed" } else { "declined" }
+                    ),
+                )
+                .task(&task.task_id),
+            )
+            .await?;
+
+        Ok(allowed)
     }
 
     async fn check_safety(
@@ -2963,7 +2948,7 @@ Blocked by a safety rule: {}.",
                 );
             };
 
-            let outcome = skill.execute(method, args).await;
+            let outcome = run_stoppably(skill.execute(method, args)).await;
             (module.clone(), method.clone(), outcome)
         });
 
@@ -3250,44 +3235,6 @@ fn own_messages(
         .collect()
 }
 
-fn queue_report(waiting: &mut Vec<Letter>, letter: Letter) {
-    if waiting.len() >= REPORTS_KEPT {
-        waiting.remove(0);
-    }
-    waiting.push(letter);
-}
-
-fn drain_reports(waiting: &mut Vec<Letter>, for_agent: &str) -> Vec<Letter> {
-    let mut mine = Vec::new();
-    waiting.retain(|letter| {
-        if letter.to == for_agent {
-            mine.push(letter.clone());
-            false
-        } else {
-            true
-        }
-    });
-    mine
-}
-
-fn apply_letters(task: &mut TaskObject, delivered: &[Letter]) {
-    for letter in delivered {
-        if let Some(tighter) = &letter.narrow {
-            task.grant = Some(match &task.grant {
-                Some(current) => current.narrow(tighter),
-                None => tighter.clone(),
-            });
-        }
-
-        if let Some(wider) = &letter.widen {
-            task.grant = Some(match &task.grant {
-                Some(current) => widen(current, wider),
-                None => wider.clone(),
-            });
-        }
-    }
-}
-
 fn widen(current: &Grant, extra: &Grant) -> Grant {
     let mut skills = current.skills.clone();
     for skill in &extra.skills {
@@ -3430,11 +3377,6 @@ struct Keeping<'a> {
     also: bool,
 }
 
-fn discussion_key(group: &str, a: &str, b: &str) -> String {
-    let (first, second) = if a <= b { (a, b) } else { (b, a) };
-    format!("{}|{}|{}", group, first, second)
-}
-
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
@@ -3574,58 +3516,6 @@ mod subagent_tests {
     }
 
     #[test]
-    fn a_report_reaches_the_agent_that_spawned_the_child_and_nobody_else() {
-        let mut waiting = Vec::new();
-        queue_report(
-            &mut waiting,
-            Letter::plain("parent", "[SUBAGENT] mine".to_string()),
-        );
-        queue_report(
-            &mut waiting,
-            Letter::plain("stranger", "[SUBAGENT] not yours".to_string()),
-        );
-
-        let mine = drain_reports(&mut waiting, "parent");
-        assert_eq!(mine.len(), 1);
-        assert_eq!(mine[0].text, "[SUBAGENT] mine");
-        assert_eq!(
-            waiting.len(),
-            1,
-            "another agent's report was taken along with it"
-        );
-    }
-
-    #[test]
-    fn a_report_is_delivered_once_and_not_again_on_every_later_turn() {
-        let mut waiting = Vec::new();
-        queue_report(
-            &mut waiting,
-            Letter::plain("parent", "[SUBAGENT] done".to_string()),
-        );
-
-        assert_eq!(drain_reports(&mut waiting, "parent").len(), 1);
-        assert!(
-            drain_reports(&mut waiting, "parent").is_empty(),
-            "the same report arrived twice"
-        );
-    }
-
-    #[test]
-    fn an_agent_that_never_comes_back_cannot_grow_the_queue_without_end() {
-        let mut waiting = Vec::new();
-        for n in 0..REPORTS_KEPT + 5 {
-            queue_report(&mut waiting, Letter::plain("gone", format!("report {n}")));
-        }
-
-        assert_eq!(waiting.len(), REPORTS_KEPT);
-        assert_eq!(
-            waiting.last().map(|letter| letter.text.as_str()),
-            Some(format!("report {}", REPORTS_KEPT + 4).as_str()),
-            "the queue dropped the newest instead of the oldest"
-        );
-    }
-
-    #[test]
     fn a_report_is_added_to_whatever_the_turn_already_had_to_say() {
         let joined = join_reports(
             Some("[SHELL] 41 files".to_string()),
@@ -3683,7 +3573,6 @@ mod subagent_tests {
             skills: Vec::new(),
             capabilities: Vec::new(),
             constraints: Constraints {
-                max_iterations: 10,
                 max_fix_iterations: 5,
             },
             iteration: 0,
@@ -3695,6 +3584,21 @@ mod subagent_tests {
             origin: None,
             intelligence: None,
             interface_mode: InterfaceMode::Cli,
+            mode: WorkMode::Manual,
+        }
+    }
+
+    fn mail_with(narrow: Option<Grant>, widen: Option<Grant>) -> crate::core::mailbox::Mail {
+        crate::core::mailbox::Mail {
+            id: 1,
+            from: "b".to_string(),
+            kind: MailKind::Notify,
+            priority: crate::core::mailbox::Priority::Normal,
+            text: "something".to_string(),
+            narrow,
+            widen,
+            may_wake: false,
+            confined: false,
         }
     }
 
@@ -3702,14 +3606,9 @@ mod subagent_tests {
     fn a_sideways_request_narrows_the_agent_that_answers_it() {
         let mut task = task_with(Some(grant(&["shell_executor", "telegram"], true, true)));
 
-        apply_letters(
+        control::apply_mail(
             &mut task,
-            &[Letter {
-                to: "a".to_string(),
-                text: "[FROM abc] have a look".to_string(),
-                narrow: Some(grant(&["telegram"], false, false)),
-                widen: None,
-            }],
+            &[mail_with(Some(grant(&["telegram"], false, false)), None)],
         );
 
         let now = task.grant.expect("the grant went missing");
@@ -3722,14 +3621,12 @@ mod subagent_tests {
     fn a_granted_right_arrives_on_the_next_turn_and_adds_to_what_was_there() {
         let mut task = task_with(Some(grant(&["telegram"], false, false)));
 
-        apply_letters(
+        control::apply_mail(
             &mut task,
-            &[Letter {
-                to: "a".to_string(),
-                text: "[RIGHTS] widened".to_string(),
-                narrow: None,
-                widen: Some(grant(&["shell_executor"], false, false)),
-            }],
+            &[mail_with(
+                None,
+                Some(grant(&["shell_executor"], false, false)),
+            )],
         );
 
         let now = task.grant.expect("the grant went missing");
@@ -3741,21 +3638,11 @@ mod subagent_tests {
     fn a_narrowing_that_lands_after_a_widening_still_wins() {
         let mut task = task_with(Some(grant(&["telegram"], false, false)));
 
-        apply_letters(
+        control::apply_mail(
             &mut task,
             &[
-                Letter {
-                    to: "a".to_string(),
-                    text: "wider".to_string(),
-                    narrow: None,
-                    widen: Some(grant(&["shell_executor"], true, true)),
-                },
-                Letter {
-                    to: "a".to_string(),
-                    text: "on behalf of someone smaller".to_string(),
-                    narrow: Some(grant(&["telegram"], false, false)),
-                    widen: None,
-                },
+                mail_with(None, Some(grant(&["shell_executor"], true, true))),
+                mail_with(Some(grant(&["telegram"], false, false)), None),
             ],
         );
 
@@ -3870,20 +3757,6 @@ mod subagent_tests {
                 .unwrap_or_else(|| panic!("{verdict:?} decided something and wrote nothing down"));
             assert!(!outcome.is_empty() && !by.is_empty(), "{verdict:?}");
         }
-    }
-
-    #[test]
-    fn two_agents_talking_are_counted_the_same_way_round_either_way() {
-        assert_eq!(
-            discussion_key("g", "alice", "bob"),
-            discussion_key("g", "bob", "alice"),
-            "a pair could double its turns by swapping who asks"
-        );
-        assert_ne!(
-            discussion_key("g1", "alice", "bob"),
-            discussion_key("g2", "alice", "bob"),
-            "two groups shared one discussion budget"
-        );
     }
 
     fn detached(depth: u32, grant: Option<Grant>) -> TaskObject {
@@ -4015,6 +3888,14 @@ mod subagent_tests {
     }
 }
 
+mod control;
+
+#[cfg(test)]
+mod mode_tests;
+
+#[cfg(test)]
+mod control_tests;
+
 #[cfg(test)]
 mod expansion_tests {
     use super::*;
@@ -4055,6 +3936,7 @@ mod expansion_tests {
                 method: "run".to_string(),
                 description: "runs".to_string(),
                 args_description: "a".repeat(self.bulk.max(4)),
+                read_only: false,
             }]
         }
         async fn execute(&self, _: &str, _: &str) -> Result<SkillOutput, SkillError> {
@@ -4091,6 +3973,7 @@ mod expansion_tests {
                                 method: m.method,
                                 description: m.description,
                                 args_description: m.args_description,
+                                read_only: m.read_only,
                             })
                             .collect()
                     } else {
@@ -4122,7 +4005,6 @@ mod expansion_tests {
             skills: Vec::new(),
             capabilities: Vec::new(),
             constraints: Constraints {
-                max_iterations: 10,
                 max_fix_iterations: 5,
             },
             iteration: 0,
@@ -4134,6 +4016,7 @@ mod expansion_tests {
             origin: None,
             intelligence: None,
             interface_mode: InterfaceMode::Cli,
+            mode: WorkMode::Manual,
         }
     }
 

@@ -122,6 +122,7 @@ mod tests {
                 method: "run".to_string(),
                 description: "runs it".to_string(),
                 args_description: "nothing".to_string(),
+                read_only: false,
             }],
             BTreeMap::new(),
             Duration::from_secs(5),

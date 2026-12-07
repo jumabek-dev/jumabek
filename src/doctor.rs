@@ -201,15 +201,20 @@ fn check_intelligence(config: &Config) -> Check {
 
     if !problems.is_empty() {
         return Check::new(Level::Warn, "intelligence", problems.join("; ")).with_hint(
-            "name all three of low, medium and high under [llm.intelligence],\n\
-             or none of them",
+            "name all three of low, medium and high under [llm.intelligence];\n\
+             a level left out uses [llm].model",
         );
     }
 
     if !levels.enabled() {
-        return Check::new(Level::Ok, "intelligence", "one model for everything").with_hint(
-            "name low, medium and high under [llm.intelligence] to let JumaBek\n\
-             pick a model to match the task",
+        return Check::new(
+            Level::Warn,
+            "intelligence",
+            "roles share one model: every role answers with [llm].model",
+        )
+        .with_hint(
+            "name low, medium and high under [llm.intelligence] so the reader,\n\
+             doer, thinker, builder and orchestrator can each use their own model",
         );
     }
 
@@ -221,11 +226,7 @@ fn check_intelligence(config: &Config) -> Check {
     Check::new(
         Level::Ok,
         "intelligence",
-        format!(
-            "{} · starts at {}",
-            named.join(" · "),
-            levels.starting_level()
-        ),
+        format!("{} · each role uses its own level", named.join(" · ")),
     )
 }
 

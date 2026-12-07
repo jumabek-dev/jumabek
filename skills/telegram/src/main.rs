@@ -833,12 +833,14 @@ impl SkillModule for Telegram {
                               first if anything else complains about configuration."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "status".to_string(),
                 description: "Report whether the account is signed in, and which account it is."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "login".to_string(),
@@ -846,6 +848,7 @@ impl SkillModule for Telegram {
                               devices. This does not complete the login on its own."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "submit_code".to_string(),
@@ -853,6 +856,7 @@ impl SkillModule for Telegram {
                               for it — it is never something you can work out."
                     .to_string(),
                 args_description: "The code, digits only. Example: 12345".to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "submit_password".to_string(),
@@ -860,6 +864,7 @@ impl SkillModule for Telegram {
                               submit_code asked for a password."
                     .to_string(),
                 args_description: "The user's Telegram password.".to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "watch".to_string(),
@@ -879,6 +884,7 @@ impl SkillModule for Telegram {
                                    'Mum, Upwork, -1001234567890'. Empty string means every \
                                    chat."
                     .to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "unwatch".to_string(),
@@ -891,6 +897,7 @@ impl SkillModule for Telegram {
                 args_description: "Chats to stop waking on, comma separated, named the same way \
                                    as in watch. Empty string means all of them."
                     .to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "drain".to_string(),
@@ -901,6 +908,7 @@ impl SkillModule for Telegram {
                               without asking."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "list_dialogs".to_string(),
@@ -908,6 +916,7 @@ impl SkillModule for Telegram {
                               counts. Use it to find the id of a chat before reading it."
                     .to_string(),
                 args_description: "How many, as a number. Empty means 20. Example: 30".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "read_chat".to_string(),
@@ -918,6 +927,7 @@ impl SkillModule for Telegram {
                 args_description: "peer | limit. The peer is a username, a numeric id, or 'me' \
                                    for saved messages. Example: durov | 20"
                     .to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "send_message".to_string(),
@@ -925,6 +935,7 @@ impl SkillModule for Telegram {
                               cannot be taken back — confirm the wording first."
                     .to_string(),
                 args_description: "peer | text. Example: me | remember the tickets".to_string(),
+                read_only: false,
             },
         ]
     }

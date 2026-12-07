@@ -323,6 +323,7 @@ impl SkillModule for ShellExecutor {
                  [STDOUT] and [STDERR] sections, so a non-zero exit still shows whatever \
                  the command printed before dying - read them before retrying.",
             ),
+            read_only: false,
         }]
     }
 

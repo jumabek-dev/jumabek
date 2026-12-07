@@ -45,6 +45,8 @@ pub struct TaskObjectSkillMethod {
     pub method: String,
     pub description: String,
     pub args_description: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +58,6 @@ pub struct TaskObjectSkill {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Constraints {
-    pub max_iterations: u32,
     pub max_fix_iterations: u32,
 }
 
@@ -208,7 +209,6 @@ mod grant_tests {
 pub struct GroupView {
     pub id: String,
     pub goal: String,
-    pub iterations_left: u32,
     pub members: Vec<String>,
 }
 
@@ -244,6 +244,8 @@ pub struct TaskObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<GroupView>,
     pub interface_mode: InterfaceMode,
+    #[serde(default)]
+    pub mode: crate::core::work_mode::WorkMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,17 +374,6 @@ pub enum ActionType {
         #[serde(default)]
         id: i64,
     },
-    #[serde(
-        alias = "SetIntelligence",
-        alias = "SwitchLevel",
-        alias = "SwitchModel"
-    )]
-    Switch {
-        #[serde(default, deserialize_with = "flexible_string")]
-        level: String,
-        #[serde(default, deserialize_with = "flexible_string")]
-        why: String,
-    },
     #[serde(alias = "Spawn", alias = "SubAgent", alias = "SpawnSubAgent")]
     SpawnAgent {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -405,7 +396,7 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "flexible_string")]
         state: String,
     },
-    #[serde(alias = "Ask", alias = "MessageAgent", alias = "TalkTo")]
+    #[serde(alias = "Ask", alias = "TalkTo")]
     AskAgent {
         #[serde(default, deserialize_with = "flexible_string")]
         to: String,
@@ -439,6 +430,76 @@ pub enum ActionType {
         why: String,
         #[serde(default)]
         critical: bool,
+    },
+    /// More instructions for an agent that is already running.
+    #[serde(alias = "SendInstruction", alias = "TellAgent")]
+    MessageAgent {
+        #[serde(
+            default,
+            alias = "id",
+            alias = "to",
+            deserialize_with = "flexible_string"
+        )]
+        agent_id: String,
+        #[serde(default, alias = "message", deserialize_with = "flexible_string")]
+        text: String,
+    },
+    /// How far an agent has got.
+    #[serde(alias = "AgentProgress", alias = "CheckAgent")]
+    AgentStatus {
+        #[serde(
+            default,
+            alias = "id",
+            alias = "to",
+            deserialize_with = "flexible_string"
+        )]
+        agent_id: String,
+    },
+    #[serde(alias = "KillAgent", alias = "CancelAgent")]
+    StopAgent {
+        #[serde(
+            default,
+            alias = "id",
+            alias = "to",
+            deserialize_with = "flexible_string"
+        )]
+        agent_id: String,
+    },
+    PauseAgent {
+        #[serde(
+            default,
+            alias = "id",
+            alias = "to",
+            deserialize_with = "flexible_string"
+        )]
+        agent_id: String,
+    },
+    #[serde(alias = "ContinueAgent")]
+    ResumeAgent {
+        #[serde(
+            default,
+            alias = "id",
+            alias = "to",
+            deserialize_with = "flexible_string"
+        )]
+        agent_id: String,
+    },
+    /// Something an agent, a job or an inbox thread should know from now on.
+    #[serde(alias = "AddContext")]
+    AttachContext {
+        #[serde(default, alias = "to", deserialize_with = "flexible_string")]
+        target: String,
+        #[serde(default, alias = "message", deserialize_with = "flexible_string")]
+        text: String,
+    },
+    /// Something the agent that started this one should hear without waiting
+    /// for the end.
+    #[serde(alias = "TellParent", alias = "ReportToParent")]
+    NotifyParent {
+        #[serde(default, deserialize_with = "flexible_string")]
+        priority: String,
+        #[serde(default, alias = "message", deserialize_with = "flexible_string")]
+        text: String,
     },
     GenerateChunk {
         module_name: String,
@@ -474,7 +535,6 @@ impl ActionType {
             ActionType::Forget { subject, .. } => format!("forget · {}", subject),
             ActionType::ScheduleJob { name, .. } => format!("schedule · {}", name),
             ActionType::ManageJobs { operation, .. } => format!("jobs · {}", operation),
-            ActionType::Switch { level, .. } => format!("intelligence · {}", level),
             ActionType::SpawnAgent { role, .. } if !role.trim().is_empty() => {
                 format!("spawning a {}", role)
             }
@@ -497,6 +557,22 @@ impl ActionType {
                 };
                 format!("{} #{}", what, id)
             }
+            ActionType::MessageAgent { agent_id, .. } => {
+                format!("instructing {}", short(agent_id))
+            }
+            ActionType::AgentStatus { agent_id } => {
+                format!("asking how {} is doing", short(agent_id))
+            }
+            ActionType::StopAgent { agent_id } => format!("stopping {}", short(agent_id)),
+            ActionType::PauseAgent { agent_id } => format!("pausing {}", short(agent_id)),
+            ActionType::ResumeAgent { agent_id } => format!("resuming {}", short(agent_id)),
+            ActionType::AttachContext { target, .. } => {
+                format!("adding context for {}", short(target))
+            }
+            ActionType::NotifyParent { priority, .. } if priority.trim() == "urgent" => {
+                "notifying the parent · urgent".to_string()
+            }
+            ActionType::NotifyParent { .. } => "notifying the parent".to_string(),
             ActionType::GenerateChunk {
                 module_name,
                 chunk_index,
@@ -510,6 +586,10 @@ impl ActionType {
             ),
         }
     }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 
 fn default_request_limit() -> u32 {
@@ -678,20 +758,59 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "type": { "const": "Switch" },
-                "level": { "type": "string" },
-                "why": { "type": "string" }
+                "type": { "const": "SpawnAgent" },
+                "task": { "type": "string" },
+                "reason": { "type": "string" },
+                "role": { "type": "string" }
             },
-            "required": ["type", "level"]
+            "required": ["type", "task"]
         }),
         serde_json::json!({
             "type": "object",
             "properties": {
-                "type": { "const": "SpawnAgent" },
-                "task": { "type": "string" },
-                "reason": { "type": "string" }
+                "type": { "const": "MessageAgent" },
+                "agent_id": { "type": "string" },
+                "text": { "type": "string" }
             },
-            "required": ["type", "task"]
+            "required": ["type", "agent_id", "text"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "AgentStatus" }, "agent_id": { "type": "string" } },
+            "required": ["type", "agent_id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "StopAgent" }, "agent_id": { "type": "string" } },
+            "required": ["type", "agent_id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "PauseAgent" }, "agent_id": { "type": "string" } },
+            "required": ["type", "agent_id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "ResumeAgent" }, "agent_id": { "type": "string" } },
+            "required": ["type", "agent_id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "AttachContext" },
+                "target": { "type": "string" },
+                "text": { "type": "string" }
+            },
+            "required": ["type", "target", "text"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "NotifyParent" },
+                "priority": { "type": "string", "enum": ["normal", "urgent"] },
+                "text": { "type": "string" }
+            },
+            "required": ["type", "text"]
         }),
         serde_json::json!({
             "type": "object",
@@ -713,7 +832,7 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
 mod schema_tests {
     use super::*;
 
-    const CANONICAL_TYPES: [&str; 13] = [
+    const CANONICAL_TYPES: [&str; 19] = [
         "ExecuteModule",
         "RespondToUser",
         "PermissionRequest",
@@ -724,8 +843,14 @@ mod schema_tests {
         "Forget",
         "ScheduleJob",
         "ManageJobs",
-        "Switch",
         "SpawnAgent",
+        "MessageAgent",
+        "AgentStatus",
+        "StopAgent",
+        "PauseAgent",
+        "ResumeAgent",
+        "AttachContext",
+        "NotifyParent",
         "GenerateChunk",
     ];
 
@@ -770,7 +895,7 @@ mod schema_tests {
         let samples = [
             r#"{"type":"ExecuteModule","module":"shell_executor","method":"run","args":"ls"}"#,
             r#"{"type":"RespondToUser"}"#,
-            r#"{"type":"Switch","level":"high"}"#,
+            r#"{"type":"SpawnAgent","task":"read the mail","role":"reader"}"#,
             r#"{"type":"Remember","subject":"asiya","key":"likes","value":"tea"}"#,
         ];
 

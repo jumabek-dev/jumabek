@@ -213,7 +213,6 @@ mod tests {
             skills: Vec::new(),
             capabilities: vec!["execute_module".to_string()],
             constraints: Constraints {
-                max_iterations: 10,
                 max_fix_iterations: 5,
             },
             iteration: 0,
@@ -223,6 +222,7 @@ mod tests {
             origin: None,
             intelligence: None,
             interface_mode: InterfaceMode::Cli,
+            mode: Default::default(),
         }
     }
 

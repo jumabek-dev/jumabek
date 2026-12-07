@@ -69,11 +69,17 @@ fn short_name(action: &ActionType) -> &str {
         ActionType::ScheduleJob { .. } => "job",
         ActionType::ManageJobs { .. } => "jobs",
         ActionType::GenerateChunk { .. } => "chunk",
-        ActionType::Switch { .. } => "switch",
         ActionType::PostToBoard { .. } => "board",
         ActionType::AskAgent { .. } => "ask agent",
         ActionType::RequestGrant { .. } => "rights",
         ActionType::Decide { .. } => "decide",
+        ActionType::MessageAgent { .. } => "instruct agent",
+        ActionType::AgentStatus { .. } => "agent status",
+        ActionType::StopAgent { .. } => "stop agent",
+        ActionType::PauseAgent { .. } => "pause agent",
+        ActionType::ResumeAgent { .. } => "resume agent",
+        ActionType::AttachContext { .. } => "context",
+        ActionType::NotifyParent { .. } => "notify parent",
     }
 }
 

@@ -33,12 +33,14 @@ impl SkillModule for SearxngSearch {
                         .to_string(),
                 args_description: "A search query string (e.g. 'latest news Kazakhstan 2026')"
                     .to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "search_news".to_string(),
                 description: "Search news specifically via local SearXNG (uses news engines)."
                     .to_string(),
                 args_description: "A news query string".to_string(),
+                read_only: true,
             },
         ]
     }

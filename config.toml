@@ -53,7 +53,7 @@ default = "low"
 #   nemotron-3-super:cloud       12B active     level ~3 — stronger reasoning, pricier
 #   minimax-m3:cloud             large MoE      level ~3-4 — flagship, specs unverified
 #   nemotron-3-ultra:cloud       55B active     level 4 — heaviest, used sparingly
-#                                                here since it is only escalated to
+#                                                here since it is the dearest to run
 # `protocol` picks the wire shape this level's endpoint actually speaks —
 # "openai" (default, /v1/chat/completions) or "anthropic" (/v1/messages,
 # x-api-key header, system separated from messages, max_tokens required).
@@ -81,7 +81,11 @@ protocol = "openai"
 # high   = "nemotron-3-super:cloud"  or  "minimax-m3:cloud"
 
 [agent]
-max_iterations = 10
+# plan | auto | manual | watch. `manual` asks before every command; `auto` acts
+# without asking but refuses anything a safety rule matches; `plan` and `watch`
+# are read-only, and `watch` never interrupts anybody. `--mode` and `/mode`
+# override this for one run.
+mode = "manual"
 max_fix_iterations = 5
 interface = "cli"
 skill_timeout_sec = 360

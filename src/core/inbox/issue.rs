@@ -234,7 +234,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.toml");
         let secrets = dir.join("secrets.toml");
-        std::fs::write(&config, "[agent]\nmax_iterations = 10\n").unwrap();
+        std::fs::write(&config, "[agent]\nmax_fix_iterations = 5\n").unwrap();
         std::fs::write(&secrets, "[llm]\napi_key = \"k\"\n").unwrap();
 
         issue(&config, &secrets, "telegram", &["telegram".to_string()]).unwrap();
@@ -249,7 +249,10 @@ mod tests {
             config_text.contains("[inbox.grants.telegram]"),
             "{config_text}"
         );
-        assert!(config_text.contains("max_iterations = 10"), "{config_text}");
+        assert!(
+            config_text.contains("max_fix_iterations = 5"),
+            "{config_text}"
+        );
 
         let token = parsed["inbox"]["tokens"]["telegram"].as_str().unwrap();
         let handed = parsed["skills"]["telegram"]["inbox_token"]

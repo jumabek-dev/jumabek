@@ -53,6 +53,10 @@ fastembed = { version = "6.0.2", default-features = false, features = ["hf-hub-r
 default = []
 retrieval = ["dep:fastembed"]
 
+# A paused clock lets a test wait out a five-minute patience in no time.
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 

@@ -111,18 +111,9 @@ fn short(id: &str) -> String {
 pub struct Group {
     pub id: String,
     pub goal: String,
-    pub budget: u32,
+    /// Iterations the group has taken so far, counted for the panel. Nothing
+    /// stops a group at any number.
     pub spent: u32,
-}
-
-impl Group {
-    pub fn left(&self) -> u32 {
-        self.budget.saturating_sub(self.spent)
-    }
-
-    pub fn exhausted(&self) -> bool {
-        self.spent >= self.budget
-    }
 }
 
 pub struct Board {
@@ -138,27 +129,27 @@ impl Board {
         })
     }
 
-    pub async fn open_group(&self, id: &str, goal: &str, budget: u32) -> JumabekResult<()> {
+    pub async fn open_group(&self, id: &str, goal: &str) -> JumabekResult<()> {
         let conn = self.conn.lock().await;
+        // The column stays for databases written before groups stopped having a
+        // budget; it is always zero now and nothing reads it.
         conn.execute(
             "INSERT OR IGNORE INTO agent_groups (id, goal, budget, spent, state, created_at)
-             VALUES (?1, ?2, ?3, 0, 'open', ?4)",
-            params![id, goal, budget, Utc::now().to_rfc3339()],
+             VALUES (?1, ?2, 0, 0, 'open', ?3)",
+            params![id, goal, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
 
     pub async fn group(&self, id: &str) -> JumabekResult<Option<Group>> {
         let conn = self.conn.lock().await;
-        let mut stmt =
-            conn.prepare("SELECT id, goal, budget, spent FROM agent_groups WHERE id = ?1")?;
+        let mut stmt = conn.prepare("SELECT id, goal, spent FROM agent_groups WHERE id = ?1")?;
 
         let mut rows = stmt.query_map(params![id], |row| {
             Ok(Group {
                 id: row.get(0)?,
                 goal: row.get(1)?,
-                budget: row.get::<_, i64>(2)? as u32,
-                spent: row.get::<_, i64>(3)? as u32,
+                spent: row.get::<_, i64>(2)? as u32,
             })
         })?;
 
@@ -177,15 +168,6 @@ impl Board {
             )?;
         }
         self.group(id).await
-    }
-
-    pub async fn close_group(&self, id: &str) -> JumabekResult<bool> {
-        let conn = self.conn.lock().await;
-        let changed = conn.execute(
-            "UPDATE agent_groups SET state = 'closed' WHERE id = ?1 AND state != 'closed'",
-            params![id],
-        )?;
-        Ok(changed > 0)
     }
 
     pub async fn post(
@@ -344,11 +326,8 @@ mod tests {
     #[tokio::test]
     async fn an_entry_is_only_visible_inside_its_own_group() {
         let board = board().await;
-        board.open_group("g1", "find the leak", 30).await.unwrap();
-        board
-            .open_group("g2", "write the report", 30)
-            .await
-            .unwrap();
+        board.open_group("g1", "find the leak").await.unwrap();
+        board.open_group("g2", "write the report").await.unwrap();
 
         board
             .post("g1", "a", EVERYONE, Kind::Finding, "the leak is in parse()")
@@ -363,46 +342,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_shared_budget_runs_out_however_many_agents_spend_it() {
+    async fn a_group_keeps_counting_iterations_past_any_old_budget() {
         let board = board().await;
-        board.open_group("g", "goal", 3).await.unwrap();
+        board.open_group("g", "goal").await.unwrap();
 
-        for _ in 0..3 {
-            let group = board.spend("g").await.unwrap().unwrap();
-            assert!(group.spent <= group.budget);
+        for _ in 0..50 {
+            board.spend("g").await.unwrap();
         }
 
-        let group = board.group("g").await.unwrap().unwrap();
-        assert!(group.exhausted(), "the group budget never ran out");
-        assert_eq!(group.left(), 0);
+        assert_eq!(board.group("g").await.unwrap().unwrap().spent, 50);
     }
 
     #[tokio::test]
     async fn opening_a_group_twice_does_not_reset_what_it_has_spent() {
         let board = board().await;
-        board.open_group("g", "goal", 10).await.unwrap();
+        board.open_group("g", "goal").await.unwrap();
         board.spend("g").await.unwrap();
-        board.open_group("g", "goal", 10).await.unwrap();
+        board.open_group("g", "goal").await.unwrap();
 
         assert_eq!(board.group("g").await.unwrap().unwrap().spent, 1);
     }
 
     #[tokio::test]
-    async fn only_the_first_agent_to_notice_closes_the_group() {
-        let board = board().await;
-        board.open_group("g", "goal", 1).await.unwrap();
-
-        assert!(board.close_group("g").await.unwrap());
-        assert!(
-            !board.close_group("g").await.unwrap(),
-            "a second agent closed an already closed group and would write the record twice"
-        );
-    }
-
-    #[tokio::test]
     async fn an_entry_can_be_claimed_so_two_agents_do_not_do_it_twice() {
         let board = board().await;
-        board.open_group("g", "goal", 10).await.unwrap();
+        board.open_group("g", "goal").await.unwrap();
         let id = board
             .post("g", "a", EVERYONE, Kind::Task, "read the logs")
             .await
@@ -418,8 +382,8 @@ mod tests {
     #[tokio::test]
     async fn an_entry_cannot_be_touched_from_another_group() {
         let board = board().await;
-        board.open_group("g", "goal", 10).await.unwrap();
-        board.open_group("other", "goal", 10).await.unwrap();
+        board.open_group("g", "goal").await.unwrap();
+        board.open_group("other", "goal").await.unwrap();
         let id = board
             .post("g", "a", EVERYONE, Kind::Task, "read the logs")
             .await

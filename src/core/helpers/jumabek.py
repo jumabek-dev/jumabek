@@ -116,9 +116,16 @@ def run(name, version, description, methods, execute, health_check=None):
     `methods` is a list of dicts with `method`, `description` and
     `args_description`. The validator refuses a skill that leaves any of them
     empty, so describe them as if the reader has never seen the skill.
+
+    A dict may also carry `"read_only": True` when calling that method changes
+    nothing outside the skill (it only looks). Leave it out when unsure: a
+    method without the flag is treated as one that may change things, and is
+    refused in the agent's read-only work modes.
     """
     protocol = sys.stdout
     sys.stdout = sys.stderr
+
+    methods = [dict(m, read_only=m.get("read_only") is True) for m in methods]
 
     metadata = {"name": name, "version": version, "description": description}
 

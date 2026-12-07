@@ -44,6 +44,13 @@ pub struct RoleSection {
     pub new_skills: bool,
     #[serde(default)]
     pub risky: bool,
+    /// Which of `[llm.intelligence]` answers for this role. Unset: the role's
+    /// own default (built-in roles have one; a role of your own gets medium).
+    #[serde(default)]
+    pub level: Option<Level>,
+    /// A model name that replaces the one the level would pick.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl RoleSection {
@@ -118,6 +125,8 @@ pub struct IntelligenceSection {
     pub medium: String,
     #[serde(default)]
     pub high: String,
+    /// Read and ignored. Older files name the level a task starts at; now every
+    /// agent's level comes from its role, and the orchestrator's from `high`.
     #[serde(default)]
     pub default: String,
     #[serde(default)]
@@ -159,10 +168,6 @@ impl IntelligenceSection {
         self.endpoints.get(level.id())
     }
 
-    pub fn starting_level(&self) -> Level {
-        Level::parse(&self.default).unwrap_or_default()
-    }
-
     pub fn problems(&self) -> Vec<String> {
         let named: Vec<Level> = Level::ALL
             .iter()
@@ -179,17 +184,10 @@ impl IntelligenceSection {
         for level in Level::ALL {
             if self.model(level).is_empty() {
                 problems.push(format!(
-                    "[llm.intelligence] names some levels but not '{}', so switching is off",
+                    "[llm.intelligence] names some levels but not '{}', so roles on that level use [llm].model",
                     level
                 ));
             }
-        }
-
-        if !self.default.trim().is_empty() && Level::parse(&self.default).is_none() {
-            problems.push(format!(
-                "[llm.intelligence] default = '{}' is not one of low, medium, high",
-                self.default.trim()
-            ));
         }
 
         problems
@@ -198,8 +196,11 @@ impl IntelligenceSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSection {
-    #[serde(default = "default_max_iterations")]
-    pub max_iterations: u32,
+    /// How much the agent may do on its own. Older files may still carry
+    /// `max_iterations`, `group_iteration_budget` and `discussion_turns`; those
+    /// limits are gone, and the keys are ignored rather than refused.
+    #[serde(default)]
+    pub mode: crate::core::work_mode::WorkMode,
     #[serde(default = "default_max_fix_iterations")]
     pub max_fix_iterations: u32,
     #[serde(default = "default_interface")]
@@ -212,18 +213,14 @@ pub struct AgentSection {
     pub language: String,
     #[serde(default = "default_carry_over")]
     pub carry_over_messages: u32,
-    #[serde(default = "default_group_budget")]
-    pub group_iteration_budget: u32,
-    #[serde(default = "default_discussion_budget")]
-    pub discussion_turns: u32,
+    /// How long the record of an agent that has ended is kept: its row, its
+    /// events and the mail it read.
+    #[serde(default = "default_history_days")]
+    pub history_days: u32,
 }
 
-fn default_group_budget() -> u32 {
-    40
-}
-
-fn default_discussion_budget() -> u32 {
-    6
+fn default_history_days() -> u32 {
+    30
 }
 
 fn default_carry_over() -> u32 {
@@ -353,9 +350,6 @@ fn default_max_tokens() -> u32 {
 }
 fn default_retry_initial_delay_ms() -> u64 {
     1000
-}
-fn default_max_iterations() -> u32 {
-    10
 }
 fn default_max_fix_iterations() -> u32 {
     5
@@ -503,6 +497,56 @@ fn load_system_prompt(path: &Path) -> JumabekResult<String> {
 }
 
 #[cfg(test)]
+mod agent_section_tests {
+    use super::*;
+    use crate::core::work_mode::WorkMode;
+
+    const OLD_FILE: &str = r#"
+[memory]
+db_path = "x.db"
+
+[llm]
+model = "m"
+base_uri = "http://localhost:1"
+
+[agent]
+max_iterations = 10
+group_iteration_budget = 40
+discussion_turns = 6
+max_fix_iterations = 3
+"#;
+
+    #[test]
+    fn a_config_that_still_has_the_removed_limits_loads() {
+        let config: Config = toml::from_str(OLD_FILE).expect("an old config was refused");
+
+        assert_eq!(config.agent.max_fix_iterations, 3);
+    }
+
+    #[test]
+    fn a_config_that_says_nothing_about_the_mode_works_manually() {
+        let config: Config = toml::from_str(OLD_FILE).unwrap();
+
+        assert_eq!(config.agent.mode, WorkMode::Manual);
+    }
+
+    #[test]
+    fn the_mode_is_read_from_the_agent_section() {
+        let text = OLD_FILE.replace("max_fix_iterations = 3", "mode = \"plan\"");
+        let config: Config = toml::from_str(&text).unwrap();
+
+        assert_eq!(config.agent.mode, WorkMode::Plan);
+    }
+
+    #[test]
+    fn a_mode_nobody_knows_is_refused_rather_than_guessed() {
+        let text = OLD_FILE.replace("max_fix_iterations = 3", "mode = \"yolo\"");
+
+        assert!(toml::from_str::<Config>(&text).is_err());
+    }
+}
+
+#[cfg(test)]
 mod intelligence_tests {
     use super::*;
 
@@ -543,17 +587,27 @@ mod intelligence_tests {
     }
 
     #[test]
-    fn the_starting_level_is_the_middle_one_unless_named() {
-        assert_eq!(section("a", "b", "c", "").starting_level(), Level::Medium);
-        assert_eq!(section("a", "b", "c", "low").starting_level(), Level::Low);
+    fn an_old_file_that_still_names_a_default_level_loads_and_the_default_is_ignored() {
+        let old: IntelligenceSection =
+            toml::from_str("low = 'a'\nmedium = 'b'\nhigh = 'c'\ndefault = 'low'\n")
+                .expect("an old [llm.intelligence] table no longer loads");
+
+        assert!(old.enabled());
+        assert!(old.problems().is_empty(), "{:?}", old.problems());
     }
 
     #[test]
-    fn a_default_nobody_understands_is_said_out_loud() {
-        let odd = section("a", "b", "c", "genius");
-        assert_eq!(odd.starting_level(), Level::Medium);
-        assert_eq!(odd.problems().len(), 1);
-        assert!(odd.problems()[0].contains("genius"));
+    fn a_role_may_name_a_level_and_a_model_of_its_own() {
+        let role: RoleSection =
+            toml::from_str("level = 'low'\nmodel = 'tiny'\n").expect("the role did not parse");
+
+        assert_eq!(role.level, Some(Level::Low));
+        assert_eq!(role.model.as_deref(), Some("tiny"));
+    }
+
+    #[test]
+    fn a_role_that_names_a_level_nobody_knows_is_refused() {
+        assert!(toml::from_str::<RoleSection>("level = 'genius'\n").is_err());
     }
 
     #[test]

@@ -25,6 +25,36 @@ pub struct MethodInfo {
     pub method: String,
     pub description: String,
     pub args_description: String,
+    /// True when calling the method changes nothing outside the skill's own
+    /// process: it only looks. Absent on the wire means false, so a skill
+    /// written before the flag existed is treated as one that may change things.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_method_without_the_read_only_field_is_not_read_only() {
+        let old: MethodInfo = serde_json::from_str(
+            r#"{"method":"run","description":"runs","args_description":"nothing"}"#,
+        )
+        .unwrap();
+
+        assert!(!old.read_only);
+    }
+
+    #[test]
+    fn a_method_that_declares_itself_read_only_is_read_back_that_way() {
+        let declared: MethodInfo = serde_json::from_str(
+            r#"{"method":"look","description":"looks","args_description":"-","read_only":true}"#,
+        )
+        .unwrap();
+
+        assert!(declared.read_only);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -141,6 +141,7 @@ mod tests {
                 method: "count".to_string(),
                 description: "counts the words in a piece of text".to_string(),
                 args_description: "the text to count".to_string(),
+                read_only: true,
             }]
         }
 

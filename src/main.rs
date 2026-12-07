@@ -31,13 +31,32 @@ use voice::Voice;
 enum Command {
     Task(String),
     Switch(Mode),
+    /// `/mode <x>` sets how much the agent may do on its own; bare `/mode` says
+    /// what it is now.
+    Work(Option<core::work_mode::WorkMode>),
     Decide {
         id: String,
         reply: core::asking::Reply,
     },
     Waiting,
+    /// `/agents`: who is there, each under the one that started it.
+    Agents,
+    /// `/attach <id>`: watch one agent, and send it what is typed.
+    Attach(String),
+    Detach,
+    /// `/watch`: everybody's events, as they happen.
+    Watch,
+    /// `/stop`, `/pause`, `/resume` an agent by id.
+    Steer(Steering, String),
     Quit,
     Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Steering {
+    Stop,
+    Pause,
+    Resume,
 }
 
 #[tokio::main]
@@ -75,11 +94,25 @@ async fn main() -> JumabekResult<()> {
     let (mut ui, notifier) = build_ui(mode, &config)?;
     let notifier = Arc::new(SharedNotifier::new(notifier));
 
+    if !config.llm.intelligence.enabled() {
+        ui.show_status(
+            "warning · roles share one model: [llm.intelligence] does not name low, medium and \
+             high, so every role answers with [llm].model",
+        )
+        .await?;
+    }
+
     if one_shot.is_none() {
         ui.banner().await?;
         ui.show_status(&format!("config {}", config_path.display()))
             .await?;
-        ui.show_status(&format!("mode {}", mode.as_str())).await?;
+        ui.show_status(&format!("interface {}", mode.as_str()))
+            .await?;
+        ui.show_status(&format!(
+            "work mode {}",
+            args.work_mode.unwrap_or(config.agent.mode)
+        ))
+        .await?;
         ui.show_status(&format!("{} · {}", config.llm.base_uri, config.llm.model))
             .await?;
 
@@ -139,6 +172,9 @@ async fn main() -> JumabekResult<()> {
     }
 
     let agent = Agent::new(config.clone(), memory, registry, mode.as_interface_mode())?;
+    if let Some(wanted) = args.work_mode {
+        agent.set_work_mode(wanted).await;
+    }
     agent.notify_through(Arc::clone(&notifier) as Arc<dyn Notifier>);
 
     if let Some(task) = one_shot {
@@ -152,6 +188,19 @@ async fn main() -> JumabekResult<()> {
         Arc::clone(&notifier) as Arc<dyn Notifier>,
     ));
     Arc::clone(&scheduler).spawn();
+
+    agent.answer_urgent_notes(Arc::clone(&notifier) as Arc<dyn Notifier>);
+
+    let resumed = agent.resume_agents().await;
+    if resumed > 0 {
+        ui.show_status(&format!(
+            "{} agent(s) from the last run picked up where they were · /agents to see them",
+            resumed
+        ))
+        .await?;
+    }
+
+    let mut attached: Option<(String, tokio::task::JoinHandle<()>)> = None;
 
     let mut listening: Option<Arc<core::inbox::Inbox>> = None;
 
@@ -228,6 +277,20 @@ async fn main() -> JumabekResult<()> {
                 }
             },
 
+            Command::Work(None) => {
+                ui.show_status(&format!(
+                    "work mode {} (one of {})",
+                    agent.work_mode().await,
+                    core::work_mode::WorkMode::names()
+                ))
+                .await?;
+            }
+
+            Command::Work(Some(next)) => {
+                agent.set_work_mode(next).await;
+                ui.show_status(&format!("work mode {}", next)).await?;
+            }
+
             Command::Waiting => {
                 let open = agent.outstanding().await;
                 ui.show_response(&format!(
@@ -258,13 +321,134 @@ async fn main() -> JumabekResult<()> {
                 }
             }
 
+            Command::Agents => {
+                let tree = agent.agent_tree().await;
+                if tree.is_empty() {
+                    ui.show_status("no agents on record").await?;
+                }
+                for entry in tree {
+                    ui.show_status(&format!(
+                        "{}{} {} · {} · {} · {}",
+                        "  ".repeat(entry.depth as usize),
+                        entry.short_id(),
+                        entry.kind.id(),
+                        entry.role.as_deref().unwrap_or("-"),
+                        entry.state.id(),
+                        entry.doing
+                    ))
+                    .await?;
+                }
+            }
+
+            Command::Attach(wanted) => match agent.subscribe(&wanted).await {
+                Ok(mut watching) => {
+                    if let Some((_, old)) = attached.take() {
+                        old.abort();
+                    }
+
+                    let id = watching.history.first().map(|event| event.agent_id.clone());
+                    let Some(id) = id.or_else(|| Some(wanted.clone())) else {
+                        continue;
+                    };
+
+                    for event in &watching.history {
+                        ui.show_status(&event.line()).await?;
+                    }
+                    ui.show_status(&format!(
+                        "attached to {} · what you type now goes to it · /detach to leave",
+                        wanted
+                    ))
+                    .await?;
+
+                    let printer = Arc::clone(&notifier) as Arc<dyn Notifier>;
+                    let watcher = tokio::spawn(async move {
+                        while let Some(event) = watching.next().await {
+                            printer.notify(format!("  {}", event.line()));
+                        }
+                    });
+                    attached = Some((id, watcher));
+                }
+                Err(e) => ui.show_error(&e.to_string()).await?,
+            },
+
+            Command::Watch => match agent.subscribe_all(15).await {
+                Ok(mut everybody) => {
+                    if let Some((_, old)) = attached.take() {
+                        old.abort();
+                    }
+                    for seen in &everybody.history {
+                        ui.show_status(&seen_line(seen)).await?;
+                    }
+                    ui.show_status("watching every agent · /detach to stop")
+                        .await?;
+
+                    let printer = Arc::clone(&notifier) as Arc<dyn Notifier>;
+                    let watcher = tokio::spawn(async move {
+                        while let Some(seen) = everybody.next().await {
+                            printer.notify(format!("  {}", seen_line(&seen)));
+                        }
+                    });
+                    attached = Some(("*".to_string(), watcher));
+                }
+                Err(e) => ui.show_error(&e.to_string()).await?,
+            },
+
+            Command::Detach => match attached.take() {
+                Some((_, watcher)) => {
+                    watcher.abort();
+                    ui.show_status("detached").await?;
+                }
+                None => ui.show_status("not attached to anything").await?,
+            },
+
+            Command::Steer(how, wanted) => {
+                let done = match how {
+                    Steering::Stop => agent.stop_agent(&wanted).await.map(|count| {
+                        format!(
+                            "stopping {} and {} below it",
+                            wanted,
+                            count.saturating_sub(1)
+                        )
+                    }),
+                    Steering::Pause => agent
+                        .pause_agent(&wanted)
+                        .await
+                        .map(|id| format!("{} pauses at its next checkpoint", id)),
+                    Steering::Resume => agent
+                        .resume_agent(&wanted)
+                        .await
+                        .map(|id| format!("{} carries on", id)),
+                };
+                match done {
+                    Ok(said) => ui.show_status(&said).await?,
+                    Err(why) => ui.show_error(&why).await?,
+                }
+            }
+
             Command::Unknown(name) => {
                 ui.show_error(&format!(
-                    "unknown command '{}'. try /mode cli, /mode voice, /allow <id>, \
-                     /deny <id>, /waiting, /quit",
+                    "unknown command '{}'. try /mode plan|auto|manual|watch, /cli, /voice, \
+                     /allow <id>, /deny <id>, /waiting, /agents, /attach <id>, /detach, \
+                     /stop <id>, /pause <id>, /resume <id>, /quit",
                     name
                 ))
                 .await?;
+            }
+
+            Command::Task(_) if attached.as_ref().is_some_and(|(id, _)| id == "*") => {
+                ui.show_error("watching everybody: /attach <id> to talk to one agent")
+                    .await?;
+            }
+
+            Command::Task(task) if attached.is_some() => {
+                let id = attached
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
+                match agent.send_as_user(&id, &task).await {
+                    Ok(_) => {}
+                    Err(why) => ui.show_error(&why).await?,
+                }
             }
 
             Command::Task(task) => {
@@ -284,9 +468,10 @@ async fn main() -> JumabekResult<()> {
                     Some(Ok(())) => {}
                     Some(Err(e)) => ui.show_error(&e.to_string()).await?,
                     None => {
+                        agent.interrupt().await;
                         ui.show_error(
-                            "Interrupted. Whatever was running keeps going in its own process; \
-                             its answer will be discarded.",
+                            "Interrupted. The agents this turn started were told to stop, and \
+                             so were the commands they were running. Jobs carry on.",
                         )
                         .await?;
                     }
@@ -298,7 +483,8 @@ async fn main() -> JumabekResult<()> {
     let dropped = agent.agents().running().await;
     if !dropped.is_empty() {
         ui.show_error(&format!(
-            "{} sub-agent(s) were still working and die with this process: {}",
+            "{} agent(s) were still working. They pick up where they were the next time this \
+             starts: {}",
             dropped.len(),
             dropped
                 .iter()
@@ -673,7 +859,7 @@ fn draw_agents(entries: &[core::agents::AgentEntry]) {
             "  {:<10} {:<19} {:>7} {:>5}s  {}{}",
             entry.short_id(),
             entry.state.id(),
-            format!("{}/{}", entry.iteration, entry.max_iterations),
+            entry.iteration,
             entry.seconds,
             indent,
             entry.doing
@@ -682,6 +868,15 @@ fn draw_agents(entries: &[core::agents::AgentEntry]) {
     }
 
     println!();
+}
+
+fn seen_line(seen: &core::agent::Seen) -> String {
+    format!(
+        "{} {} · {}",
+        &seen.event.agent_id[..seen.event.agent_id.len().min(8)],
+        seen.role.as_deref().unwrap_or(seen.kind.id()),
+        seen.event.line()
+    )
 }
 
 fn cut(text: &str, limit: usize) -> String {
@@ -746,9 +941,29 @@ fn parse_command(input: &str) -> Command {
             }
         }
         "waiting" | "asks" => Command::Waiting,
-        "mode" => match Mode::parse(argument) {
+        "agents" => Command::Agents,
+        "attach" if argument.is_empty() => Command::Unknown("attach needs an agent id".to_string()),
+        "attach" => Command::Attach(argument.to_string()),
+        "detach" => Command::Detach,
+        "watch" => Command::Watch,
+        "stop" | "pause" | "resume" if argument.is_empty() => {
+            Command::Unknown(format!("{} needs an agent id", name))
+        }
+        "stop" => Command::Steer(Steering::Stop, argument.to_string()),
+        "pause" => Command::Steer(Steering::Pause, argument.to_string()),
+        "resume" => Command::Steer(Steering::Resume, argument.to_string()),
+        "mode" if argument.is_empty() => Command::Work(None),
+        "mode" => match core::work_mode::WorkMode::parse(argument) {
+            Some(mode) => Command::Work(Some(mode)),
+            None => Command::Unknown(format!(
+                "mode {} (the modes are {})",
+                argument,
+                core::work_mode::WorkMode::names()
+            )),
+        },
+        "interface" => match Mode::parse(argument) {
             Some(mode) => Command::Switch(mode),
-            None => Command::Unknown(format!("mode {}", argument)),
+            None => Command::Unknown(format!("interface {}", argument)),
         },
         "cli" | "voice" => match Mode::parse(&name) {
             Some(mode) => Command::Switch(mode),
@@ -807,9 +1022,9 @@ mod tests {
     }
 
     #[test]
-    fn slash_commands_switch_modes() {
+    fn slash_commands_switch_the_interface() {
         assert!(matches!(
-            parse_command("/mode voice"),
+            parse_command("/interface voice"),
             Command::Switch(Mode::Voice)
         ));
         assert!(matches!(
@@ -817,6 +1032,54 @@ mod tests {
             Command::Switch(Mode::Voice)
         ));
         assert!(matches!(parse_command("/cli"), Command::Switch(Mode::Cli)));
+    }
+
+    #[test]
+    fn slash_mode_picks_how_much_the_agent_may_do_alone() {
+        use crate::core::work_mode::WorkMode;
+
+        assert!(matches!(
+            parse_command("/mode plan"),
+            Command::Work(Some(WorkMode::Plan))
+        ));
+        assert!(matches!(
+            parse_command("/mode AUTO"),
+            Command::Work(Some(WorkMode::Auto))
+        ));
+        assert!(matches!(parse_command("/mode"), Command::Work(None)));
+    }
+
+    #[test]
+    fn slash_mode_no_longer_means_the_interface() {
+        assert!(matches!(parse_command("/mode voice"), Command::Unknown(_)));
+    }
+
+    #[test]
+    fn the_commands_for_watching_and_steering_agents_are_read() {
+        assert!(matches!(parse_command("/agents"), Command::Agents));
+        assert!(matches!(
+            parse_command("/attach ab12"),
+            Command::Attach(id) if id == "ab12"
+        ));
+        assert!(matches!(parse_command("/detach"), Command::Detach));
+        assert!(matches!(
+            parse_command("/stop ab12"),
+            Command::Steer(Steering::Stop, id) if id == "ab12"
+        ));
+        assert!(matches!(
+            parse_command("/pause ab12"),
+            Command::Steer(Steering::Pause, _)
+        ));
+        assert!(matches!(
+            parse_command("/resume ab12"),
+            Command::Steer(Steering::Resume, _)
+        ));
+    }
+
+    #[test]
+    fn steering_an_agent_without_saying_which_is_reported_not_guessed() {
+        assert!(matches!(parse_command("/stop"), Command::Unknown(_)));
+        assert!(matches!(parse_command("/attach"), Command::Unknown(_)));
     }
 
     #[test]
@@ -830,6 +1093,10 @@ mod tests {
         assert!(matches!(parse_command("/telepathy"), Command::Unknown(_)));
         assert!(matches!(
             parse_command("/mode telepathy"),
+            Command::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_command("/interface telepathy"),
             Command::Unknown(_)
         ));
     }

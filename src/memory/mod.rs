@@ -75,11 +75,6 @@ impl NewMessage {
         self.level = level.map(Into::into);
         self
     }
-
-    pub fn level_change(mut self, reason: Option<impl Into<String>>) -> Self {
-        self.level_change = reason.map(Into::into);
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -283,17 +278,48 @@ impl Memory {
         Ok(rows)
     }
 
-    pub async fn current_session(&self) -> JumabekResult<Vec<StoredMessage>> {
+    /// What the root agent itself said and heard this session. Every other agent
+    /// — a sub-agent, a job, an inbox run — keeps its own transcript, and none of
+    /// it belongs in the root's context: only reports and notifications cross.
+    pub async fn session_without_agents(&self) -> JumabekResult<Vec<StoredMessage>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, task_id, role, content, raw_json
                FROM messages
               WHERE session_id = ?1
+                AND (task_id IS NULL
+                     OR task_id NOT IN (SELECT task_id FROM agents WHERE kind <> 'main'))
               ORDER BY id",
         )?;
 
         let rows = stmt
             .query_map(params![self.session_id], |row| {
+                Ok(StoredMessage {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    raw_json: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows)
+    }
+
+    /// Everything one task said and heard, from whichever session it started
+    /// in. A sub-agent resumed after a restart reads its own past this way.
+    pub async fn task_messages(&self, task_id: &str) -> JumabekResult<Vec<StoredMessage>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, role, content, raw_json
+               FROM messages
+              WHERE task_id = ?1
+              ORDER BY id",
+        )?;
+
+        let rows = stmt
+            .query_map(params![task_id], |row| {
                 Ok(StoredMessage {
                     id: row.get(0)?,
                     task_id: row.get(1)?,
@@ -721,5 +747,46 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, schema::SCHEMA_VERSION);
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    #[test]
+    fn a_version_eight_database_gains_the_agent_tables_and_keeps_what_it_had() {
+        let conn = seeded(&[ANSWER]);
+        conn.execute_batch(
+            "DROP TABLE agents; DROP TABLE agent_mail; DROP TABLE agent_events;
+             DROP TABLE agent_notes; PRAGMA user_version = 8;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (name, task, schedule, grant_json, state, created_at)
+             VALUES ('digest', 'summarise', 'every 1h', '{}', 'active', 'now')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        for table in ["agents", "agent_mail", "agent_events", "agent_notes"] {
+            assert!(table_exists(&conn, table), "{table} was not created");
+        }
+        assert_eq!(stored(&conn)[0].as_deref(), Some(ANSWER));
+        let jobs: i64 = conn
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1, "the migration lost a job");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 9);
     }
 }

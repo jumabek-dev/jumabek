@@ -497,6 +497,7 @@ impl SkillModule for TelegramBot {
                               are in place. Call this first if anything complains."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "status".to_string(),
@@ -504,6 +505,7 @@ impl SkillModule for TelegramBot {
                               already relaying messages."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "whoami".to_string(),
@@ -511,6 +513,7 @@ impl SkillModule for TelegramBot {
                               Use it to find the user's own chat id for allowed_chats."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "serve".to_string(),
@@ -520,6 +523,7 @@ impl SkillModule for TelegramBot {
                               empty, because a public bot would otherwise answer strangers."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: false,
             },
             MethodInfo {
                 method: "send".to_string(),
@@ -527,6 +531,7 @@ impl SkillModule for TelegramBot {
                               the result of something that finished."
                     .to_string(),
                 args_description: "chat_id | text. Example: 123456789 | сборка готова".to_string(),
+                read_only: false,
             },
         ]
     }

@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 pub const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -109,6 +109,61 @@ CREATE TABLE IF NOT EXISTS grant_audit (
     decided_by TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id      TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL,
+    role          TEXT,
+    parent_id     TEXT,
+    group_id      TEXT,
+    task_id       TEXT NOT NULL,
+    task          TEXT NOT NULL,
+    depth         INTEGER NOT NULL DEFAULT 0,
+    iteration     INTEGER NOT NULL DEFAULT 0,
+    status        TEXT NOT NULL,
+    doing         TEXT NOT NULL DEFAULT '',
+    task_json     TEXT,
+    status_cursor INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    ended_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_agents_parent ON agents(parent_id);
+CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
+
+CREATE TABLE IF NOT EXISTS agent_mail (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_agent     TEXT NOT NULL,
+    from_agent   TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    priority     TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    extra        TEXT,
+    created_at   TEXT NOT NULL,
+    delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_waiting ON agent_mail(to_agent, delivered_at);
+
+CREATE TABLE IF NOT EXISTS agent_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id   TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_agent ON agent_events(agent_id, id);
+
+CREATE TABLE IF NOT EXISTS agent_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    target     TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notes_target ON agent_notes(target, id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,

@@ -123,6 +123,11 @@ async function runExecute(params, execute) {
  * `methods` is a list of objects with `method`, `description` and
  * `args_description`. The validator refuses a skill that leaves any of them
  * empty, so describe them as if the reader has never seen the skill.
+ *
+ * An object may also carry `read_only: true` when calling that method changes
+ * nothing outside the skill (it only looks). Leave it out when unsure: a method
+ * without the flag is treated as one that may change things, and is refused in
+ * the agent's read-only work modes.
  */
 function run({
   name,
@@ -136,6 +141,7 @@ function run({
   console.log = console.error;
 
   const metadata = { name, version, description };
+  methods = methods.map((m) => ({ ...m, read_only: m.read_only === true }));
   const answer = (id, payload) => {
     protocol.write(`${JSON.stringify({ id, payload })}\n`);
   };

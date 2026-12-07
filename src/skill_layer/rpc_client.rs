@@ -188,7 +188,17 @@ impl SkillRpcClient {
     }
 
     pub async fn call(&self, method: &str, params: Option<String>) -> JumabekResult<SkillResponse> {
-        let mut pipes = self.pipes.lock().await;
+        let stopped = || {
+            JumabekError::SkillError(SkillError::ExecutionFailed(format!(
+                "'{}' was stopped because the agent that called it was; its process was killed",
+                self.metadata.name
+            )))
+        };
+
+        let mut pipes = tokio::select! {
+            pipes = self.pipes.lock() => pipes,
+            _ = crate::core::control::cancelled_here() => return Err(stopped()),
+        };
 
         if !self.alive.load(Ordering::Relaxed) {
             match self.restart(&mut pipes).await {
@@ -199,10 +209,27 @@ impl SkillRpcClient {
             }
         }
 
-        let result =
-            match tokio::time::timeout(self.timeout, Self::exchange(&mut pipes, method, params))
-                .await
-            {
+        // The agent that made this call can be stopped while it waits. When it
+        // is, the skill's whole process tree goes with it: a stopped agent
+        // leaves nothing running behind it.
+        let answered = {
+            let exchange =
+                tokio::time::timeout(self.timeout, Self::exchange(&mut pipes, method, params));
+            tokio::pin!(exchange);
+
+            tokio::select! {
+                answered = &mut exchange => Some(answered),
+                _ = crate::core::control::cancelled_here() => None,
+            }
+        };
+
+        let result = match answered {
+            None => {
+                pipes.group.kill_all();
+                let _ = pipes.child.kill().await;
+                Err(stopped())
+            }
+            Some(answered) => match answered {
                 Ok(result) => result,
                 Err(_) => {
                     pipes.group.kill_all();
@@ -216,7 +243,8 @@ impl SkillRpcClient {
                         ),
                     )))
                 }
-            };
+            },
+        };
 
         if result.is_err() {
             self.alive.store(false, Ordering::Relaxed);
@@ -485,6 +513,49 @@ mod orphan_tests {
             survivors, 0,
             "{} orphaned process(es) outlived the skill",
             survivors
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_the_agent_that_made_a_call_kills_the_command_it_was_waiting_on() {
+        let marker = "jumabek_stop_probe_marker";
+
+        let client = SkillRpcClient::spawn(&probe_binary())
+            .await
+            .expect("shell_executor must be built");
+
+        let command = if cfg!(windows) {
+            format!("Start-Sleep -Seconds 45 # {}", marker)
+        } else {
+            format!("sleep 45 # {}", marker)
+        };
+        let params =
+            serde_json::json!({ "method": "execute_command", "args": command }).to_string();
+
+        let switch = crate::core::control::Cancel::new();
+        let flip = switch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            flip.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let result = crate::core::control::CANCEL
+            .scope(switch, client.call("execute", Some(params)))
+            .await;
+
+        assert!(result.is_err(), "a stopped call came back as a success");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the call went on for {:?} after the agent was stopped",
+            started.elapsed()
+        );
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            marker_count(marker),
+            0,
+            "the command outlived the agent that was running it"
         );
     }
 }

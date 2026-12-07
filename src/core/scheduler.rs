@@ -143,6 +143,15 @@ pub fn subagent_ui(notifier: Arc<dyn Notifier>, agent_id: &str) -> impl UserInte
     }
 }
 
+/// For a turn the root takes on its own, with nobody typing: what it says goes
+/// out as lines, and what it would ask is refused like anywhere else detached.
+pub fn root_ui(notifier: Arc<dyn Notifier>) -> impl UserInterface {
+    DetachedUi {
+        notifier,
+        label: "agent".to_string(),
+    }
+}
+
 struct SilentNotifier;
 
 impl Notifier for SilentNotifier {

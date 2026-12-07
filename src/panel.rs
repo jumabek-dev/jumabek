@@ -10,7 +10,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::core::agents::{AgentEntry, State};
 use crate::core::board::{EVERYONE, Entry, Group, Kind};
@@ -110,9 +110,9 @@ impl Panel {
 fn colour_of(state: State) -> Color {
     match state {
         State::Running => Color::Green,
-        State::AwaitingPermission => Color::Yellow,
+        State::AwaitingPermission | State::Paused => Color::Yellow,
         State::Failed => Color::Red,
-        State::Finished => Color::DarkGray,
+        State::Finished | State::Stopped | State::Waiting => Color::DarkGray,
     }
 }
 
@@ -146,10 +146,7 @@ fn agent_rows(running: &Running) -> Vec<ListItem<'_>> {
                         Style::default().fg(colour_of(entry.state)),
                     ),
                     Span::styled(
-                        format!(
-                            "  {}/{}  {}s",
-                            entry.iteration, entry.max_iterations, entry.seconds
-                        ),
+                        format!("  iteration {}  {}s", entry.iteration, entry.seconds),
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]),
@@ -296,23 +293,14 @@ fn draw_strip(frame: &mut ratatui::Frame, area: Rect, panel: &Panel) {
         return;
     };
 
-    let used = group.spent.min(group.budget);
-    let share = if group.budget == 0 {
-        0.0
-    } else {
-        used as f64 / group.budget as f64
-    };
-
     frame.render_widget(
-        Gauge::default()
+        Paragraph::new(format!("{} shared iterations so far", group.spent))
+            .style(Style::default().fg(Color::Blue))
             .block(Block::default().borders(Borders::ALL).title(format!(
                 " {} · {} ",
                 group.id,
                 flatten(&group.goal, 60)
-            )))
-            .gauge_style(Style::default().fg(if share > 0.8 { Color::Red } else { Color::Blue }))
-            .ratio(share.clamp(0.0, 1.0))
-            .label(format!("{} of {} shared iterations", used, group.budget)),
+            ))),
         area,
     );
 }
@@ -390,18 +378,16 @@ mod tests {
     use chrono::Utc;
 
     fn agent(id: &str, group: Option<&str>) -> AgentEntry {
-        let mut entry = AgentEntry::new(id, "do a thing")
-            .belonging(group.map(str::to_string), None)
-            .allowed(10);
+        let mut entry =
+            AgentEntry::new(id, "do a thing").belonging(group.map(str::to_string), None);
         entry.doing = "skill · shell_executor.execute_command".to_string();
         entry
     }
 
-    fn group(id: &str, budget: u32, spent: u32) -> Group {
+    fn group(id: &str, spent: u32) -> Group {
         Group {
             id: id.to_string(),
             goal: "find the leak".to_string(),
-            budget,
             spent,
         }
     }
@@ -422,7 +408,7 @@ mod tests {
     fn running() -> Running {
         Running {
             agents: vec![agent("a", Some("g1")), agent("b", Some("g2"))],
-            groups: vec![group("g1", 40, 10), group("g2", 40, 39)],
+            groups: vec![group("g1", 10), group("g2", 39)],
             board: vec![
                 entry(1, "g1", EVERYONE),
                 entry(2, "g2", "researcher"),
@@ -584,8 +570,8 @@ mod tests {
         );
         assert!(screen.contains("the leak is in parse()"), "{screen}");
         assert!(
-            screen.contains("10 of 40 shared iterations"),
-            "the bottom strip did not show the shared budget\n{screen}"
+            screen.contains("10 shared iterations so far"),
+            "the bottom strip did not show the group's count\n{screen}"
         );
         assert!(
             screen.contains("find the leak"),
@@ -601,7 +587,7 @@ mod tests {
 
         assert!(screen.contains("board · g2"), "{screen}");
         assert!(
-            screen.contains("39 of 40 shared iterations"),
+            screen.contains("39 shared iterations so far"),
             "the strip did not follow the selection\n{screen}"
         );
     }
