@@ -100,8 +100,6 @@ pub struct Grant {
     pub skills: Vec<String>,
     #[serde(default)]
     pub new_skills: bool,
-    #[serde(default)]
-    pub risky: bool,
 }
 
 impl Grant {
@@ -128,7 +126,6 @@ impl Grant {
         Grant {
             skills,
             new_skills: self.new_skills && other.new_skills,
-            risky: self.risky && other.risky,
         }
     }
 
@@ -147,9 +144,6 @@ impl Grant {
         if self.new_skills {
             extras.push("may write new skills");
         }
-        if self.risky {
-            extras.push("may run commands the safety rules stop");
-        }
 
         if extras.is_empty() {
             skills
@@ -163,18 +157,30 @@ impl Grant {
 mod grant_tests {
     use super::*;
 
-    fn grant(skills: &[&str], new_skills: bool, risky: bool) -> Grant {
+    fn grant(skills: &[&str], new_skills: bool) -> Grant {
         Grant {
             skills: skills.iter().map(|s| s.to_string()).collect(),
             new_skills,
-            risky,
         }
     }
 
     #[test]
+    fn a_grant_written_with_the_old_risky_flag_still_loads() {
+        let old: Grant =
+            serde_json::from_str(r#"{"skills":["telegram"],"new_skills":true,"risky":true}"#)
+                .expect("an old grant with the dead flag did not load");
+
+        assert_eq!(old, grant(&["telegram"], true));
+
+        let ceiling: Grant = toml::from_str("skills = [\"*\"]\nnew_skills = false\nrisky = true\n")
+            .expect("an old config with the dead flag did not load");
+        assert_eq!(ceiling, grant(&["*"], false));
+    }
+
+    #[test]
     fn asking_a_peer_cannot_reach_past_what_the_asker_already_had() {
-        let asker = grant(&["searxng_search"], false, false);
-        let peer = grant(&["shell_executor", "searxng_search"], true, true);
+        let asker = grant(&["searxng_search"], false);
+        let peer = grant(&["shell_executor", "searxng_search"], true);
 
         let effective = peer.narrow(&asker);
 
@@ -184,21 +190,20 @@ mod grant_tests {
             "an agent laundered its way to the shell through a peer"
         );
         assert!(!effective.new_skills, "writing skills leaked sideways");
-        assert!(!effective.risky, "the risky flag leaked sideways");
     }
 
     #[test]
     fn two_agents_that_share_nothing_end_up_able_to_do_nothing() {
-        let a = grant(&["telegram"], false, false);
-        let b = grant(&["shell_executor"], false, false);
+        let a = grant(&["telegram"], false);
+        let b = grant(&["shell_executor"], false);
 
         assert!(a.narrow(&b).skills.is_empty());
     }
 
     #[test]
     fn a_wildcard_gives_way_to_the_narrower_side() {
-        let open = grant(&["*"], true, true);
-        let tight = grant(&["telegram"], false, false);
+        let open = grant(&["*"], true);
+        let tight = grant(&["telegram"], false);
 
         assert_eq!(open.narrow(&tight).skills, vec!["telegram"]);
         assert_eq!(tight.narrow(&open).skills, vec!["telegram"]);
@@ -206,35 +211,30 @@ mod grant_tests {
 
     #[test]
     fn narrowing_never_hands_out_a_flag_neither_side_had() {
-        let a = grant(&["*"], true, false);
-        let b = grant(&["*"], false, true);
+        let a = grant(&["*"], true);
+        let b = grant(&["*"], false);
 
         let effective = a.narrow(&b);
         assert!(!effective.new_skills);
-        assert!(!effective.risky);
     }
 
     #[test]
     fn a_request_above_the_ceiling_is_seen_as_above_it() {
-        let ceiling = grant(&["*"], false, false);
+        let ceiling = grant(&["*"], false);
 
-        assert!(grant(&["shell_executor"], false, false).within(&ceiling));
+        assert!(grant(&["shell_executor"], false).within(&ceiling));
         assert!(
-            !grant(&["shell_executor"], true, false).within(&ceiling),
+            !grant(&["shell_executor"], true).within(&ceiling),
             "writing new skills slipped past a ceiling that forbids it"
-        );
-        assert!(
-            !grant(&[], false, true).within(&ceiling),
-            "running risky commands slipped past a ceiling that forbids it"
         );
     }
 
     #[test]
     fn a_ceiling_that_names_skills_refuses_one_it_does_not_name() {
-        let ceiling = grant(&["telegram", "searxng_search"], false, false);
+        let ceiling = grant(&["telegram", "searxng_search"], false);
 
-        assert!(grant(&["telegram"], false, false).within(&ceiling));
-        assert!(!grant(&["shell_executor"], false, false).within(&ceiling));
+        assert!(grant(&["telegram"], false).within(&ceiling));
+        assert!(!grant(&["shell_executor"], false).within(&ceiling));
     }
 }
 
@@ -473,8 +473,6 @@ pub enum ActionType {
         skills: Vec<String>,
         #[serde(default)]
         new_skills: bool,
-        #[serde(default)]
-        risky: bool,
         #[serde(default, deserialize_with = "flexible_string")]
         why: String,
         #[serde(default)]
@@ -843,8 +841,7 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
                     "type": "object",
                     "properties": {
                         "skills": { "type": "array", "items": { "type": "string" } },
-                        "new_skills": { "type": "boolean" },
-                        "risky": { "type": "boolean" }
+                        "new_skills": { "type": "boolean" }
                     }
                 }
             },

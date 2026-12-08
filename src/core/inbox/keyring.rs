@@ -137,7 +137,6 @@ mod tests {
                     Grant {
                         skills: vec!["telegram".to_string()],
                         new_skills: false,
-                        risky: false,
                     },
                 )
             })
@@ -194,7 +193,6 @@ mod tests {
             Grant {
                 skills: vec!["*".to_string()],
                 new_skills: true,
-                risky: false,
             },
         );
         wide.extend(grants(&["telegram"]));

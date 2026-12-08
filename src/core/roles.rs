@@ -147,7 +147,7 @@ pub fn resolve(config: &Config, name: &str) -> Option<Role> {
     // A built-in that the config only touches for its level or model keeps the
     // parent's skills; naming any skill right is what narrows it.
     let grant = section
-        .filter(|s| base.is_none() || !s.skills.is_empty() || s.new_skills || s.risky)
+        .filter(|s| base.is_none() || !s.skills.is_empty() || s.new_skills)
         .map(|s| s.grant());
 
     Some(Role {

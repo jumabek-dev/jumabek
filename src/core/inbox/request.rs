@@ -123,7 +123,6 @@ mod tests {
         Grant {
             skills: vec!["shell_executor".to_string()],
             new_skills: false,
-            risky: false,
         }
     }
 
@@ -150,7 +149,6 @@ mod tests {
         let accepted = accept(body, grant()).unwrap();
 
         assert_eq!(accepted.grant, grant(), "a caller widened its own rights");
-        assert!(!accepted.grant.risky);
     }
 
     #[test]

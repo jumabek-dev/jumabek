@@ -1110,7 +1110,6 @@ async fn an_urgent_note_from_an_inbox_run_never_lets_the_root_act_outside_that_r
         Grant {
             skills: vec!["telegram".to_string()],
             new_skills: false,
-            risky: false,
         },
     )
     .await;
@@ -1538,7 +1537,6 @@ async fn a_confined_sub_reparented_to_the_root_after_restart_cannot_wake_it() {
     child.grant = Some(Grant {
         skills: vec!["telegram".to_string()],
         new_skills: false,
-        risky: false,
     });
     rig.agent
         .register_task(&child, Some(root.agent_id.clone()), AgentState::Running)
@@ -1580,7 +1578,6 @@ async fn an_auto_turn_is_skipped_while_mail_from_a_confined_sender_is_pending() 
         Grant {
             skills: vec!["telegram".to_string()],
             new_skills: false,
-            risky: false,
         },
     )
     .await;
@@ -1627,7 +1624,6 @@ async fn attaching_context_to_a_single_inbox_run_reaches_that_run() {
         Grant {
             skills: vec!["telegram".to_string()],
             new_skills: false,
-            risky: false,
         },
     )
     .await;
@@ -1670,7 +1666,6 @@ async fn a_pending_permission_request_from_a_job_blocks_the_unattended_root_turn
         Grant {
             skills: vec!["telegram".to_string()],
             new_skills: false,
-            risky: false,
         },
     )
     .await;
@@ -1893,6 +1888,7 @@ fn request_from(asker: &str, id: &str) -> crate::core::asking::Wanted {
             message: "which?".to_string(),
             options: Vec::new(),
         },
+        user_only: false,
     }
 }
 
@@ -2182,7 +2178,6 @@ async fn a_board_post_from_a_narrower_member_leaves_the_recipients_rights_alone(
     poster.grant = Some(Grant {
         skills: Vec::new(),
         new_skills: false,
-        risky: false,
     });
 
     say(&rig, &poster, board_post("", "found something")).await;

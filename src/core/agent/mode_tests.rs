@@ -321,7 +321,6 @@ pub(super) fn unattended() -> Grant {
     Grant {
         skills: vec!["*".to_string()],
         new_skills: false,
-        risky: false,
     }
 }
 
@@ -677,13 +676,11 @@ async fn auto_widens_rights_the_agent_called_critical_without_prompting() {
     task.grant = Some(Grant {
         skills: vec!["telegram".to_string()],
         new_skills: false,
-        risky: false,
     });
 
     let ask = ActionType::RequestGrant {
         skills: vec!["tool".to_string()],
         new_skills: false,
-        risky: false,
         why: "needs it".to_string(),
         critical: true,
     };
@@ -1056,4 +1053,295 @@ async fn a_doer_may_spawn_a_reader() {
     let (agent, _) = agent_with_no_model(WorkMode::Auto).await;
     let said = spawning(&agent, roles::DOER, "reader").await;
     assert!(!said.contains("[ROLE"), "{said}");
+}
+
+// ---- what a delegated agent needs confirmed goes to the user
+
+/// A sub-agent of the user's own root, working in the mode the agent is in.
+async fn delegate(agent: &Agent, role: &str) -> TaskObject {
+    let root = task_as(agent, roles::ORCHESTRATOR).await;
+    agent.new_child_task(&root, "do it", role, None).await
+}
+
+/// What the model was told, and what the interface was asked directly.
+type Outcome = (String, Vec<String>);
+
+fn run_meanwhile(
+    agent: &Arc<Agent>,
+    task: TaskObject,
+    actions: Vec<ActionType>,
+) -> tokio::task::JoinHandle<Outcome> {
+    let agent = Arc::clone(agent);
+    tokio::spawn(async move {
+        let mut ui = Ui::saying(true);
+        let said = told(&agent, &mut ui, &task, actions).await;
+        (said, ui.permissions)
+    })
+}
+
+async fn the_request_that_arrives(agent: &Agent) -> crate::core::asking::Wanted {
+    for _ in 0..500 {
+        if let Some(wanted) = agent.outstanding().await.into_iter().next() {
+            return wanted;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nothing was put to the user");
+}
+
+async fn finished_with(run: tokio::task::JoinHandle<Outcome>) -> Outcome {
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("the agent never moved again")
+        .expect("the run panicked")
+}
+
+#[tokio::test]
+async fn in_manual_mode_a_doers_command_waits_for_the_users_allow() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Manual).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let run = run_meanwhile(&agent, doer, vec![execute("change", "tidy up")]);
+
+    let asked = the_request_that_arrives(&agent).await;
+    assert!(asked.line().contains("tool::change"), "{}", asked.line());
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "it ran before the user said yes"
+    );
+    assert!(!run.is_finished(), "it did not wait");
+
+    agent
+        .decide(&asked.id, crate::core::asking::Reply::Allowed(true))
+        .await
+        .expect("the user's answer was not taken");
+
+    let (said, direct) = finished_with(run).await;
+    assert!(said.contains("change ran"), "{said}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(
+        direct.is_empty(),
+        "the detached interface was asked: {direct:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_denied_doer_command_does_not_run() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Manual).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let run = run_meanwhile(&agent, doer, vec![execute("change", "tidy up")]);
+
+    let asked = the_request_that_arrives(&agent).await;
+    agent
+        .decide(&asked.id, crate::core::asking::Reply::Allowed(false))
+        .await
+        .expect("the user's answer was not taken");
+
+    let (said, _) = finished_with(run).await;
+    assert!(said.contains("did not allow"), "{said}");
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "a refused command ran");
+}
+
+#[tokio::test]
+async fn in_manual_mode_a_builder_may_write_a_skill_after_the_user_allows_it() {
+    let (agent, _) = agent_with_no_model(WorkMode::Manual).await;
+    let builder = delegate(&agent, roles::BUILDER).await;
+    let run = run_meanwhile(&agent, builder, vec![chunk("newtool")]);
+
+    let asked = the_request_that_arrives(&agent).await;
+    assert!(asked.line().contains("newtool"), "{}", asked.line());
+    assert!(!agent.engine.is_approved("newtool").await);
+
+    agent
+        .decide(&asked.id, crate::core::asking::Reply::Allowed(true))
+        .await
+        .expect("the user's answer was not taken");
+
+    let (said, direct) = finished_with(run).await;
+    assert!(!said.contains("PERMISSION ERROR"), "{said}");
+    assert!(agent.engine.is_approved("newtool").await);
+    assert!(
+        direct.is_empty(),
+        "the detached interface was asked: {direct:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_safety_match_in_a_sub_agent_asks_the_user_in_manual_mode() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Manual).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let run = run_meanwhile(&agent, doer, vec![execute("change", "rm -rf /tmp/build")]);
+
+    let asked = the_request_that_arrives(&agent).await;
+    assert!(
+        asked.line().contains("safety rule"),
+        "the safety match was not explained: {}",
+        asked.line()
+    );
+    assert!(!asked.line().contains("(low risk)"), "{}", asked.line());
+
+    agent
+        .decide(&asked.id, crate::core::asking::Reply::Allowed(true))
+        .await
+        .expect("the user's answer was not taken");
+
+    let (said, _) = finished_with(run).await;
+    assert!(said.contains("change ran"), "{said}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(
+        agent.outstanding().await.is_empty(),
+        "the user was asked twice for one command"
+    );
+}
+
+#[tokio::test]
+async fn the_orchestrator_cannot_allow_a_request_meant_for_the_user() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Manual).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let run = run_meanwhile(&agent, doer, vec![execute("change", "tidy up")]);
+    let asked = the_request_that_arrives(&agent).await;
+
+    let orchestrator = task_as(&agent, roles::ORCHESTRATOR).await;
+    let decide = ActionType::Decide {
+        id: asked.id.clone(),
+        allow: true,
+        answer: String::new(),
+        why: "looks fine".to_string(),
+    };
+    let said = told(&agent, &mut Ui::saying(true), &orchestrator, vec![decide]).await;
+
+    assert!(said.contains("[DECIDE REFUSED]"), "{said}");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the orchestrator let it run"
+    );
+    assert_eq!(
+        agent.outstanding().await.len(),
+        1,
+        "the request was settled"
+    );
+
+    let listed = told(
+        &agent,
+        &mut Ui::saying(true),
+        &orchestrator,
+        vec![ActionType::Decide {
+            id: "nothing".to_string(),
+            allow: true,
+            answer: String::new(),
+            why: String::new(),
+        }],
+    )
+    .await;
+    assert!(
+        !listed.contains(&asked.id),
+        "the orchestrator was shown the user's request: {listed}"
+    );
+
+    run.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jobs_sub_agent_in_manual_mode_is_still_denied_without_asking() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Manual).await;
+    let mut parent = task_as(&agent, roles::ORCHESTRATOR).await;
+    parent.unattended = true;
+    let mut child = agent
+        .new_child_task(&parent, "do it", roles::DOER, None)
+        .await;
+    child.grant = Some(unattended());
+    assert!(
+        child.unattended,
+        "the job's child was taken for an attended one"
+    );
+
+    let mut ui = Ui::saying(true);
+    let said = told(
+        &agent,
+        &mut ui,
+        &child,
+        vec![execute("change", "rm -rf /tmp/build")],
+    )
+    .await;
+    assert!(said.contains("NOT GRANTED"), "{said}");
+
+    let said = told(&agent, &mut ui, &child, vec![permission()]).await;
+    assert!(said.contains("[PERMISSION ERROR] denied"), "{said}");
+
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(ui.permissions.is_empty(), "the interface was asked");
+    assert!(
+        agent.outstanding().await.iter().all(|w| !w.user_only),
+        "the user was asked about an unattended run"
+    );
+}
+
+#[tokio::test]
+async fn in_auto_mode_a_doer_never_asks() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Auto).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let mut ui = Ui::saying(false);
+
+    let said = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        told(&agent, &mut ui, &doer, vec![execute("change", "tidy up")]),
+    )
+    .await
+    .expect("an auto-mode doer waited for somebody");
+
+    assert!(said.contains("change ran"), "{said}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(ui.permissions.is_empty());
+    assert!(agent.outstanding().await.is_empty());
+}
+
+#[tokio::test]
+async fn stopping_a_waiting_doer_cancels_its_pending_request() {
+    let (agent, runs) = agent_with_no_model(WorkMode::Manual).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let cancel = crate::core::control::Cancel::new();
+
+    let run = {
+        let agent = Arc::clone(&agent);
+        let cancel = cancel.clone();
+        tokio::spawn(crate::core::control::CANCEL.scope(cancel, async move {
+            let mut ui = Ui::saying(true);
+            told(&agent, &mut ui, &doer, vec![execute("change", "tidy up")]).await
+        }))
+    };
+
+    the_request_that_arrives(&agent).await;
+    cancel.cancel();
+
+    let said = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("a stopped doer kept waiting")
+        .expect("the run panicked");
+
+    assert!(said.contains("did not allow"), "{said}");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(
+        agent.outstanding().await.is_empty(),
+        "the request outlived the agent that asked"
+    );
+}
+
+#[tokio::test]
+async fn the_pending_request_names_the_asking_agent_and_role() {
+    let (agent, _) = agent_with_no_model(WorkMode::Manual).await;
+    let doer = delegate(&agent, roles::DOER).await;
+    let id = doer.agent_id.clone();
+    let run = run_meanwhile(&agent, doer, vec![execute("change", "tidy up")]);
+
+    let asked = the_request_that_arrives(&agent).await;
+
+    assert_eq!(asked.asked_by, id);
+    assert_eq!(asked.role.as_deref(), Some(roles::DOER));
+    assert!(asked.user_only);
+    assert!(asked.line().contains(&id[..8]), "{}", asked.line());
+    assert!(asked.line().contains("doer"), "{}", asked.line());
+    assert!(asked.how_to_answer().contains(&asked.id));
+
+    run.abort();
 }

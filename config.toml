@@ -115,15 +115,13 @@ ask_timeout_sec = 300
 [inbox.grants.selftest]
 skills = []
 new_skills = false
-risky = false
 
 [inbox.grants.telegram]
 skills = ["telegram", "shell_executor"]
 new_skills = false
-risky = false
 
 [grants]
-ceiling = { skills = ["*"], new_skills = false, risky = false }
+ceiling = { skills = ["*"], new_skills = false }
 
 [roles.researcher]
 prompt = "You find things out and report what you actually saw. You never guess, and you say plainly when something could not be confirmed."

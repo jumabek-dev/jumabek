@@ -1472,6 +1472,7 @@ impl Agent {
             asked_by: task.agent_id.clone(),
             role: task.role.clone(),
             ask,
+            user_only: false,
         };
 
         let id = wanted.id.clone();
@@ -1565,11 +1566,28 @@ impl Agent {
     /// may, and the root may while somebody is at the keyboard. Nothing in a
     /// turn nobody is watching may, since it would be answering for the user.
     async fn may_settle(&self, task: &TaskObject, wanted: &crate::core::asking::Wanted) -> bool {
+        // A request meant for the user is the user's to settle, whoever is asking
+        // on their behalf.
+        if wanted.user_only {
+            return false;
+        }
+        if !self.user_is_behind(task).await {
+            return false;
+        }
+        if self.parent_of(&wanted.asked_by).await.as_deref() == Some(task.agent_id.as_str()) {
+            return true;
+        }
+        kind_of(task) == AgentKind::Main
+    }
+
+    /// Whether the user is behind this agent: it descends from a turn they
+    /// started, and nothing in the line is a job, an inbox run or an unattended
+    /// turn. A job or inbox run began on its own, so neither it nor anything it
+    /// spawned has the user behind it.
+    async fn user_is_behind(&self, task: &TaskObject) -> bool {
         if control::unattended() || task.unattended {
             return false;
         }
-        // A job or inbox run began on its own, so neither it nor anything it
-        // spawned has the user behind it.
         let mut at = Some(task.agent_id.clone());
         for _ in 0..16 {
             let Some(id) = at else { break };
@@ -1584,10 +1602,55 @@ impl Agent {
             }
             at = entry.parent_id;
         }
-        if self.parent_of(&wanted.asked_by).await.as_deref() == Some(task.agent_id.as_str()) {
-            return true;
-        }
-        kind_of(task) == AgentKind::Main
+        true
+    }
+
+    /// Manual mode, an agent the user's own root delegated to: what it needs
+    /// confirmed goes to the user, not to the model above it and not to a
+    /// detached interface that would refuse for want of anybody to ask.
+    async fn asks_the_user(&self, task: &TaskObject) -> bool {
+        task.depth > 0 && task.mode == WorkMode::Manual && self.user_is_behind(task).await
+    }
+
+    /// Puts a request to the person at the keyboard and waits as long as it
+    /// takes: there is no clock on it. Stopping the agent is the only other way
+    /// out, and it leaves the request refused. No agent may settle it for them.
+    async fn ask_the_user(
+        &self,
+        task: &TaskObject,
+        ask: crate::core::asking::Ask,
+    ) -> Option<crate::core::asking::Reply> {
+        use crate::core::asking::Wanted;
+
+        let wanted = Wanted {
+            id: short_id(&uuid::Uuid::new_v4().to_string()),
+            asked_by: task.agent_id.clone(),
+            role: task.role.clone(),
+            ask,
+            user_only: true,
+        };
+
+        let id = wanted.id.clone();
+        let said = wanted.line();
+        let how = wanted.how_to_answer();
+        let answer = self.waiting.open(wanted).await;
+
+        self.tell(format!("{}  ? {} · {}", BELL, said, how));
+        self.note(
+            &task.agent_id,
+            EventKind::Status,
+            &format!("WAITING FOR THE USER #{} · {} · {}", id, said, how),
+        )
+        .await;
+
+        let reply = tokio::select! {
+            reply = answer => reply.ok(),
+            _ = crate::core::control::cancelled_here() => None,
+        };
+
+        // Answered, this is already gone. Stopped, it must not linger in the list.
+        self.waiting.close(&id).await;
+        reply
     }
 
     /// What is waiting that this agent is allowed to settle.
@@ -1978,7 +2041,7 @@ impl Agent {
 
                 if flagged.is_none()
                     && task.mode.confirms_every_command()
-                    && !nobody_to_ask(task)
+                    && (!nobody_to_ask(task) || self.asks_the_user(task).await)
                     && !self.confirm_command(ui, task, module, method, args).await?
                 {
                     results.push(format!(
@@ -2096,7 +2159,12 @@ impl Agent {
                             description: description.clone(),
                             risk_level: risk_level.clone(),
                         };
-                        crate::core::asking::granted(self.ask_upward(task, asked).await.as_ref())
+                        let reply = if self.asks_the_user(task).await {
+                            self.ask_the_user(task, asked).await
+                        } else {
+                            self.ask_upward(task, asked).await
+                        };
+                        crate::core::asking::granted(reply.as_ref())
                     } else {
                         ui.ask_permission(action, description, risk_level).await?
                     };
@@ -2137,7 +2205,11 @@ impl Agent {
                             options: options.iter().map(|o| o.label.clone()).collect(),
                         };
 
-                        let heard = self.ask_upward(task, asked).await;
+                        let heard = if self.asks_the_user(task).await {
+                            self.ask_the_user(task, asked).await
+                        } else {
+                            self.ask_upward(task, asked).await
+                        };
                         self.agents.waiting(&task.agent_id, false).await;
 
                         results.push(match heard {
@@ -2586,11 +2658,21 @@ impl Agent {
                     if let Some(wanted) = self.waiting.peek(named).await
                         && !self.may_settle(task, &wanted).await
                     {
-                        results.push(format!(
-                            "[DECIDE REFUSED] #{} is not yours to settle: only whoever spawned \
-                             the agent that asked, or the root while the user is present, may.",
-                            named
-                        ));
+                        results.push(if wanted.user_only {
+                            format!(
+                                "[DECIDE REFUSED] #{} is for the user alone: they have been \
+                                 asked and the agent waits for their answer. No agent can \
+                                 answer it for them, you included.",
+                                named
+                            )
+                        } else {
+                            format!(
+                                "[DECIDE REFUSED] #{} is not yours to settle: only whoever \
+                                 spawned the agent that asked, or the root while the user is \
+                                 present, may.",
+                                named
+                            )
+                        });
                         continue;
                     }
                     let reply = if answer.trim().is_empty() {
@@ -2635,14 +2717,12 @@ impl Agent {
                 ActionType::RequestGrant {
                     skills,
                     new_skills,
-                    risky,
                     why,
                     critical,
                 } => {
                     let wanted = Grant {
                         skills: skills.clone(),
                         new_skills: *new_skills,
-                        risky: *risky,
                     };
                     results.push(self.expand_grant(ui, task, &wanted, why, *critical).await?);
                 }
@@ -2696,7 +2776,27 @@ impl Agent {
                         };
 
                         let auto = task.mode.grants_permission_requests();
-                        let allowed = auto || ui.ask_permission(&what, &description, risk).await?;
+                        let allowed = if auto {
+                            true
+                        } else if self.asks_the_user(task).await {
+                            // The builder is always a sub-agent; its detached
+                            // interface cannot ask, so the user is asked directly.
+                            self.agents.waiting(&task.agent_id, true).await;
+                            let reply = self
+                                .ask_the_user(
+                                    task,
+                                    crate::core::asking::Ask::Permission {
+                                        action: what.clone(),
+                                        description: description.clone(),
+                                        risk_level: risk.to_string(),
+                                    },
+                                )
+                                .await;
+                            self.agents.waiting(&task.agent_id, false).await;
+                            crate::core::asking::granted(reply.as_ref())
+                        } else {
+                            ui.ask_permission(&what, &description, risk).await?
+                        };
 
                         self.memory
                             .log(
@@ -3050,11 +3150,7 @@ impl Agent {
                         first_line(job_task),
                         grant.describe()
                     ),
-                    if grant.risky || grant.new_skills {
-                        "high"
-                    } else {
-                        "medium"
-                    },
+                    if grant.new_skills { "high" } else { "medium" },
                 )
                 .await?;
 
@@ -3217,9 +3313,22 @@ impl Agent {
         args: &str,
     ) -> JumabekResult<bool> {
         self.agents.waiting(&task.agent_id, true).await;
-        let allowed = ui
-            .ask_permission(&format!("{}::{}", module, method), args, "low")
-            .await;
+        let allowed = if self.asks_the_user(task).await {
+            let reply = self
+                .ask_the_user(
+                    task,
+                    crate::core::asking::Ask::Permission {
+                        action: format!("run {}::{}", module, method),
+                        description: args.to_string(),
+                        risk_level: "low".to_string(),
+                    },
+                )
+                .await;
+            Ok(crate::core::asking::granted(reply.as_ref()))
+        } else {
+            ui.ask_permission(&format!("{}::{}", module, method), args, "low")
+                .await
+        };
         self.agents.waiting(&task.agent_id, false).await;
         let allowed = allowed?;
 
@@ -3253,28 +3362,45 @@ impl Agent {
             return Ok(None);
         };
 
-        if let Some(grant) = &task.grant
-            && !grant.risky
-        {
+        let description = format!(
+            "{}
+
+Blocked by a safety rule: {}.",
+            args, verdict.reason
+        );
+        let asks_the_user = self.asks_the_user(task).await;
+
+        // Nobody is behind a job or an inbox run to override a safety rule.
+        if task.grant.is_some() && !asks_the_user {
             return Ok(Some(StepOutcome::Aborted(format!(
-                "[NOT GRANTED] a safety rule stops this ({}), and this job was not given the \
-                 right to override one: {}",
+                "[NOT GRANTED] a safety rule stops this ({}), and nobody is there to \
+                 override one for this run: {}",
                 verdict.reason, args
             ))));
         }
 
-        let allowed = ui
-            .ask_permission(
+        let allowed = if asks_the_user {
+            self.agents.waiting(&task.agent_id, true).await;
+            let reply = self
+                .ask_the_user(
+                    task,
+                    crate::core::asking::Ask::Permission {
+                        action: format!("run {}::{}", module, method),
+                        description,
+                        risk_level: verdict.risk.as_str().to_string(),
+                    },
+                )
+                .await;
+            self.agents.waiting(&task.agent_id, false).await;
+            crate::core::asking::granted(reply.as_ref())
+        } else {
+            ui.ask_permission(
                 &format!("{}::{}", module, method),
-                &format!(
-                    "{}
-
-Blocked by a safety rule: {}.",
-                    args, verdict.reason
-                ),
+                &description,
                 verdict.risk.as_str(),
             )
-            .await?;
+            .await?
+        };
 
         self.memory
             .log(
@@ -3646,7 +3772,6 @@ fn widen(current: &Grant, extra: &Grant) -> Grant {
     Grant {
         skills,
         new_skills: current.new_skills || extra.new_skills,
-        risky: current.risky || extra.risky,
     }
 }
 
@@ -3726,7 +3851,7 @@ fn decide_grant(
         return Verdict::NotUnderGrant;
     }
 
-    if wanted.skills.is_empty() && !wanted.new_skills && !wanted.risky {
+    if wanted.skills.is_empty() && !wanted.new_skills {
         return Verdict::NothingAsked;
     }
 
@@ -3954,11 +4079,10 @@ mod subagent_tests {
         );
     }
 
-    fn grant(skills: &[&str], new_skills: bool, risky: bool) -> Grant {
+    fn grant(skills: &[&str], new_skills: bool) -> Grant {
         Grant {
             skills: skills.iter().map(|s| s.to_string()).collect(),
             new_skills,
-            risky,
         }
     }
 
@@ -4005,29 +4129,25 @@ mod subagent_tests {
 
     #[test]
     fn a_sideways_request_narrows_the_agent_that_answers_it() {
-        let mut task = task_with(Some(grant(&["shell_executor", "telegram"], true, true)));
+        let mut task = task_with(Some(grant(&["shell_executor", "telegram"], true)));
 
         control::apply_mail(
             &mut task,
-            &[mail_with(Some(grant(&["telegram"], false, false)), None)],
+            &[mail_with(Some(grant(&["telegram"], false)), None)],
         );
 
         let now = task.grant.expect("the grant went missing");
         assert_eq!(now.skills, vec!["telegram"]);
         assert!(!now.new_skills, "the asker's answer kept a right it lacked");
-        assert!(!now.risky);
     }
 
     #[test]
     fn a_granted_right_arrives_on_the_next_turn_and_adds_to_what_was_there() {
-        let mut task = task_with(Some(grant(&["telegram"], false, false)));
+        let mut task = task_with(Some(grant(&["telegram"], false)));
 
         control::apply_mail(
             &mut task,
-            &[mail_with(
-                None,
-                Some(grant(&["shell_executor"], false, false)),
-            )],
+            &[mail_with(None, Some(grant(&["shell_executor"], false)))],
         );
 
         let now = task.grant.expect("the grant went missing");
@@ -4037,28 +4157,27 @@ mod subagent_tests {
 
     #[test]
     fn a_narrowing_that_lands_after_a_widening_still_wins() {
-        let mut task = task_with(Some(grant(&["telegram"], false, false)));
+        let mut task = task_with(Some(grant(&["telegram"], false)));
 
         control::apply_mail(
             &mut task,
             &[
-                mail_with(None, Some(grant(&["shell_executor"], true, true))),
-                mail_with(Some(grant(&["telegram"], false, false)), None),
+                mail_with(None, Some(grant(&["shell_executor"], true))),
+                mail_with(Some(grant(&["telegram"], false)), None),
             ],
         );
 
         let now = task.grant.expect("the grant went missing");
         assert_eq!(now.skills, vec!["telegram"]);
-        assert!(!now.risky);
     }
 
     fn ceiling() -> Grant {
-        grant(&["*"], false, false)
+        grant(&["*"], false)
     }
 
     #[test]
     fn an_agent_under_no_grant_is_told_there_is_nothing_to_widen() {
-        let verdict = decide_grant(None, &grant(&["x"], false, false), &ceiling(), false, true);
+        let verdict = decide_grant(None, &grant(&["x"], false), &ceiling(), false, true);
         assert_eq!(verdict, Verdict::NotUnderGrant);
         assert!(!verdict.decides_anything());
     }
@@ -4066,8 +4185,8 @@ mod subagent_tests {
     #[test]
     fn asking_for_nothing_in_particular_decides_nothing() {
         let verdict = decide_grant(
-            Some(&grant(&["a"], false, false)),
-            &grant(&[], false, false),
+            Some(&grant(&["a"], false)),
+            &grant(&[], false),
             &ceiling(),
             false,
             true,
@@ -4079,8 +4198,8 @@ mod subagent_tests {
     fn an_ordinary_request_inside_the_ceiling_is_settled_by_the_main_agent() {
         assert_eq!(
             decide_grant(
-                Some(&grant(&["a"], false, false)),
-                &grant(&["searxng_search"], false, false),
+                Some(&grant(&["a"], false)),
+                &grant(&["searxng_search"], false),
                 &ceiling(),
                 false,
                 true,
@@ -4093,8 +4212,8 @@ mod subagent_tests {
     fn a_critical_request_waits_for_the_user_when_the_user_is_there() {
         assert_eq!(
             decide_grant(
-                Some(&grant(&["a"], false, false)),
-                &grant(&["searxng_search"], false, false),
+                Some(&grant(&["a"], false)),
+                &grant(&["searxng_search"], false),
                 &ceiling(),
                 true,
                 true,
@@ -4107,8 +4226,8 @@ mod subagent_tests {
     fn a_critical_request_with_nobody_at_the_keyboard_goes_up_instead_of_waiting() {
         assert_eq!(
             decide_grant(
-                Some(&grant(&["a"], false, false)),
-                &grant(&["searxng_search"], false, false),
+                Some(&grant(&["a"], false)),
+                &grant(&["searxng_search"], false),
                 &ceiling(),
                 true,
                 false,
@@ -4122,8 +4241,8 @@ mod subagent_tests {
         for (critical, present) in [(false, true), (true, true), (true, false)] {
             assert_eq!(
                 decide_grant(
-                    Some(&grant(&["a"], false, false)),
-                    &grant(&[], true, false),
+                    Some(&grant(&["a"], false)),
+                    &grant(&[], true),
                     &ceiling(),
                     critical,
                     present,
@@ -4180,6 +4299,7 @@ mod subagent_tests {
                     message: "which?".to_string(),
                     options: Vec::new(),
                 },
+                user_only: false,
             })
             .await;
 

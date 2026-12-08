@@ -32,6 +32,9 @@ pub struct Wanted {
     pub asked_by: String,
     pub role: Option<String>,
     pub ask: Ask,
+    /// Meant for the person at the keyboard and nobody else: no agent, however
+    /// senior, may settle it with `Decide`.
+    pub user_only: bool,
 }
 
 impl Wanted {
@@ -189,6 +192,7 @@ mod tests {
                 description: "340 files under target/".to_string(),
                 risk_level: "medium".to_string(),
             },
+            user_only: false,
         }
     }
 
@@ -201,6 +205,7 @@ mod tests {
                 message: message.to_string(),
                 options: Vec::new(),
             },
+            user_only: false,
         }
     }
 

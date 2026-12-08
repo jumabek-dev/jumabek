@@ -461,7 +461,6 @@ mod tests {
         let narrower = Grant {
             skills: vec!["telegram".to_string()],
             new_skills: false,
-            risky: false,
         };
         mailbox
             .post(note("a", "ask").narrowing(Some(narrower.clone())))

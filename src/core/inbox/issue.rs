@@ -105,7 +105,7 @@ pub fn grant_body(skills: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
 
-    format!("skills = [{}]\nnew_skills = false\nrisky = false", listed)
+    format!("skills = [{}]\nnew_skills = false", listed)
 }
 
 fn rewrite(path: &Path, change: impl FnOnce(&str) -> String) -> JumabekResult<()> {
@@ -209,7 +209,7 @@ mod tests {
         let body = grant_body(&["telegram".to_string()]);
 
         assert!(body.contains("new_skills = false"));
-        assert!(body.contains("risky = false"));
+        assert!(!body.contains("risky"));
     }
 
     #[test]

@@ -42,8 +42,6 @@ pub struct RoleSection {
     pub skills: Vec<String>,
     #[serde(default)]
     pub new_skills: bool,
-    #[serde(default)]
-    pub risky: bool,
     /// Which of `[llm.intelligence]` answers for this role. Unset: the role's
     /// own default (built-in roles have one; a role of your own gets medium).
     #[serde(default)]
@@ -58,7 +56,6 @@ impl RoleSection {
         crate::core::task::Grant {
             skills: self.skills.clone(),
             new_skills: self.new_skills,
-            risky: self.risky,
         }
     }
 }
@@ -81,7 +78,6 @@ fn default_ceiling() -> crate::core::task::Grant {
     crate::core::task::Grant {
         skills: vec!["*".to_string()],
         new_skills: false,
-        risky: false,
     }
 }
 

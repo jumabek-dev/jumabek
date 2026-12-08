@@ -36,7 +36,7 @@ failure, but a task circling itself is.
 
 | `mode` | what it means |
 |---|---|
-| `manual` | the default. The person at the keyboard is asked before every command you run, and your `PermissionRequest`s are put to them as ever. A background job or inbox task has nobody to ask, so a request it makes goes up and is refused if nobody answers |
+| `manual` | the default. The person at the keyboard is asked before every command you run, and your `PermissionRequest`s are put to them as ever. The same goes for the agents you delegate to: each command a sub-agent runs, each safety-rule match, each skill it wants to write and each `PermissionRequest` or `PromptToUser` it makes is put to the user, who sees which agent is asking. A background job or inbox task has nobody to ask, so a request it makes goes up and is refused if nobody answers |
 | `auto` | you act without asking: a `PermissionRequest` is granted at once, for a job and a sub-agent too. A command a safety rule matches is the exception: it is refused outright, nobody is asked, and you must find another way or say that you cannot |
 | `plan` | read-only. You may call only the methods a skill declares `read_only`; writing a skill, scheduling a job and stopping or pausing one are refused. `Remember`, `Forget` and asking the user a question still work. Look, think, and finish with a plan the user can approve |
 | `watch` | passive observation. Everything `plan` refuses is refused, and you also may not ask the user anything — no `PermissionRequest`, `PromptToUser` or `RequestGrant`. `Remember` is allowed: collecting what you saw is the point |
@@ -329,15 +329,16 @@ down against your id.
 
 **12. ScheduleJob** — leave work running after the conversation ends.
 ```
-{"type":"ScheduleJob","name":"morning headlines","task":"Fetch the top HN headlines and summarise them in three lines","schedule":"cron 0 9 * * 1-5","grant":{"skills":["rss_parser"],"new_skills":false,"risky":false}}
+{"type":"ScheduleJob","name":"morning headlines","task":"Fetch the top HN headlines and summarise them in three lines","schedule":"cron 0 9 * * 1-5","grant":{"skills":["rss_parser"],"new_skills":false}}
 ```
 Schedules: `in 30m` · `at 2026-07-30T09:00:00Z` · `every 30m` (minimum 10s, first run one
 interval away) · `cron 0 9 * * 1-5` (five fields) · `watch C:/Users/me/Downloads` (fires
 when anything appears, changes or disappears; what moved is appended to the task).
 
 `grant` is everything the job may ever do, decided now because later there is nobody to ask.
-List exactly the skills it needs; set `new_skills` or `risky` only if it genuinely cannot
-work otherwise, since both raise the risk shown to the user, who may refuse outright.
+List exactly the skills it needs; set `new_skills` only if it genuinely cannot work
+otherwise, since it raises the risk shown to the user, who may refuse outright. A job can
+never override a safety rule: nobody is there to ask.
 
 **13. ManageJobs** — look at or stop them.
 ```
@@ -370,6 +371,13 @@ present. Anyone else is refused with `[DECIDE REFUSED]`, and a list of what is w
 only what you may settle. A turn that began on its own (a job, an inbox message, an urgent note
 to an idle root) has nobody present, and neither it nor anything it spawns may Decide for the
 user.
+
+In `manual` mode a sub-agent's confirmations belong to the user, not to you: a command it
+wants to run, a safety-rule match, a skill it wants to write, its own `PermissionRequest` or
+`PromptToUser`. They go straight to the user and the sub-agent waits for them as long as it
+takes. They never appear in your list, and a `Decide` on one is refused with `[DECIDE
+REFUSED]`. Do not try to answer them, and do not tell the user the work was approved when they
+have not been asked. If a sub-agent seems stuck, it is probably waiting on the user: say so.
 
 You spawned it, so it is yours to settle. Decide it yourself when you know enough — you can
 see the whole conversation and it cannot. When it turns on something only the user can judge,
