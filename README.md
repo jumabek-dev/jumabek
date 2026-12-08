@@ -135,7 +135,7 @@ Everything it does, in one picture. Dashed nodes are the honest ones.
 
 <br>
 
-Every skill is a separate process. It reads one JSON line on stdin and writes one JSON line on stdout. Write it in Rust, Python or Node. Drop the binary into `~/.jumabek/skills` and it exists. When a skill crashes, only that skill goes down. Methods can declare themselves read-only, which is what `plan` and `watch` rely on.
+Every skill is a separate process. It reads one JSON line on stdin and writes one JSON line on stdout. Write it in Rust, Python or Node. Drop the binary into `~/.jumabek/skills` and it is picked up at the next start. When a skill crashes, only that skill goes down. Methods can declare themselves read-only, which is what `plan` and `watch` rely on.
 
 </details>
 

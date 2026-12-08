@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JumaBek · an assistant that writes its own skills</title>
+<meta name="description" content="JumaBek runs on your machine. When it lacks a skill it asks, writes it, checks it in a container and installs it.">
+<meta name="theme-color" content="#efe7d2">
+<meta property="og:title" content="JumaBek">
+<meta property="og:description" content="An assistant that writes its own skills when it runs out of them.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="#top" aria-label="JumaBek home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>JumaBek</a>
+  <nav aria-label="Sections">
+    <a href="#tree">Tree</a><a href="#how">How it works</a><a href="#install">Install</a><a href="#safety">Safety</a>
+    <a class="gh" href="https://github.com/jumabek-dev/jumabek">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+<section class="hero" id="top">
+  <p class="kicker">Open source · Rust · runs on your machine</p>
+  <h1>An assistant that <em>writes its own skills</em> when it runs out of them.</h1>
+  <p class="lede">When JumaBek lacks a capability it says so, writes the missing skill and checks it in a container before it installs. In the default mode you approve the build first. It works with any OpenAI- or Anthropic-compatible endpoint.</p>
+  <div class="cta">
+    <a class="btn primary" href="#install">Install</a>
+    <a class="btn" href="#tree">Explore the tree</a>
+  </div>
+  <figure class="session">
+    <img src="assets/session.svg" alt="Illustrative session: no skill for the task, so it asks, writes, checks and installs" width="760" height="420">
+    <figcaption>Illustrative session, not a recording.</figcaption>
+  </figure>
+  <p class="quote">Juma is Friday in Kazakh. The one that came after Jarvis.</p>
+</section>
+
+<section id="tree" class="tree-sec" aria-labelledby="tree-h">
+  <div class="sec-head">
+    <h2 id="tree-h">The skill tree</h2>
+    <p>Six branches, thirty nodes: skills, self-build, memory, a team of roles, always-on work and guard rails. Pick a node to read what it does. Wide screens get the fan, narrow ones get tabs.</p>
+  </div>
+  <div class="hud" role="group" aria-label="Tree controls">
+    <button class="btn small" id="tour" type="button">Play tour</button>
+    <button class="btn small" id="reset" type="button">Reset</button>
+    <div class="prog" aria-live="polite"><span id="count">0 / 30</span><div class="bar"><i id="barfill"></i></div></div>
+  </div>
+  <div class="tree-wrap" id="treewrap">
+    <div class="fan" id="fan" aria-hidden="false"></div>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Branches"></div>
+    <ul class="list" id="list"></ul>
+  </div>
+  <aside class="detail" id="detail" aria-live="polite"><p class="muted">Pick a node.</p></aside>
+</section>
+
+<section id="how" class="how" aria-labelledby="how-h">
+  <div class="sec-head"><h2 id="how-h">How a new skill appears</h2><p>Six steps, in this order, every time.</p></div>
+  <ol class="steps">
+    <li><b>Ask</b><span>No skill matches, so it says so. In manual mode it asks you to approve the build.</span></li>
+    <li><b>Write</b><span>A builder agent writes the skill in Rust, Python or Node.</span></li>
+    <li><b>Build</b><span>Compiled or prepared in the skill's own language.</span></li>
+    <li><b>Preflight</b><span>Container with no network, read-only filesystem, capped resources, dropped capabilities.</span></li>
+    <li><b>Validate</b><span>Every declared method is called.</span></li>
+    <li><b>Install</b><span>Snapshotted first, so you can undo it.</span></li>
+  </ol>
+  <pre class="code" tabindex="0"><code>// a skill is a separate process: one JSON line in, one JSON line out
+
+// request, one line on stdin
+{"id":1,"method":"execute","params":"{\"method\":\"execute_command\",\"args\":\"ls\"}"}
+
+// response, one line on stdout
+{"id":1,"payload":{"Output":{"Text":"file1.txt\nfile2.txt"}}}</code></pre>
+</section>
+
+<section id="install" class="install" aria-labelledby="inst-h">
+  <div class="sec-head"><h2 id="inst-h">Install</h2><p>Pick your platform. Then run <code>jumabek doctor</code>.</p></div>
+  <div class="os" role="tablist" aria-label="Platform">
+    <button role="tab" aria-selected="true" data-os="win">Windows</button>
+    <button role="tab" aria-selected="false" data-os="nix">Linux · macOS</button>
+    <button role="tab" aria-selected="false" data-os="cargo">Cargo</button>
+  </div>
+  <div class="cmds">
+    <pre class="code" data-for="win" tabindex="0"><code>irm https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.ps1 | iex</code></pre>
+    <pre class="code" data-for="nix" tabindex="0" hidden><code>curl -fsSL https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.sh | bash</code></pre>
+    <pre class="code" data-for="cargo" tabindex="0" hidden><code>cargo install --git https://github.com/jumabek-dev/jumabek jumabek</code></pre>
+    <button class="btn small copy" id="copy" type="button">Copy</button>
+  </div>
+</section>
+
+<section id="safety" class="safety" aria-labelledby="safe-h">
+  <div class="sec-head"><h2 id="safe-h">Safety and known limits</h2></div>
+  <div class="two">
+    <div>
+      <h3>What protects you</h3>
+      <ul>
+        <li>Work modes: <code>manual</code> (default) confirms every command; <code>plan</code> and <code>watch</code> only run methods declared read-only; <code>watch</code> never interrupts you.</li>
+        <li>Hard rules, matched by the core, stop dangerous commands such as recursive deletes. Auto mode refuses them without asking.</li>
+        <li>You can attach to, pause or stop any running agent.</li>
+        <li>Every install is snapshotted and can be restored.</li>
+        <li>A spawned agent's skill grant is never wider than its parent's.</li>
+        <li>Each skill runs in its own process group and is killed as a unit when stopped. On Unix a hard kill of the agent can leave children behind.</li>
+      </ul>
+    </div>
+    <div class="warn">
+      <h3>What it does not do</h3>
+      <ul>
+        <li>Preflight is a check, not a jail. It will not stop a malicious build script in a dependency.</li>
+        <li>Small local models often fail the JSON action format.</li>
+        <li>Auto mode acts without asking. Only the hard safety rules stop a command.</li>
+        <li>Voice is half proven: the full round trip is not tested yet.</li>
+      </ul>
+    </div>
+  </div>
+  <table class="lic"><caption class="sr">Licenses</caption>
+    <tr><th>Agent</th><td>AGPL-3.0</td></tr>
+    <tr><th>SDK</th><td>MIT or Apache-2.0</td></tr>
+    <tr><th>Skills</th><td>MIT</td></tr>
+  </table>
+</section>
+</main>
+
+<footer class="foot"><span>JumaBek · open source</span><a href="https://github.com/jumabek-dev/jumabek">github.com/jumabek-dev/jumabek</a></footer>
+<script src="tree.js"></script>
+</body>
+</html>
