@@ -246,8 +246,9 @@ fn group_by_task(history: &[StoredMessage]) -> Vec<Group<'_>> {
 }
 
 /// Finer than a task: an agent that works on one task for a hundred turns has
-/// only one task group, and nothing in it could ever be summarised. A turn —
-/// what was sent and what came back — is still never split.
+/// only one task group, and nothing in it could ever be summarised. The cuts
+/// fall between a result and the next call (`u0 a0 u1 | a1 u2 | a2 u3`), never
+/// between a call and its result.
 fn group_by_turn(history: &[StoredMessage]) -> Vec<Group<'_>> {
     group_rows(history, true)
 }
@@ -268,14 +269,17 @@ fn group_rows(history: &[StoredMessage], by_turn: bool) -> Vec<Group<'_>> {
 
         let message = LlmMessage::new(role, stored.llm_content());
 
-        let answered = by_turn
-            && role == "user"
+        // An answer that already has its call in the group opens the next one:
+        // a call and what came back from it stay together, so what is kept
+        // never starts with a result whose call was folded away.
+        let next_call = by_turn
+            && role == "assistant"
             && groups
                 .last()
                 .is_some_and(|g| g.messages.iter().any(|m| m.role == "assistant"));
 
         if current_key.as_deref() == Some(key.as_str())
-            && !answered
+            && !next_call
             && let Some(last) = groups.last_mut()
         {
             last.rows.push(stored);
@@ -525,6 +529,41 @@ mod tests {
             kept_old == 0 || kept_old == 2,
             "task group was split: {} of 2 kept",
             kept_old
+        );
+    }
+
+    #[test]
+    fn a_fold_never_separates_a_call_from_its_result() {
+        // One task, many turns: the user row after each answer carries the
+        // result of what that answer asked for.
+        let big = "x ".repeat(300);
+        let history: Vec<StoredMessage> = (1..=16)
+            .map(|i| {
+                stored(
+                    i,
+                    "t-one",
+                    if i % 2 == 1 { "user" } else { "assistant" },
+                    &big,
+                )
+            })
+            .collect();
+
+        let fold = ContextBuilder::new("SYSTEM", 5_000)
+            .fold_candidate(&history, &[], 70)
+            .expect("nothing was folded");
+
+        let cut = history
+            .iter()
+            .position(|m| m.id == fold.upto_id)
+            .expect("the cut is not in the history");
+        assert_eq!(
+            history[cut].role, "user",
+            "the last row folded is a call whose result stays behind"
+        );
+        assert_eq!(
+            history[cut + 1].role,
+            "assistant",
+            "what is kept starts with a result whose call was folded"
         );
     }
 

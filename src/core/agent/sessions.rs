@@ -271,12 +271,15 @@ impl Agent {
             return Ok(());
         }
 
-        self.end_session(old).await?;
+        // The new session goes live first. Summarising takes a model call, and
+        // whatever is logged meanwhile (a sub-agent's report, say) must land in
+        // the session that carries on, not in one whose record is already
+        // being written.
         let interface = self.config.read().await.agent.interface.clone();
         self.memory
             .open_session(&interface, (!title.is_empty()).then_some(title))
             .await?;
-        Ok(())
+        self.end_session(old).await
     }
 
     /// Writes down what a session was about, and ends it. A failed summariser
@@ -459,16 +462,18 @@ impl Agent {
             Err(e) => return format!("[SESSION ERROR] {}", e),
         };
 
-        if let Err(e) = self.end_session(current).await {
-            return format!(
-                "[SESSION ERROR] the current topic could not be set aside: {}",
-                e
-            );
-        }
+        // The old session goes live first, for the same reason as in
+        // `change_topic`: nothing logged while this one is summarised may be lost.
         if let Err(e) = self.memory.reopen_session(id).await {
             return format!("[SESSION ERROR] {}", e);
         }
         self.seed_resumed(&wanted).await;
+        if let Err(e) = self.end_session(current).await {
+            return format!(
+                "[SESSION ERROR] the topic you left could not be written up: {}",
+                e
+            );
+        }
 
         let left = self.memory.session(current).await.ok().flatten();
 

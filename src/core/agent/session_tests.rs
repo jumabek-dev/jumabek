@@ -3,7 +3,9 @@
 //! a session when the subject changes, and how an old one is found, reopened and
 //! corrected.
 
-use super::mode_tests::{THREE_MODELS, Ui, finished, models_that_say, task_as, told};
+use super::mode_tests::{
+    THREE_MODELS, Ui, finished, model_serving, models_that_say, task_as, told,
+};
 use super::*;
 use crate::memory::sessions::SessionRow;
 
@@ -754,4 +756,199 @@ fn session_actions_arrive_with_their_ids_as_numbers_or_as_text() {
         serde_json::from_str(r#"{"type":"ResumeSession","session_id":"4"}"#).unwrap();
 
     assert_eq!(by_number, by_text);
+}
+
+#[tokio::test]
+async fn a_report_logged_during_a_topic_switch_reaches_the_new_session() {
+    // The model that writes the old topic's summary is the moment, mid-switch,
+    // when a sub-agent's report lands.
+    let slot: Arc<std::sync::OnceLock<Arc<Agent>>> = Arc::default();
+    let hook = Arc::clone(&slot);
+    let (uri, _seen) = model_serving(move |model| {
+        if model != "low-m" {
+            return finished();
+        }
+        if let Some(agent) = hook.get() {
+            let agent = Arc::clone(agent);
+            tokio::spawn(async move {
+                agent
+                    .memory()
+                    .log(NewMessage::new(Role::User, "REPORT-DURING-SWITCH").task("late"))
+                    .await
+                    .unwrap();
+            });
+        }
+        OLD_SUMMARY_JSON.to_string()
+    })
+    .await;
+    let agent = agent_over(&temp_db(), &uri, None).await;
+    let _ = slot.set(Arc::clone(&agent));
+    let first = agent.memory().session_id();
+    say(&agent, "old-1", "настроим принтер", "готово").await;
+
+    agent
+        .change_topic("Рецепты")
+        .await
+        .expect("the switch failed");
+    let now = agent.memory().session_id();
+    assert_ne!(now, first);
+
+    let found = |rows: Vec<crate::memory::StoredMessage>| {
+        rows.iter().any(|m| m.content == "REPORT-DURING-SWITCH")
+    };
+    let mut landed = false;
+    for _ in 0..250 {
+        landed = found(agent.memory().root_messages_of(now).await.unwrap())
+            || found(agent.memory().root_messages_of(first).await.unwrap());
+        if landed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert!(landed, "the message was never logged");
+    assert!(
+        found(agent.memory().root_messages_of(now).await.unwrap()),
+        "the message went into the session that was being closed"
+    );
+}
+
+fn long_ago() -> String {
+    (chrono::Utc::now() - chrono::Duration::days(40)).to_rfc3339()
+}
+
+#[tokio::test]
+async fn running_summaries_of_ended_work_are_pruned_with_its_history_and_a_sessions_never() {
+    let db = temp_db();
+    let agent = agent_over(&db, "http://127.0.0.1:1", None).await;
+    let memory = agent.memory();
+
+    for (scope, key) in [
+        ("task", "gone-task"),
+        ("task", "live-task"),
+        ("thread", "inbox:quiet:x"),
+        ("thread", "inbox:busy:y"),
+        ("session", "999"),
+    ] {
+        memory
+            .set_running_summary(scope, key, "S", 1)
+            .await
+            .unwrap();
+    }
+    agent
+        .agents
+        .register(AgentEntry::new("live-agent", "work").working_on("live-task", None))
+        .await;
+    memory
+        .log(
+            NewMessage::new(Role::User, "still talking")
+                .task("t")
+                .parent(Some("inbox:busy:y".to_string())),
+        )
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE running_summaries SET updated_at = ?1", [long_ago()])
+        .unwrap();
+
+    agent.prune_history().await;
+
+    let has = |scope: &'static str, key: &'static str| {
+        let memory = agent.memory();
+        async move { memory.running_summary(scope, key).await.unwrap().is_some() }
+    };
+    assert!(
+        !has("task", "gone-task").await,
+        "work that is over kept its summary"
+    );
+    assert!(
+        !has("thread", "inbox:quiet:x").await,
+        "a quiet thread kept its summary"
+    );
+    assert!(
+        has("task", "live-task").await,
+        "a live agent lost its summary"
+    );
+    assert!(
+        has("thread", "inbox:busy:y").await,
+        "a thread in use lost its summary"
+    );
+    assert!(
+        has("session", "999").await,
+        "a session's summary was pruned"
+    );
+}
+
+#[tokio::test]
+async fn resuming_a_session_older_than_history_days_still_hides_sub_agent_transcripts() {
+    let (uri, seen) = models_that_say(vec![
+        ("high-m", vec![finished()]),
+        ("low-m", vec![OLD_SUMMARY_JSON.to_string()]),
+    ])
+    .await;
+    let db = temp_db();
+    let agent = agent_over(&db, &uri, None).await;
+    let old = agent.memory().session_id();
+
+    say(&agent, "root-1", "ROOT-ASKED", "ROOT-ANSWERED").await;
+    agent
+        .agents
+        .register(
+            AgentEntry::new("sub-agent", "errand")
+                .of_kind(AgentKind::Sub)
+                .under(Some(agent.session_id.clone()), 1)
+                .working_on("sub-1", None),
+        )
+        .await;
+    say(
+        &agent,
+        "sub-1",
+        "SUB-TRANSCRIPT-ASKED",
+        "SUB-TRANSCRIPT-DID",
+    )
+    .await;
+    agent
+        .agents
+        .finished("sub-agent", AgentState::Finished)
+        .await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE agents SET ended_at = ?1 WHERE agent_id = 'sub-agent'",
+            [long_ago()],
+        )
+        .unwrap();
+
+    agent.prune_history().await;
+    assert!(
+        agent
+            .agents
+            .get("sub-agent")
+            .await
+            .is_none_or(|e| e.state != AgentState::Running),
+        "the sub-agent is still around"
+    );
+
+    finished_session(&agent, "Принтер", "SUMMARY-OLD").await;
+    let mut ui = Ui::saying(false);
+    let task = task_as(&agent, roles::ORCHESTRATOR).await;
+    told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![ActionType::ResumeSession { session_id: old }],
+    )
+    .await;
+    turn(&agent, "продолжаем").await;
+
+    let sent = asked(&seen, "high-m").pop().unwrap();
+    assert!(
+        sent.contains("ROOT-ANSWERED"),
+        "the root's own messages are gone"
+    );
+    assert!(
+        !sent.contains("SUB-TRANSCRIPT"),
+        "a pruned sub-agent's transcript came back into the root's context"
+    );
 }

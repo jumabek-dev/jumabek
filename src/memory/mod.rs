@@ -491,6 +491,15 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
         }
     }
 
+    // Whether a message belongs to an agent other than the root. Written when
+    // the agent's own row is forgotten, which is what used to tell them apart.
+    if !existing.iter().any(|name| name == "hidden") {
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+             UPDATE messages SET hidden = 1 WHERE parent_task_id IS NOT NULL;",
+        )?;
+    }
+
     let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
     let have: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
@@ -834,6 +843,30 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, schema::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_version_eleven_database_marks_the_messages_of_other_agents_as_hidden() {
+        let conn = seeded(&[ANSWER]);
+        conn.execute(
+            "INSERT INTO messages (session_id, task_id, parent_task_id, role, content, created_at)
+             VALUES (1, 'child', 'parent', 'user', 'from an agent', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("ALTER TABLE messages DROP COLUMN hidden; PRAGMA user_version = 11;")
+            .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let hidden: Vec<i64> = conn
+            .prepare("SELECT hidden FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(hidden, vec![0, 1]);
     }
 }

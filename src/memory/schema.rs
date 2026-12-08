@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 pub const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS messages (
     raw_json       TEXT,
     level          TEXT,
     level_change   TEXT,
-    created_at     TEXT NOT NULL
+    created_at     TEXT NOT NULL,
+    hidden         INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);

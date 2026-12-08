@@ -110,7 +110,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Answers each request with whatever `choose` says for the model it names,
 /// and keeps a note of every request: the model, and the whole body. Returns the
 /// address to put in `[llm] base_uri`.
-async fn model_serving(
+pub(super) async fn model_serving(
     choose: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

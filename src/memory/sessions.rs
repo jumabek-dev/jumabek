@@ -380,6 +380,42 @@ impl Memory {
         Ok(())
     }
 
+    /// Before the rows that say who an agent was are forgotten (`cutoff` is what
+    /// they are forgotten by): mark that agent's messages as not the root's, and
+    /// let go of the running summaries of work that is over — an agent's, or an
+    /// inbox thread that has been quiet since. A session's summary is never let go.
+    pub async fn retire_old_agents(&self, cutoff: &str) -> JumabekResult<usize> {
+        let conn = self.conn.lock().await;
+
+        let marked = conn.execute(
+            "UPDATE messages SET hidden = 1
+              WHERE hidden = 0
+                AND task_id IN (SELECT task_id FROM agents
+                                 WHERE kind <> 'main' AND ended_at IS NOT NULL AND ended_at < ?1)",
+            params![cutoff],
+        )?;
+
+        let tasks = conn.execute(
+            "DELETE FROM running_summaries
+              WHERE scope = 'task'
+                AND (key IN (SELECT task_id FROM agents
+                              WHERE ended_at IS NOT NULL AND ended_at < ?1)
+                     OR (key NOT IN (SELECT task_id FROM agents) AND updated_at < ?1))",
+            params![cutoff],
+        )?;
+
+        let threads = conn.execute(
+            "DELETE FROM running_summaries
+              WHERE scope = 'thread' AND updated_at < ?1
+                AND NOT EXISTS (SELECT 1 FROM messages m
+                                 WHERE m.parent_task_id = running_summaries.key
+                                   AND m.created_at >= ?1)",
+            params![cutoff],
+        )?;
+
+        Ok(marked + tasks + threads)
+    }
+
     /// What the root agent itself said and heard in one session, as it would
     /// read it back: nothing an agent working on its own wrote.
     pub async fn root_messages_of(&self, session: i64) -> JumabekResult<Vec<StoredMessage>> {
@@ -388,6 +424,7 @@ impl Memory {
             "SELECT id, task_id, role, content, raw_json
                FROM messages
               WHERE session_id = ?1
+                AND hidden = 0
                 AND (task_id IS NULL
                      OR task_id NOT IN (SELECT task_id FROM agents WHERE kind <> 'main'))
               ORDER BY id",

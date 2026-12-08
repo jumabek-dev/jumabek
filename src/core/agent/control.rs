@@ -1169,8 +1169,10 @@ impl Agent {
         let mail = self.mailbox.prune(&cutoff).await.unwrap_or(0);
         let board = self.board.prune(&cutoff).await.unwrap_or(0);
         let asked = self.questions.prune(&cutoff).await.unwrap_or(0);
+        // Before the agents' rows go: they are what says whose messages are whose.
+        let summaries = self.memory.retire_old_agents(&cutoff).await.unwrap_or(0);
         self.agents.prune(days).await;
-        events + mail + board + asked
+        events + mail + board + asked + summaries
     }
 
     /// Every agent's events at once — the last `tail` of them, then each new
