@@ -69,10 +69,9 @@ pub enum Manage {
     JobStop {
         id: i64,
     },
-    Agents {
-        #[arg(long)]
-        once: bool,
-    },
+    /// Moved into the cockpit; kept only to say where it went.
+    #[command(hide = true)]
+    Agents,
     Rights,
     Tokens,
     Inbox,

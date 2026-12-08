@@ -235,6 +235,12 @@ pub struct Agent {
     events: EventLog,
     urgent: tokio::sync::Notify,
     root_turn: tokio::sync::Mutex<()>,
+    /// Every top-level run (a turn, a job, an inbox request, a sub-agent, a
+    /// resumed agent) holds a read guard for as long as it lasts. A restore of
+    /// a snapshot takes the write side with `try_write` only (never queued, so
+    /// a run that starts another inside itself cannot deadlock on it), and so
+    /// nothing runs while skills are stopped, replaced and loaded again.
+    restoring: Arc<tokio::sync::RwLock<()>>,
     board: crate::core::board::Board,
     questions: crate::core::questions::Questions,
     memberships: RwLock<std::collections::HashMap<String, String>>,
@@ -285,6 +291,7 @@ impl Agent {
             events,
             urgent: tokio::sync::Notify::new(),
             root_turn: tokio::sync::Mutex::new(()),
+            restoring: Arc::new(tokio::sync::RwLock::new(())),
             board,
             questions,
             memberships: RwLock::new(std::collections::HashMap::new()),
@@ -482,6 +489,7 @@ impl Agent {
         grant: Grant,
         origin: Origin,
     ) -> JumabekResult<String> {
+        let _gate = self.restoring.read().await;
         let mut detached = crate::core::scheduler::detached_ui();
         let notes = self.notes_block(&thread_key(&origin)).await;
         let mut job_task = self
@@ -503,6 +511,7 @@ impl Agent {
         grant: Grant,
         job_id: i64,
     ) -> JumabekResult<String> {
+        let _gate = self.restoring.read().await;
         let notes = self.notes_block(&format!("job:{}", job_id)).await;
         let mut job_task = self
             .new_task(&uuid::Uuid::new_v4().to_string(), format!("{task}{notes}"))
@@ -518,6 +527,8 @@ impl Agent {
         // The root does one thing at a time: a turn the user starts and a turn
         // an urgent note starts wait for each other rather than running together.
         let _turn = self.root_turn.lock().await;
+        // Before the task is built: it describes the skills that are installed.
+        let _gate = self.restoring.read().await;
         let task_id = uuid::Uuid::new_v4().to_string();
         let task = self.new_task(&task_id, request).await;
         self.run(ui, task).await.map(|_| ())
@@ -544,6 +555,9 @@ impl Agent {
         let caller = task.agent_id.clone();
         let parent = crate::skill_layer::current_caller();
         Box::pin(crate::skill_layer::CALLER.scope(caller, async move {
+            // Waits while a snapshot is being restored, then runs with the
+            // skills that were loaded again.
+            let _gate = self.restoring.read().await;
             let handle = self.register_task(&task, parent, starting).await;
             self.watched(ui, task, handle).await
         }))

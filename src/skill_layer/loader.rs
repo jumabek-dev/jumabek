@@ -81,7 +81,7 @@ pub async fn load_into(
     registry: &mut SkillRegistry,
     dir: &Path,
     timeout: std::time::Duration,
-    settings_for: &dyn Fn(&str) -> std::collections::BTreeMap<String, String>,
+    settings_for: &(dyn Fn(&str) -> std::collections::BTreeMap<String, String> + Sync),
 ) -> JumabekResult<usize> {
     let mut loaded = 0;
 
@@ -123,7 +123,7 @@ pub async fn load_into(
 pub async fn load_default(
     registry: &mut SkillRegistry,
     timeout: std::time::Duration,
-    settings_for: &dyn Fn(&str) -> std::collections::BTreeMap<String, String>,
+    settings_for: &(dyn Fn(&str) -> std::collections::BTreeMap<String, String> + Sync),
 ) -> JumabekResult<usize> {
     match skills_dir() {
         Some(dir) => load_into(registry, &dir, timeout, settings_for).await,

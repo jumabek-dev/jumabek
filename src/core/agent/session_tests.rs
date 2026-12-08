@@ -952,3 +952,106 @@ async fn resuming_a_session_older_than_history_days_still_hides_sub_agent_transc
         "a pruned sub-agent's transcript came back into the root's context"
     );
 }
+
+struct Fresh {
+    metadata: jumabek_sdk::ModuleMetadata,
+}
+
+#[async_trait::async_trait]
+impl SkillModule for Fresh {
+    fn get_metadata(&self) -> &jumabek_sdk::ModuleMetadata {
+        &self.metadata
+    }
+    fn health_check(&self) -> bool {
+        true
+    }
+    fn available_methods(&self) -> Vec<jumabek_sdk::MethodInfo> {
+        vec![jumabek_sdk::MethodInfo {
+            method: "look".to_string(),
+            description: "only looks".to_string(),
+            args_description: "anything".to_string(),
+            read_only: true,
+        }]
+    }
+    async fn execute(&self, _method: &str, _args: &str) -> Result<SkillOutput, SkillError> {
+        Ok(SkillOutput::Text("seen".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn restore_is_refused_while_a_run_holds_the_gate() {
+    let (agent, _seen) = agent_with(vec![]).await;
+    let _run = agent.restoring.clone().read_owned().await;
+
+    let refused = agent
+        .restore_snapshot("any-snapshot")
+        .await
+        .expect_err("a restore ran under a working run");
+    assert!(refused.contains("still working"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_run_started_during_restore_waits_and_then_sees_reloaded_skills() {
+    let (agent, seen) = agent_with(vec![("high-m", vec![finished()])]).await;
+
+    // Stands in for a restore in progress: it holds the gate.
+    let restoring = agent.restoring.clone().write_owned().await;
+    let started = Arc::clone(&agent);
+    let run = tokio::spawn(async move {
+        let mut ui = Ui::saying(false);
+        started.handle(&mut ui, "hello".to_string()).await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!run.is_finished(), "a turn ran while a restore was going");
+    assert!(
+        asked(&seen, "high-m").is_empty(),
+        "the model was asked during the restore"
+    );
+
+    // The restore loads the skills again, then lets go.
+    let mut fresh = SkillRegistry::new();
+    fresh.register(Box::new(Fresh {
+        metadata: jumabek_sdk::ModuleMetadata {
+            name: "reloaded_skill".to_string(),
+            version: "1.0.0".to_string(),
+            description: "a stand-in skill".to_string(),
+        },
+    }));
+    *agent.registry.write().await = fresh;
+    drop(restoring);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("the turn never started after the restore")
+        .unwrap()
+        .expect("the turn failed");
+    let sent = asked(&seen, "high-m").join("\n");
+    assert!(
+        sent.contains("reloaded_skill"),
+        "the turn did not see the skills loaded again"
+    );
+}
+
+#[tokio::test]
+async fn restore_is_refused_while_an_agent_is_running() {
+    let (agent, _seen) = agent_with(vec![]).await;
+    agent
+        .agents()
+        .register(
+            crate::core::agents::AgentEntry::new("sub-busy", "still at it")
+                .of_kind(crate::core::agents::Kind::Sub),
+        )
+        .await;
+
+    let refused = agent
+        .restore_snapshot("any-snapshot")
+        .await
+        .expect_err("a restore ran under a working agent");
+
+    assert!(refused.contains("still working"), "{refused}");
+    assert!(
+        refused.contains("sub-busy"),
+        "it does not say who is working: {refused}"
+    );
+}

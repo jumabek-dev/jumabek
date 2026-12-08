@@ -15,6 +15,7 @@ use std::collections::HashSet;
 pub const DEMO_ID: &str = "demo";
 
 const LOG_KEEP: usize = 500;
+const FEED_KEEP: usize = 1000;
 const FRESH_TICKS: u32 = 14;
 
 #[derive(Clone, PartialEq)]
@@ -51,11 +52,135 @@ pub enum View {
     Activity,
     Status,
     Help,
+    /// Everybody working, and the live stream of the one attached to.
+    Agents,
+    /// Earlier topics: search, read, resume, correct the summary.
+    Sessions,
+    /// The text answer of a command such as /doctor or /backups.
+    Report,
 }
 
 pub struct Palette {
     pub query: String,
     pub sel: usize,
+}
+
+/// One agent, job or inbox run, as the agents view lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentRow {
+    /// The whole id; what the core is told.
+    pub id: String,
+    /// How far below the root it hangs.
+    pub depth: u32,
+    /// main, sub, job or inbox.
+    pub kind: String,
+    pub role: String,
+    /// The core's word for it: running, paused, waiting, awaiting_permission,
+    /// finished, failed or stopped.
+    pub state: String,
+    pub doing: String,
+    pub secs: i64,
+    /// A question only the person at the keyboard may settle is open for it.
+    pub awaiting_user: bool,
+}
+
+impl AgentRow {
+    pub fn short(&self) -> String {
+        self.id.chars().take(8).collect()
+    }
+
+    /// The state in words a person reads.
+    pub fn status(&self) -> &str {
+        match self.state.as_str() {
+            "awaiting_permission" => "awaiting user",
+            other => other,
+        }
+    }
+
+    /// Whether it is still going, so that stopping it means something.
+    pub fn is_over(&self) -> bool {
+        matches!(self.state.as_str(), "finished" | "failed" | "stopped")
+    }
+
+    /// "abcd1234 the researcher", or just the id when it has no role.
+    pub fn name(&self) -> String {
+        if self.role.is_empty() {
+            self.short()
+        } else {
+            format!("{} the {}", self.short(), self.role)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedKind {
+    /// What the model said (its reasoning included).
+    Llm,
+    Action,
+    Result,
+    Status,
+    /// Something reached the agent from outside.
+    Inbound,
+}
+
+/// One line of the attached agent's stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedLine {
+    pub kind: FeedKind,
+    pub text: String,
+}
+
+/// A topic of conversation, as the sessions view lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionRow {
+    pub id: i64,
+    pub title: String,
+    pub started: String,
+    pub ended: bool,
+    /// What is written down about it; for a search hit, the part that matched.
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sessions {
+    pub rows: Vec<SessionRow>,
+    pub sel: usize,
+    /// What the list was last searched for; empty is the recent ones.
+    pub query: String,
+    /// The full record of one session, once it arrived.
+    pub detail: Option<(i64, String)>,
+    /// The session whose summary is being rewritten: what is typed replaces it.
+    pub editing: Option<i64>,
+}
+
+/// The text a command answered with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+/// What waits for a yes. Both are things that are hard to take back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sure {
+    Stop(String),
+    Restore(String),
+}
+
+#[derive(Clone, Copy)]
+enum Steer {
+    Pause,
+    Resume,
+    Stop,
+}
+
+/// A question the cockpit asks itself before it does something destructive.
+/// It starts on "no".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Confirm {
+    pub what: Sure,
+    pub text: String,
+    pub yes: bool,
 }
 
 /// One agent working below the root.
@@ -166,6 +291,33 @@ pub enum Effect {
     /// Stop the root's turn. Jobs carry on.
     Interrupt,
     Quit,
+    /// Start streaming this agent (the whole id) into the agents view.
+    Attach(String),
+    Detach,
+    /// What the person typed while attached, for that agent.
+    SendTo {
+        agent: String,
+        text: String,
+    },
+    Pause(String),
+    Resume(String),
+    /// Only ever after the person said yes.
+    Stop(String),
+    /// The recent sessions, or the ones a search finds.
+    Sessions(Option<String>),
+    ShowSession(i64),
+    ResumeSession(i64),
+    EditSummary {
+        id: i64,
+        text: String,
+    },
+    Doctor,
+    Backups,
+    /// Only ever after the person said yes.
+    Restore(String),
+    /// Look through what is remembered; reads, never writes.
+    Memory(String),
+    Mic,
 }
 
 /// What the agent side tells the screen.
@@ -198,6 +350,27 @@ pub enum Event {
     MicLevel(f32),
     /// Speech turned into text.
     Heard(String),
+    /// Everybody there is a record of, each under the one that started it.
+    Agents(Vec<AgentRow>),
+    /// One step of an agent. Shown only while attached to exactly that agent,
+    /// and never in the conversation.
+    AgentLine {
+        agent: String,
+        line: FeedLine,
+    },
+    /// The sessions the list shows now.
+    Sessions(Vec<SessionRow>),
+    SessionDetail {
+        id: i64,
+        text: String,
+    },
+    /// Replaces the report and shows it.
+    Report {
+        title: String,
+        lines: Vec<String>,
+    },
+    /// More of the report that is already open.
+    ReportLine(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -274,14 +447,47 @@ pub struct App {
     grant_at: Option<u32>,
     /// Demo only: where in the conversation the build card sits.
     pub pipe_at: usize,
+    pub agents: Vec<AgentRow>,
+    pub agent_sel: usize,
+    /// The agent whose stream is shown and who gets what is typed.
+    pub attached: Option<String>,
+    pub feed: Vec<FeedLine>,
+    pub sessions: Sessions,
+    pub report: Option<Report>,
+    pub confirm: Option<Confirm>,
+    /// How far the open pane is scrolled: from the top for a report, the help
+    /// and a session; up from the bottom for the attached stream.
+    pub pane_scroll: usize,
+    /// The view writes the largest useful pane scroll here every frame.
+    pub pane_max: Cell<usize>,
 }
 
-/// Commands the palette lists. Only things that exist.
-pub const COMMANDS: [(&str, &str); 12] = [
+/// Commands the palette lists and /help explains. Only things that exist.
+pub const COMMANDS: [(&str, &str); 26] = [
     ("tree", "skill tree, full screen (F2)"),
     ("activity", "activity log, full screen (F3)"),
     ("status", "mode, roles, tokens, layout (F4)"),
     ("help", "keys and what is hidden here (F1)"),
+    ("agents", "who is working, and attach to one (F5)"),
+    ("attach", "watch one agent live; what you type goes to it"),
+    ("detach", "stop watching, back to the conversation"),
+    ("pause", "hold an agent at its next checkpoint"),
+    ("resume", "let a paused agent carry on"),
+    ("stop", "stop an agent and everything below it (asks first)"),
+    (
+        "sessions",
+        "earlier topics: search, read, resume, edit (F6)",
+    ),
+    (
+        "session",
+        "one topic: /session <id>, resume <id>, edit <id> <text>",
+    ),
+    ("memory", "search what is remembered (read only)"),
+    ("skills", "the skills that are installed"),
+    ("doctor", "check the environment: model, Docker, languages"),
+    ("backups", "snapshots of the install, newest first"),
+    ("restore", "go back to a snapshot (asks first, default no)"),
+    ("mic", "microphone level check"),
     ("mode", "work mode: plan, auto, manual or watch"),
     ("voice", "turn the microphone on or off"),
     ("allow", "say yes to a waiting request"),
@@ -291,6 +497,9 @@ pub const COMMANDS: [(&str, &str); 12] = [
     ("interface", "leave the cockpit: cli or voice"),
     ("quit", "leave JumaBek"),
 ];
+
+/// How long the microphone check listens.
+pub const MIC_SECONDS: u64 = 6;
 
 impl App {
     pub fn new(version: impl Into<String>) -> App {
@@ -333,6 +542,15 @@ impl App {
             auto: false,
             grant_at: None,
             pipe_at: 0,
+            agents: vec![],
+            agent_sel: 0,
+            attached: None,
+            feed: vec![],
+            sessions: Sessions::default(),
+            report: None,
+            confirm: None,
+            pane_scroll: 0,
+            pane_max: Cell::new(0),
         }
     }
 
@@ -381,13 +599,44 @@ impl App {
         self.tree_rev > self.seen_tree
     }
 
+    /// How many agents below the root are still going.
+    pub fn working(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|r| r.kind != "main" && !r.is_over())
+            .count()
+    }
+
     pub fn unread_log(&self) -> usize {
         self.log_total.saturating_sub(self.seen_log)
     }
 
     pub fn open(&mut self, v: View) {
-        self.view = if self.view == v { View::Main } else { v };
+        let next = if self.view == v { View::Main } else { v };
+        self.set_view(next);
+    }
+
+    /// Every change of view goes through here, so that nothing half-done in
+    /// one view (a summary being rewritten) follows you into another.
+    fn set_view(&mut self, v: View) {
+        if v != View::Sessions {
+            self.sessions.editing = None;
+        }
+        if v != self.view {
+            self.pane_scroll = 0;
+        }
+        self.view = v;
         self.palette = None;
+    }
+
+    /// F-keys: the view, and what it needs loaded when it opens.
+    fn enter(&mut self, v: View) -> Vec<Effect> {
+        self.open(v);
+        if self.view == View::Sessions {
+            vec![Effect::Sessions(None)]
+        } else {
+            vec![]
+        }
     }
 
     /// The request that holds the screen, if any.
@@ -439,8 +688,14 @@ impl App {
                     self.msgs.push(Msg::Juma(text));
                 }
             }
-            Event::Info(text) => self.msgs.push(Msg::Info(text)),
-            Event::Error(text) => self.msgs.push(Msg::Error(text)),
+            Event::Info(text) => {
+                self.aside(&text, false);
+                self.msgs.push(Msg::Info(text));
+            }
+            Event::Error(text) => {
+                self.aside(&text, true);
+                self.msgs.push(Msg::Error(text));
+            }
             Event::Activity(line) => self.log_line(&line),
             Event::Cockpit(data) => self.set_cockpit(data),
             Event::Outstanding(list) => self.set_outstanding(list),
@@ -488,8 +743,61 @@ impl App {
                     return vec![Effect::Line(text)];
                 }
             }
+            Event::Agents(rows) => {
+                let keep = self.agents.get(self.agent_sel).map(|r| r.id.clone());
+                self.agents = rows;
+                self.agent_sel = keep
+                    .and_then(|id| self.agents.iter().position(|r| r.id == id))
+                    .unwrap_or(self.agent_sel)
+                    .min(self.agents.len().saturating_sub(1));
+            }
+            Event::AgentLine { agent, line } => {
+                // Whatever an agent thinks stays in its own stream: only the one
+                // attached to is kept, and none of it reaches the conversation.
+                if self.attached.as_deref() == Some(agent.as_str()) {
+                    self.feed.push(line);
+                    if self.feed.len() > FEED_KEEP {
+                        self.feed.remove(0);
+                    }
+                }
+            }
+            Event::Sessions(rows) => {
+                self.sessions.rows = rows;
+                self.sessions.sel = 0;
+            }
+            Event::SessionDetail { id, text } => {
+                if self
+                    .sessions
+                    .detail
+                    .as_ref()
+                    .is_some_and(|(at, _)| *at == id)
+                {
+                    self.sessions.detail = Some((id, text));
+                }
+            }
+            Event::Report { title, lines } => {
+                self.report = Some(Report { title, lines });
+                self.set_view(View::Report);
+            }
+            Event::ReportLine(line) => {
+                if let Some(report) = self.report.as_mut() {
+                    report.lines.push(line);
+                }
+            }
         }
         vec![]
+    }
+
+    /// A line that would be lost on a screen that is not the conversation is
+    /// also said as a toast.
+    fn aside(&mut self, text: &str, bad: bool) {
+        if self.view == View::Main {
+            return;
+        }
+        let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown: String = one.chars().take(60).collect();
+        let shown = if bad { format!("! {shown}") } else { shown };
+        self.toast = Some((shown, self.t + 36));
     }
 
     fn set_cockpit(&mut self, data: Cockpit) {
@@ -542,8 +850,8 @@ impl App {
         if let Some((id, who, what)) = now
             && before.as_deref() != Some(id.as_str())
         {
-            self.view = View::Main;
-            self.palette = None;
+            self.set_view(View::Main);
+            self.confirm = None;
             self.modal_pick = None;
             self.answer_text.clear();
             self.log_line(&format!("{who} is waiting for you: {what}"));
@@ -569,6 +877,9 @@ impl App {
         if ctrl && k.code == KeyCode::Char('c') {
             return self.ctrl_c();
         }
+        if self.confirm.is_some() {
+            return self.confirm_key(k.code);
+        }
         if self.palette.is_some() {
             return self.palette_key(k.code, ctrl);
         }
@@ -588,16 +899,40 @@ impl App {
             KeyCode::F(2) => self.open(View::Tree),
             KeyCode::F(3) => self.open(View::Activity),
             KeyCode::F(4) => self.open(View::Status),
-            KeyCode::Esc => {
-                if self.view != View::Main {
-                    self.view = View::Main;
-                } else {
-                    self.scroll = 0;
-                }
-            }
+            KeyCode::F(5) => return self.enter(View::Agents),
+            KeyCode::F(6) => return self.enter(View::Sessions),
+            KeyCode::Esc => return self.escape(),
             KeyCode::PageUp => self.scroll_by(8, true),
             KeyCode::PageDown => self.scroll_by(8, false),
+            // Steering what the view is about. Control keys, because every
+            // printable key is text.
+            KeyCode::Char('p') if ctrl && self.view == View::Agents => {
+                return self.steer(Steer::Pause, None);
+            }
+            KeyCode::Char('r') if ctrl && self.view == View::Agents => {
+                return self.steer(Steer::Resume, None);
+            }
+            KeyCode::Char('x') if ctrl && self.view == View::Agents => {
+                return self.steer(Steer::Stop, None);
+            }
+            KeyCode::Char('r') if ctrl && self.view == View::Sessions => {
+                return self.resume_session(None);
+            }
+            KeyCode::Char('t') if ctrl && self.view == View::Sessions => {
+                self.edit_summary(None);
+            }
+            KeyCode::Enter if self.typing.trim().is_empty() && self.view == View::Agents => {
+                return self.attach_selected();
+            }
+            KeyCode::Enter if self.typing.trim().is_empty() && self.view == View::Sessions => {
+                return self.open_selected_session();
+            }
             KeyCode::Enter => return self.submit(),
+            KeyCode::Up | KeyCode::Down
+                if self.typing.is_empty() && matches!(self.view, View::Agents | View::Sessions) =>
+            {
+                self.move_selection(k.code == KeyCode::Down);
+            }
             KeyCode::Up => self.history_step(true),
             KeyCode::Down => self.history_step(false),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
@@ -682,6 +1017,27 @@ impl App {
     }
 
     fn scroll_by(&mut self, n: usize, up: bool) {
+        match self.view {
+            // Read from the top: further down is more.
+            View::Report | View::Help | View::Sessions => {
+                self.pane_scroll = if up {
+                    self.pane_scroll.saturating_sub(n)
+                } else {
+                    (self.pane_scroll + n).min(self.pane_max.get())
+                };
+                return;
+            }
+            // A stream follows its end: further up is older.
+            View::Agents => {
+                self.pane_scroll = if up {
+                    (self.pane_scroll + n).min(self.pane_max.get())
+                } else {
+                    self.pane_scroll.saturating_sub(n)
+                };
+                return;
+            }
+            _ => {}
+        }
         if up {
             self.scroll = (self.scroll + n).min(self.scroll_max.get());
         } else {
@@ -720,6 +1076,272 @@ impl App {
         } else {
             self.quit = true;
             vec![Effect::Quit]
+        }
+    }
+
+    /// Esc: one step back from wherever you are.
+    fn escape(&mut self) -> Vec<Effect> {
+        match self.view {
+            View::Main => {
+                self.scroll = 0;
+                vec![]
+            }
+            View::Sessions if self.sessions.editing.is_some() => {
+                self.sessions.editing = None;
+                self.typing.clear();
+                self.cursor = 0;
+                vec![]
+            }
+            View::Sessions if self.sessions.detail.is_some() => {
+                self.sessions.detail = None;
+                self.pane_scroll = 0;
+                vec![]
+            }
+            // Leaving the stream of an agent you are attached to is detaching.
+            View::Agents if self.attached.is_some() => self.detach(),
+            _ => {
+                self.set_view(View::Main);
+                vec![]
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- agents
+
+    /// An agent named by the start of its id, or by the whole of it.
+    fn agent_named(&self, wanted: &str) -> Result<&AgentRow, String> {
+        let wanted = wanted.trim();
+        if let Some(row) = self.agents.iter().find(|r| r.id == wanted) {
+            return Ok(row);
+        }
+        let mut found = self
+            .agents
+            .iter()
+            .filter(|r| !wanted.is_empty() && r.id.starts_with(wanted));
+        match (found.next(), found.next()) {
+            (Some(row), None) => Ok(row),
+            (Some(_), Some(_)) => Err(format!("more than one agent starts with '{wanted}'")),
+            _ => Err(format!(
+                "no agent starts with '{wanted}': /agents lists them"
+            )),
+        }
+    }
+
+    /// Who a command without an id means: the agent attached to, else the one
+    /// selected in the agents view.
+    fn default_agent(&self) -> Result<&AgentRow, String> {
+        if let Some(id) = &self.attached
+            && let Some(row) = self.agents.iter().find(|r| &r.id == id)
+        {
+            return Ok(row);
+        }
+        if self.view == View::Agents
+            && let Some(row) = self.agents.get(self.agent_sel)
+        {
+            return Ok(row);
+        }
+        Err("which agent? attach to one, pick it in /agents, or give its id".into())
+    }
+
+    fn move_selection(&mut self, down: bool) {
+        let (sel, len) = match self.view {
+            View::Agents => (&mut self.agent_sel, self.agents.len()),
+            _ => (&mut self.sessions.sel, self.sessions.rows.len()),
+        };
+        *sel = if down {
+            (*sel + 1).min(len.saturating_sub(1))
+        } else {
+            sel.saturating_sub(1)
+        };
+        if self.view == View::Sessions {
+            self.sessions.detail = None;
+        }
+    }
+
+    fn attach_selected(&mut self) -> Vec<Effect> {
+        match self.agents.get(self.agent_sel).map(|r| r.id.clone()) {
+            Some(id) => self.attach(&id),
+            None => {
+                self.msgs
+                    .push(Msg::Info("no agents on record yet".to_string()));
+                vec![]
+            }
+        }
+    }
+
+    fn attach(&mut self, wanted: &str) -> Vec<Effect> {
+        let id = match self.agent_named(wanted) {
+            Ok(row) => row.id.clone(),
+            Err(why) => return self.refuse(why),
+        };
+        if self.attached.as_deref() != Some(id.as_str()) {
+            self.attached = Some(id.clone());
+            self.feed.clear();
+        }
+        self.set_view(View::Agents);
+        self.pane_scroll = 0;
+        vec![Effect::Attach(id)]
+    }
+
+    fn detach(&mut self) -> Vec<Effect> {
+        if self.attached.take().is_none() {
+            self.msgs
+                .push(Msg::Info("not attached to anything".to_string()));
+            return vec![];
+        }
+        self.feed.clear();
+        self.set_view(View::Main);
+        self.toast = Some(("detached".into(), self.t + 24));
+        vec![Effect::Detach]
+    }
+
+    fn refuse(&mut self, why: String) -> Vec<Effect> {
+        self.aside(&why, true);
+        self.msgs.push(Msg::Error(why));
+        vec![]
+    }
+
+    fn steer(&mut self, how: Steer, wanted: Option<&str>) -> Vec<Effect> {
+        let row = match wanted {
+            Some(w) => self.agent_named(w),
+            None => self.default_agent(),
+        };
+        let (id, name, over) = match row {
+            Ok(r) => (r.id.clone(), r.name(), r.is_over()),
+            Err(why) => return self.refuse(why),
+        };
+        if over {
+            return self.refuse(format!("{name} has already ended"));
+        }
+        match how {
+            Steer::Pause => {
+                self.toast = Some((format!("pausing {name}"), self.t + 24));
+                vec![Effect::Pause(id)]
+            }
+            Steer::Resume => {
+                self.toast = Some((format!("resuming {name}"), self.t + 24));
+                vec![Effect::Resume(id)]
+            }
+            Steer::Stop => {
+                self.ask(
+                    Sure::Stop(id),
+                    format!("Stop {name} and everything it started? It cannot be undone."),
+                );
+                vec![]
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- confirms
+
+    /// Asks before something destructive. Never over a question that holds
+    /// the screen: that one is answered first.
+    fn ask(&mut self, what: Sure, text: String) {
+        if self.waiting() {
+            self.msgs
+                .push(Msg::Info("answer the open question first".into()));
+            return;
+        }
+        self.palette = None;
+        self.confirm = Some(Confirm {
+            what,
+            text,
+            yes: false,
+        });
+    }
+
+    fn confirm_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.confirmed(true),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirmed(false),
+            KeyCode::Enter => {
+                let yes = self.confirm.as_ref().is_some_and(|c| c.yes);
+                self.confirmed(yes)
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                if let Some(c) = self.confirm.as_mut() {
+                    c.yes = !c.yes;
+                }
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn confirmed(&mut self, yes: bool) -> Vec<Effect> {
+        let Some(asked) = self.confirm.take() else {
+            return vec![];
+        };
+        if !yes {
+            self.toast = Some(("left as it was".into(), self.t + 24));
+            return vec![];
+        }
+        match asked.what {
+            Sure::Stop(id) => {
+                self.toast = Some(("stopping".into(), self.t + 24));
+                vec![Effect::Stop(id)]
+            }
+            Sure::Restore(id) => {
+                self.toast = Some((format!("restoring {id}"), self.t + 24));
+                vec![Effect::Restore(id)]
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- sessions
+
+    fn selected_session(&self) -> Option<i64> {
+        self.sessions
+            .detail
+            .as_ref()
+            .map(|(id, _)| *id)
+            .or_else(|| self.sessions.rows.get(self.sessions.sel).map(|r| r.id))
+    }
+
+    fn open_selected_session(&mut self) -> Vec<Effect> {
+        match self.sessions.rows.get(self.sessions.sel).map(|r| r.id) {
+            Some(id) => self.show_session(id),
+            None => vec![],
+        }
+    }
+
+    fn show_session(&mut self, id: i64) -> Vec<Effect> {
+        self.set_view(View::Sessions);
+        self.sessions.detail = Some((id, "reading it...".to_string()));
+        self.pane_scroll = 0;
+        vec![Effect::ShowSession(id)]
+    }
+
+    fn resume_session(&mut self, id: Option<i64>) -> Vec<Effect> {
+        // Switching topics while a turn runs would move that turn's later
+        // messages into the other session.
+        if self.busy {
+            return self.refuse("finish or interrupt the current turn first (ctrl-c)".into());
+        }
+        match id.or_else(|| self.selected_session()) {
+            Some(id) => {
+                self.toast = Some((format!("going back to #{id}"), self.t + 24));
+                vec![Effect::ResumeSession(id)]
+            }
+            None => self.refuse("which session? pick one in /sessions".into()),
+        }
+    }
+
+    fn edit_summary(&mut self, id: Option<i64>) {
+        match id.or_else(|| self.selected_session()) {
+            Some(id) => {
+                self.set_view(View::Sessions);
+                self.sessions.editing = Some(id);
+                self.typing.clear();
+                self.cursor = 0;
+                self.toast = Some((
+                    format!("type the new summary of #{id}; enter saves, esc cancels"),
+                    self.t + 50,
+                ));
+            }
+            None => {
+                self.refuse("which session? pick one in /sessions".into());
+            }
         }
     }
 
@@ -875,12 +1497,19 @@ impl App {
             self.history.push(line.clone());
         }
         self.scroll = 0;
+        // What is typed while a summary is being rewritten is the summary,
+        // whatever it starts with.
+        if self.view == View::Sessions
+            && let Some(id) = self.sessions.editing.take()
+        {
+            return vec![Effect::EditSummary { id, text: line }];
+        }
         self.command(&line)
     }
 
     fn command(&mut self, line: &str) -> Vec<Effect> {
         let Some(rest) = line.strip_prefix('/') else {
-            return self.send(line);
+            return self.plain(line);
         };
         let mut words = rest.split_whitespace();
         let name = words.next().unwrap_or("").to_lowercase();
@@ -890,6 +1519,53 @@ impl App {
             "activity" => self.show(View::Activity),
             "status" => self.show(View::Status),
             "help" => self.show(View::Help),
+            "agents" => self.show(View::Agents),
+            "attach" => {
+                return match arg.first() {
+                    Some(id) => self.attach(id),
+                    None => self.refuse("attach needs an agent id: /agents lists them".into()),
+                };
+            }
+            "detach" => return self.detach(),
+            "pause" => return self.steer(Steer::Pause, arg.first().copied()),
+            "resume" => return self.steer(Steer::Resume, arg.first().copied()),
+            "stop" => return self.steer(Steer::Stop, arg.first().copied()),
+            "sessions" | "topics" => {
+                self.show(View::Sessions);
+                self.sessions.query.clear();
+                self.sessions.detail = None;
+                return vec![Effect::Sessions(None)];
+            }
+            "session" => return self.session_command(&arg),
+            "skills" => self.skills_report(),
+            "doctor" => {
+                self.open_report("doctor", "running the checks, this takes a moment...");
+                return vec![Effect::Doctor];
+            }
+            "backups" => match arg.as_slice() {
+                [] => {
+                    self.open_report("backups", "reading the snapshots...");
+                    return vec![Effect::Backups];
+                }
+                ["restore", rest @ ..] => return self.restore_command(rest),
+                _ => return self.refuse("/backups lists them; /restore <id> goes back".into()),
+            },
+            "restore" => return self.restore_command(&arg),
+            "memory" => {
+                let query = arg.join(" ");
+                if query.is_empty() {
+                    return self.refuse("/memory needs something to look for".into());
+                }
+                self.open_report("memory", "searching...");
+                return vec![Effect::Memory(query)];
+            }
+            "mic" => {
+                self.open_report(
+                    "mic",
+                    &format!("listening for {MIC_SECONDS} seconds: say something"),
+                );
+                return vec![Effect::Mic];
+            }
             "mode" => return vec![Effect::SetMode(arg.first().map(|s| s.to_string()))],
             "voice" => return vec![Effect::ToggleVoice],
             "allow" => return self.decide_command(true, &arg),
@@ -903,6 +1579,84 @@ impl App {
             _ => return self.send(line),
         }
         vec![]
+    }
+
+    /// A line that is not a command. In the sessions view it is what to search
+    /// for; while attached it is said to that agent; otherwise it is a task.
+    fn plain(&mut self, line: &str) -> Vec<Effect> {
+        if self.view == View::Sessions {
+            self.sessions.query = line.to_string();
+            self.sessions.detail = None;
+            return vec![Effect::Sessions(Some(line.to_string()))];
+        }
+        if let Some(agent) = self.attached.clone() {
+            return vec![Effect::SendTo {
+                agent,
+                text: line.to_string(),
+            }];
+        }
+        self.send(line)
+    }
+
+    fn session_command(&mut self, arg: &[&str]) -> Vec<Effect> {
+        let number = |text: &str| text.trim_start_matches('#').parse::<i64>().ok();
+        match arg {
+            ["edit", id, text @ ..] if number(id).is_some() && !text.is_empty() => {
+                vec![Effect::EditSummary {
+                    id: number(id).unwrap_or_default(),
+                    text: text.join(" "),
+                }]
+            }
+            ["edit", id] if number(id).is_some() => {
+                self.edit_summary(number(id));
+                vec![]
+            }
+            ["resume", id] if number(id).is_some() => self.resume_session(number(id)),
+            [id] if number(id).is_some() => self.show_session(number(id).unwrap_or_default()),
+            _ => self.refuse(
+                "/session <id> reads one; /session resume <id>; /session edit <id> <new summary>"
+                    .into(),
+            ),
+        }
+    }
+
+    fn restore_command(&mut self, arg: &[&str]) -> Vec<Effect> {
+        match arg.first() {
+            Some(id) => {
+                self.ask(
+                    Sure::Restore(id.to_string()),
+                    format!(
+                        "Go back to snapshot {id}? What is installed now is replaced; the \
+                         present state is saved first."
+                    ),
+                );
+                vec![]
+            }
+            None => self.refuse("restore needs a snapshot id: /backups lists them".into()),
+        }
+    }
+
+    fn open_report(&mut self, title: &str, first: &str) {
+        self.report = Some(Report {
+            title: title.to_string(),
+            lines: vec![first.to_string()],
+        });
+        self.set_view(View::Report);
+    }
+
+    fn skills_report(&mut self) {
+        let mut lines: Vec<String> = self.data.skills.clone();
+        if lines.is_empty() {
+            lines.push("no skills installed".into());
+        } else {
+            lines.push(String::new());
+            lines.push(format!("{} installed", self.data.skills.len()));
+        }
+        self.report = Some(Report {
+            title: "skills".into(),
+            lines,
+        });
+        self.set_view(View::Report);
     }
 
     fn send(&mut self, line: &str) -> Vec<Effect> {
@@ -923,8 +1677,7 @@ impl App {
     }
 
     fn show(&mut self, v: View) {
-        self.view = v;
-        self.palette = None;
+        self.set_view(v);
     }
 
     fn find(&self, id: &str) -> Option<String> {
@@ -1015,7 +1768,10 @@ impl App {
         self.palette = None;
         match name {
             // These need something typed after them: leave the cursor ready.
-            Some(n @ ("mode" | "allow" | "deny" | "answer" | "interface")) => {
+            Some(
+                n @ ("mode" | "allow" | "deny" | "answer" | "interface" | "attach" | "session"
+                | "memory" | "restore"),
+            ) => {
                 self.typing = format!("/{n} ");
                 self.cursor = self.typing.chars().count();
                 vec![]

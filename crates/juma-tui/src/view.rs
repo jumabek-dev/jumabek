@@ -1,4 +1,4 @@
-use crate::app::{App, Ask, Cockpit, Msg, St, View, VoicePhase};
+use crate::app::{AgentRow, App, Ask, COMMANDS, Cockpit, FeedKind, Msg, St, View, VoicePhase};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -205,7 +205,10 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme) {
             View::Tree => tree(f, body, app, th, "skill tree  ·  esc back"),
             View::Activity => activity(f, body, app, th, "activity  ·  esc back"),
             View::Status => status(f, body, app, th, &pl),
-            View::Help => help(f, body, th, &pl),
+            View::Help => help(f, body, app, th, &pl),
+            View::Agents => agents(f, body, app, th),
+            View::Sessions => sessions(f, body, app, th),
+            View::Report => report(f, body, app, th),
             View::Main => {}
         }
     } else if pl.side {
@@ -229,6 +232,9 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme) {
     footer(f, rows[3], app, th, &pl);
     if app.modal().is_some() {
         modal(f, main_col, app, th);
+    }
+    if app.confirm.is_some() {
+        confirm(f, main_col, app, th);
     }
     if app.palette.is_some() {
         palette(f, area, app, th);
@@ -762,6 +768,27 @@ fn input_window(text: &str, cursor: usize, room: usize) -> (String, String, Stri
     (before, under, after)
 }
 
+/// "abcd1234 the researcher" for the agent attached to.
+fn attached_name(app: &App) -> Option<String> {
+    let id = app.attached.as_ref()?;
+    Some(match app.agents.iter().find(|r| &r.id == id) {
+        Some(row) => row.name(),
+        None => id.chars().take(8).collect(),
+    })
+}
+
+/// What the empty input says it is for, when that is not the conversation.
+fn placeholder(app: &App) -> Option<String> {
+    if app.view == View::Sessions {
+        return Some(if app.sessions.editing.is_some() {
+            "the new summary, enter saves, esc cancels".to_string()
+        } else {
+            "type to search the sessions, enter on an empty line opens one".to_string()
+        });
+    }
+    attached_name(app).map(|name| format!("say something to {name}, esc detaches"))
+}
+
 fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     let blink = (app.t / 6).is_multiple_of(2);
     let cursor = if blink { "▌" } else { " " };
@@ -776,6 +803,14 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
                 "answer the question first",
                 th.c(th.dim).add_modifier(Modifier::ITALIC),
             ),
+        ])
+    } else if app.typing.is_empty()
+        && let Some(hint) = placeholder(app)
+    {
+        Line::from(vec![
+            Span::styled(" ❯ ", th.bold(th.brand)),
+            Span::styled(cursor, th.c(th.brand)),
+            Span::styled(clip(&hint, avail.saturating_sub(1)), th.c(th.dim)),
         ])
     } else if app.typing.is_empty() && app.msgs.is_empty() {
         let hint = if pl.w >= 70 {
@@ -808,9 +843,13 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     if !boxed {
         f.render_widget(Paragraph::new(line).style(th.base()), r);
     } else {
+        let base = match attached_name(app) {
+            Some(name) => format!("to {name}"),
+            None => "ask Juma".to_string(),
+        };
         let title = match app.voice.phase {
-            VoicePhase::Off => "ask Juma".to_string(),
-            p => format!("ask Juma  ·  {} {}", p.label(), meter(app.voice.level, 5)),
+            VoicePhase::Off => base,
+            p => format!("{base}  ·  {} {}", p.label(), meter(app.voice.level, 5)),
         };
         let block = panel(th, &title, app.waiting());
         f.render_widget(Paragraph::new(line).block(block).style(th.base()), r);
@@ -880,6 +919,20 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
             )),
         }
     }
+    match app.view {
+        View::Agents => {
+            items.push(("enter".into(), "attach".into(), None));
+            items.push(("^p".into(), "pause".into(), None));
+            items.push(("^r".into(), "resume".into(), None));
+            items.push(("^x".into(), "stop".into(), None));
+        }
+        View::Sessions => {
+            items.push(("enter".into(), "open".into(), None));
+            items.push(("^r".into(), "resume".into(), None));
+            items.push(("^t".into(), "edit".into(), None));
+        }
+        _ => {}
+    }
     items.push(("ctrl-k".into(), "commands".into(), None));
     if app.view == View::Main {
         if !pl.tree {
@@ -913,6 +966,15 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         },
         None,
     ));
+    if app.view == View::Main {
+        let working = app.working();
+        items.push((
+            "F5".into(),
+            "agents".into(),
+            (working > 0).then(|| (working.to_string(), th.info)),
+        ));
+        items.push(("F6".into(), "sessions".into(), None));
+    }
 
     let mut sp: Vec<Span> = vec![];
     let mut used = 0usize;
@@ -1032,24 +1094,46 @@ fn hidden_list(pl: &Plan) -> String {
     }
 }
 
-fn help(f: &mut Frame, r: Rect, th: &Theme, pl: &Plan) {
-    let block = panel(th, "help  ·  esc back", false);
+/// Lines read from the top, `app.pane_scroll` of them skipped. Writes how far
+/// it can go, so that the keys never scroll past the end.
+fn top_window(lines: Vec<Line<'static>>, h: usize, app: &App) -> Vec<Line<'static>> {
+    let max = lines.len().saturating_sub(h);
+    app.pane_max.set(max);
+    let from = app.pane_scroll.min(max);
+    lines.into_iter().skip(from).take(h).collect()
+}
+
+fn help(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
+    let more = if app.pane_max.get() > 0 {
+        "help  ·  pgup pgdn scroll  ·  esc back"
+    } else {
+        "help  ·  esc back"
+    };
+    let block = panel(th, more, false);
+    let inner = block.inner(r);
     let k = |key: &str, d: &str| {
         Line::from(vec![
             Span::styled(format!(" {key:<10}"), th.bold(th.fg)),
             Span::styled(d.to_string(), th.c(th.dim)),
         ])
     };
-    let lines = vec![
+    let mut lines = vec![
         k("ctrl-k", "command palette; type to filter, up/down, enter"),
         k("F1", "this help"),
         k("F2", "skill tree, full screen"),
         k("F3", "activity log, full screen"),
         k("F4", "status: mode, roles, tokens, layout"),
-        k("esc", "back to the conversation"),
-        k("up down", "earlier lines you sent"),
-        k("pgup pgdn", "scroll the conversation (mouse wheel too)"),
+        k("F5", "agents: select, enter attaches"),
+        k("F6", "sessions: search, read, resume"),
+        k("esc", "back; in an attached agent it detaches"),
+        k("up down", "earlier lines you sent; selects in a list"),
+        k("pgup pgdn", "scroll the conversation, a stream or a report"),
         k("y n enter", "answer a permission question"),
+        k(
+            "ctrl-p r x",
+            "agents view: pause, resume, stop the selected one",
+        ),
+        k("ctrl-r t", "sessions view: resume, rewrite the summary"),
         k("ctrl-c", "stop the current turn; again, or /quit, leaves"),
         Line::from(""),
         Line::from(Span::styled(
@@ -1062,15 +1146,376 @@ fn help(f: &mut Frame, r: Rect, th: &Theme, pl: &Plan) {
             ),
             th.c(th.warn),
         )),
-        Line::from(Span::styled(
-            " Slash commands: /mode /voice /allow /deny /answer /waiting /interface /quit",
-            th.c(th.dim),
-        )),
-        Line::from(Span::styled(
-            " Views: /tree /activity /status /help",
-            th.c(th.dim),
-        )),
+        Line::from(""),
+        Line::from(Span::styled(" Commands", th.bold(th.fg))),
     ];
+    for (name, what) in COMMANDS {
+        lines.push(k(&format!("/{name}"), what));
+    }
+    let shown = top_window(lines, inner.height as usize, app);
+    f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
+}
+
+// ------------------------------------------------------------------- agents
+
+fn age(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    }
+}
+
+fn state_color(th: &Theme, row: &AgentRow) -> ratatui::style::Color {
+    if row.awaiting_user {
+        return th.warn;
+    }
+    match row.state.as_str() {
+        "running" => th.ok,
+        "paused" | "awaiting_permission" => th.warn,
+        "failed" => th.brand,
+        "stopped" | "finished" => th.dim,
+        _ => th.info,
+    }
+}
+
+/// The agents, each under the one that started it.
+fn agent_list(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
+    let block = panel(th, title, app.attached.is_none());
+    let inner = block.inner(r);
+    let w = inner.width as usize;
+    let h = inner.height as usize;
+    if app.agents.is_empty() {
+        let quiet = vec![Line::from(Span::styled(
+            " no agents on record",
+            th.c(th.dim),
+        ))];
+        f.render_widget(Paragraph::new(quiet).block(block).style(th.base()), r);
+        return;
+    }
+    let sel = app.agent_sel.min(app.agents.len() - 1);
+    let start = (sel + 1).saturating_sub(h.max(1));
+    let mut lines: Vec<Line<'static>> = vec![];
+    for (i, row) in app.agents.iter().enumerate().skip(start).take(h) {
+        let on = i == sel;
+        let mark = if row.awaiting_user {
+            "! "
+        } else if on {
+            "▸ "
+        } else {
+            "  "
+        };
+        let indent = "  ".repeat((row.depth as usize).min(4));
+        let name = if row.role.is_empty() {
+            format!("{} {}", row.short(), row.kind)
+        } else {
+            format!("{} {}", row.short(), row.role)
+        };
+        let status = row.status().to_string();
+        let when = age(row.secs);
+        // Name and status always; what it is doing only if there is room.
+        let fixed = 2 + indent.chars().count() + status.chars().count() + when.chars().count() + 4;
+        let name_room = w.saturating_sub(fixed).clamp(6, 26);
+        let name = clip(&name, name_room);
+        let used = fixed + name.chars().count();
+        let doing_room = w.saturating_sub(used + 2);
+        let base = if on {
+            th.base().add_modifier(Modifier::REVERSED)
+        } else {
+            th.base()
+        };
+        let mut sp = vec![
+            Span::styled(
+                mark,
+                if row.awaiting_user {
+                    th.bold(th.warn)
+                } else {
+                    base
+                },
+            ),
+            Span::styled(indent, base),
+            Span::styled(name, if on { base } else { th.bold(th.fg) }),
+            Span::styled(" ", base),
+            Span::styled(status, {
+                let s = th.c(state_color(th, row));
+                if on {
+                    s.add_modifier(Modifier::REVERSED)
+                } else {
+                    s
+                }
+            }),
+            Span::styled(format!(" {when}"), if on { base } else { th.c(th.dim) }),
+        ];
+        if doing_room >= 8 {
+            sp.push(Span::styled(
+                format!("  {}", clip(&row.doing, doing_room)),
+                if on { base } else { th.c(th.dim) },
+            ));
+        }
+        lines.push(Line::from(sp));
+    }
+    f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
+}
+
+/// What the attached agent says and does, as it happens.
+fn agent_stream(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    let name = clip(&attached_name(app).unwrap_or_default(), 28);
+    let state = app
+        .attached
+        .as_ref()
+        .and_then(|id| app.agents.iter().find(|r| &r.id == id))
+        .map(|row| row.status().to_string());
+    let title = match &state {
+        Some(s) => format!("{name}  ·  {s}  ·  esc detaches"),
+        None => format!("{name}  ·  esc detaches"),
+    };
+    let block = panel(th, &title, true);
+    let inner = block.inner(r);
+    let w = inner.width as usize;
+    let h = inner.height as usize;
+    let mut lines: Vec<Line<'static>> = vec![];
+    if app.feed.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " nothing from it yet",
+            th.c(th.dim),
+        )));
+    }
+    for entry in &app.feed {
+        let (tag, color) = match entry.kind {
+            FeedKind::Llm => ("says", th.info),
+            FeedKind::Action => ("does", th.brand),
+            FeedKind::Result => ("got ", th.ok),
+            FeedKind::Status => ("... ", th.dim),
+            FeedKind::Inbound => ("told", th.warn),
+        };
+        let body = wrap(&entry.text, w.saturating_sub(6));
+        let cap = 12usize;
+        let total = body.len();
+        for (i, l) in body.into_iter().take(cap).enumerate() {
+            let head = if i == 0 {
+                Span::styled(format!("{tag} "), th.bold(color))
+            } else {
+                Span::raw("     ")
+            };
+            lines.push(Line::from(vec![
+                head,
+                Span::styled(
+                    l,
+                    if entry.kind == FeedKind::Llm {
+                        th.base()
+                    } else {
+                        th.c(th.dim)
+                    },
+                ),
+            ]));
+        }
+        if total > cap {
+            lines.push(Line::from(Span::styled(
+                format!("     ... {} more lines", total - cap),
+                th.c(th.dim),
+            )));
+        }
+    }
+    let max = lines.len().saturating_sub(h);
+    app.pane_max.set(max);
+    let up = app.pane_scroll.min(max);
+    let end = lines.len() - up;
+    let start = end.saturating_sub(h);
+    let shown: Vec<Line<'static>> = lines.drain(start..end).collect();
+    f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
+}
+
+fn agents(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    let title = format!(
+        "agents  ·  {} on record  ·  enter attaches  ·  esc back",
+        app.agents.len()
+    );
+    match (&app.attached, r.width >= 84) {
+        (None, _) => agent_list(f, r, app, th, &title),
+        (Some(_), true) => {
+            let cols = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
+                .split(r);
+            agent_list(f, cols[0], app, th, "agents");
+            agent_stream(f, cols[1], app, th);
+        }
+        (Some(_), false) => agent_stream(f, r, app, th),
+    }
+}
+
+// ----------------------------------------------------------------- sessions
+
+fn sessions(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    let s = &app.sessions;
+    if let Some((id, text)) = &s.detail {
+        let block = panel(
+            th,
+            &format!("session #{id}  ·  ^r resume  ·  ^t edit summary  ·  esc back"),
+            true,
+        );
+        let inner = block.inner(r);
+        let mut lines: Vec<Line<'static>> = vec![];
+        if s.editing == Some(*id) {
+            lines.push(Line::from(Span::styled(
+                " rewriting the summary: type it below, enter saves, esc cancels",
+                th.bold(th.warn),
+            )));
+            lines.push(Line::from(""));
+        }
+        for l in wrap(text, (inner.width as usize).saturating_sub(1)) {
+            lines.push(Line::from(Span::styled(format!(" {l}"), th.base())));
+        }
+        let shown = top_window(lines, inner.height as usize, app);
+        f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
+        return;
+    }
+
+    let title = if s.query.is_empty() {
+        "sessions  ·  recent  ·  esc back".to_string()
+    } else {
+        format!(
+            "sessions  ·  matching \"{}\"  ·  esc back",
+            clip(&s.query, 24)
+        )
+    };
+    let block = panel(th, &title, true);
+    let inner = block.inner(r);
+    let w = inner.width as usize;
+    let h = inner.height as usize;
+    let mut lines: Vec<Line<'static>> = vec![];
+    if let Some(id) = s.editing {
+        lines.push(Line::from(Span::styled(
+            clip(
+                &format!(
+                    " rewriting the summary of #{id}: type it below, enter saves, esc cancels"
+                ),
+                w,
+            ),
+            th.bold(th.warn),
+        )));
+    }
+    if s.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if s.query.is_empty() {
+                " no sessions on record"
+            } else {
+                " nothing matches: search again, or /sessions for the recent ones"
+            },
+            th.c(th.dim),
+        )));
+    }
+    let room = h.saturating_sub(lines.len()).max(1);
+    let sel = s.sel.min(s.rows.len().saturating_sub(1));
+    let start = (sel + 1).saturating_sub(room);
+    for (i, row) in s.rows.iter().enumerate().skip(start).take(room) {
+        let on = i == sel;
+        let base = if on {
+            th.base().add_modifier(Modifier::REVERSED)
+        } else {
+            th.base()
+        };
+        let dim = if on { base } else { th.c(th.dim) };
+        let date: String = row.started.chars().take(10).collect();
+        let head = format!("{} #{} ", if on { "▸" } else { " " }, row.id);
+        let mut sp = vec![Span::styled(head.clone(), base)];
+        let mut used = head.chars().count();
+        let title_room = w.saturating_sub(used).clamp(4, 34);
+        let t = clip(
+            if row.title.is_empty() {
+                "(untitled)"
+            } else {
+                &row.title
+            },
+            title_room,
+        );
+        used += t.chars().count();
+        sp.push(Span::styled(t, if on { base } else { th.bold(th.fg) }));
+        if w >= 50 {
+            let tail = format!("  {}{}", date, if row.ended { "" } else { " active" });
+            used += tail.chars().count();
+            sp.push(Span::styled(tail, dim));
+        }
+        let room_left = w.saturating_sub(used + 3);
+        if room_left >= 10 && !row.summary.trim().is_empty() {
+            sp.push(Span::styled(
+                format!("  {}", clip(&row.summary, room_left)),
+                dim,
+            ));
+        }
+        lines.push(Line::from(sp));
+    }
+    f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
+}
+
+// ------------------------------------------------------------------- report
+
+fn report(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    let empty = crate::app::Report::default();
+    let rep = app.report.as_ref().unwrap_or(&empty);
+    let block = panel(th, &format!("{}  ·  esc back", rep.title), false);
+    let inner = block.inner(r);
+    let w = (inner.width as usize).saturating_sub(1);
+    let mut lines: Vec<Line<'static>> = vec![];
+    for raw in &rep.lines {
+        let color = match raw.split_whitespace().next() {
+            Some("ok") => th.ok,
+            Some("WARN") => th.warn,
+            Some("FAIL") => th.brand,
+            _ => th.fg,
+        };
+        let wrapped = wrap(raw, w);
+        if wrapped.is_empty() {
+            lines.push(Line::from(""));
+        }
+        for l in wrapped {
+            lines.push(Line::from(Span::styled(format!(" {l}"), th.c(color))));
+        }
+    }
+    let shown = top_window(lines, inner.height as usize, app);
+    f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
+}
+
+/// The question before something that cannot be taken back. It starts on "no".
+fn confirm(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
+    let Some(c) = &app.confirm else { return };
+    let w = 56u16
+        .min(area.width.saturating_sub(2))
+        .max(24)
+        .min(area.width);
+    let tw = (w as usize).saturating_sub(4).max(8);
+    let mut lines: Vec<Line<'static>> = vec![Line::from("")];
+    let room = (area.height as usize).saturating_sub(7).max(1);
+    for l in wrap(&c.text, tw).into_iter().take(room) {
+        lines.push(Line::from(Span::styled(format!(" {l}"), th.bold(th.fg))));
+    }
+    lines.push(Line::from(""));
+    let btn = |label: &str, on: bool, col| {
+        if on {
+            Span::styled(
+                format!(" {label} "),
+                Style::default()
+                    .fg(th.bg)
+                    .bg(col)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {label} "), th.c(col))
+        }
+    };
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        btn("Yes  y", c.yes, th.brand),
+        Span::raw("   "),
+        btn("No  n", !c.yes, th.ok),
+    ]));
+    let h = (lines.len() + 2) as u16;
+    let r = centered(area, w, h);
+    f.render_widget(Clear, r);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(th.bold(th.brand))
+        .title(Span::styled(" are you sure? ", th.bold(th.brand)))
+        .style(th.base());
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
 

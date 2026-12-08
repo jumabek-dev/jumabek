@@ -1,4 +1,4 @@
-use juma_tui::app::{App, Ask, Event, Request, View};
+use juma_tui::app::{AgentRow, App, Ask, Event, FeedKind, FeedLine, Request, SessionRow, View};
 use juma_tui::{theme, view};
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -92,6 +92,137 @@ fn every_size_draws_without_panic() {
                 t.draw(|f| view::draw(f, &app, &th)).unwrap();
             }
         }
+    }
+}
+
+/// An app with everything the new views can show, so that the drawing has
+/// long names, long text and a full list to cope with.
+fn busy_app() -> App {
+    let mut app = App::new("3.0.0");
+    let rows: Vec<AgentRow> = (0..14)
+        .map(|i| AgentRow {
+            id: format!("{i:02}abcdef1234567890"),
+            depth: (i % 4) as u32,
+            kind: if i == 0 { "main" } else { "sub" }.into(),
+            role: "a-researcher-with-a-very-long-role-name".into(),
+            state: ["running", "paused", "awaiting_permission", "finished"][i % 4].into(),
+            doing: "reading the documentation of something with a long name ".repeat(3),
+            secs: (i * 700) as i64,
+            awaiting_user: i == 2,
+        })
+        .collect();
+    let attach = rows[1].id.clone();
+    app.apply(Event::Agents(rows));
+    app.attached = Some(attach.clone());
+    for kind in [
+        FeedKind::Llm,
+        FeedKind::Action,
+        FeedKind::Result,
+        FeedKind::Status,
+        FeedKind::Inbound,
+    ] {
+        for n in 0..8 {
+            app.apply(Event::AgentLine {
+                agent: attach.clone(),
+                line: FeedLine {
+                    kind,
+                    text: format!("step {n} ") + &"long words and more words ".repeat(40),
+                },
+            });
+        }
+    }
+    app.apply(Event::Sessions(
+        (0..30)
+            .map(|i| SessionRow {
+                id: i,
+                title: "a title that is rather long for a narrow list ".repeat(2),
+                started: "2026-12-01T10:00:00Z".into(),
+                ended: i % 2 == 0,
+                summary: "what is written down about it ".repeat(12),
+            })
+            .collect(),
+    ));
+    app.apply(Event::Report {
+        title: "doctor".into(),
+        lines: (0..80)
+            .map(|i| format!("ok   check {i} {}", "detail ".repeat(30)))
+            .collect(),
+    });
+    app
+}
+
+#[test]
+fn every_new_view_draws_at_every_size_without_panic() {
+    let th = theme::DARK;
+    for w in (10..=140).step_by(7) {
+        for h in (4..=40).step_by(5) {
+            for v in [View::Agents, View::Sessions, View::Report, View::Help] {
+                let mut app = busy_app();
+                app.view = v;
+                let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                t.draw(|f| view::draw(f, &app, &th)).unwrap();
+                // Detached, a session open and a summary being rewritten.
+                app.attached = None;
+                app.sessions.detail = Some((3, "line\n".repeat(80)));
+                app.sessions.editing = Some(3);
+                t.draw(|f| view::draw(f, &app, &th)).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn the_new_views_show_what_their_tier_promises() {
+    let mut app = busy_app();
+    app.view = View::Agents;
+
+    // Wide enough for the list and the stream side by side.
+    let wide = text(&app, 130, 36);
+    assert!(wide.contains("agents") && wide.contains("step 6"), "{wide}");
+    assert!(wide.contains("awaiting user"), "{wide}");
+
+    // Narrow: the stream of the one attached to, full width.
+    let narrow = text(&app, 70, 28);
+    assert!(narrow.contains("step 7") && narrow.contains("esc detaches"));
+
+    // Compact and at the smallest size that is not "too small".
+    assert!(text(&app, 100, 16).contains("more words"));
+    assert!(!text(&app, 30, 8).is_empty());
+
+    app.attached = None;
+    let list = text(&app, 70, 28);
+    assert!(
+        list.contains("14 on record") || list.contains("on record"),
+        "{list}"
+    );
+
+    app.view = View::Sessions;
+    let sessions = text(&app, 100, 30);
+    assert!(sessions.contains("a title that is rather"), "{sessions}");
+}
+
+#[test]
+fn a_confirmation_is_on_screen_at_every_tier_that_can_hold_it() {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::Agents(vec![AgentRow {
+        id: "ab12cd34".into(),
+        role: "researcher".into(),
+        state: "running".into(),
+        kind: "sub".into(),
+        ..AgentRow::default()
+    }]));
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        ratatui::crossterm::event::KeyCode::F(5),
+        ratatui::crossterm::event::KeyModifiers::NONE,
+    ));
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        ratatui::crossterm::event::KeyCode::Char('x'),
+        ratatui::crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(app.confirm.is_some());
+    for (w, h) in [(130, 36), (100, 30), (70, 28), (50, 24), (100, 16), (30, 8)] {
+        let shown = text(&app, w, h);
+        assert!(shown.contains("are you sure?"), "no question at {w}x{h}");
     }
 }
 

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use juma_tui::app::{
-    Answer, App, Ask as Question, Cockpit as Panels, Effect, Event, Member, Request, RoleLine,
-    UsageView, VoicePhase,
+    Answer, App, Ask as Question, Cockpit as Panels, Effect, Event, FeedKind, FeedLine, Member,
+    Request, RoleLine, SessionRow, UsageView, VoicePhase,
 };
 use juma_tui::term::{self, Term};
 use juma_tui::theme::{self, Theme};
@@ -390,7 +390,17 @@ struct Screen {
     voice: Option<VoiceRun>,
     factory: VoiceFactory,
     since: String,
+    /// Carries the attached agent's events to the screen.
+    feeder: Option<JoinHandle<()>>,
+    /// What the sessions list was last asked for, so a change can reload it.
+    sessions_query: Option<String>,
 }
+
+/// How many recent sessions the list holds.
+const SESSIONS_SHOWN: u32 = 40;
+/// Every this many polls the agents view's rows are read again, while it is
+/// the thing being looked at.
+const AGENTS_EVERY: u32 = 4;
 
 async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Result<()> {
     let Pending {
@@ -421,6 +431,8 @@ async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Resul
         voice: None,
         factory: options.voice,
         since: options.since,
+        feeder: None,
+        sessions_query: None,
     };
     if let Some(feed) = &feed {
         for seen in &feed.history {
@@ -428,6 +440,7 @@ async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Resul
         }
     }
     screen.refresh().await;
+    screen.refresh_agents().await;
     screen.poll_waiting().await;
     if options.voice_on_start {
         screen.toggle_voice().await;
@@ -440,6 +453,7 @@ async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Resul
     // Whatever ended the screen, the agent loop must not wait on it any more.
     shared.quit_now();
     screen.stop_voice();
+    screen.stop_feed();
     give_back_the_terminal();
     let _ = reader.join();
     result
@@ -482,6 +496,14 @@ impl Screen {
                     polls += 1;
                     if polls.is_multiple_of(PANELS_EVERY) {
                         self.refresh().await;
+                    }
+                    // The list is read often while it is the thing being looked at.
+                    let watching = self.app.view == juma_tui::app::View::Agents
+                        || self.app.attached.is_some();
+                    if polls.is_multiple_of(PANELS_EVERY)
+                        || (watching && polls.is_multiple_of(AGENTS_EVERY))
+                    {
+                        self.refresh_agents().await;
                     }
                 }
             }
@@ -546,8 +568,308 @@ impl Screen {
                     self.shared.quit_now();
                     let _ = self.lines.send("/quit".to_string());
                 }
+                Effect::Attach(id) => self.attach(&id).await,
+                Effect::Detach => self.stop_feed(),
+                Effect::SendTo { agent, text } => {
+                    if let Err(why) = self.agent.send_as_user(&agent, &text).await {
+                        self.note(Event::Error(why));
+                    }
+                }
+                Effect::Pause(id) => {
+                    match self.agent.pause_agent(&id).await {
+                        Ok(id) => self.note(Event::Info(format!(
+                            "{} pauses at its next checkpoint",
+                            short(&id)
+                        ))),
+                        Err(why) => self.note(Event::Error(why)),
+                    }
+                    self.refresh_agents().await;
+                }
+                Effect::Resume(id) => {
+                    match self.agent.resume_agent(&id).await {
+                        Ok(id) => self.note(Event::Info(format!("{} carries on", short(&id)))),
+                        Err(why) => self.note(Event::Error(why)),
+                    }
+                    self.refresh_agents().await;
+                }
+                Effect::Stop(id) => {
+                    match self.agent.stop_agent(&id).await {
+                        Ok(count) => self.note(Event::Info(format!(
+                            "stopping {} and {} below it",
+                            short(&id),
+                            count.saturating_sub(1)
+                        ))),
+                        Err(why) => self.note(Event::Error(why)),
+                    }
+                    self.refresh_agents().await;
+                }
+                Effect::Sessions(query) => self.load_sessions(query).await,
+                Effect::ShowSession(id) => self.show_session(id).await,
+                Effect::ResumeSession(id) => {
+                    let said = self.agent.resume_session_as_user(id).await;
+                    let first = said.lines().next().unwrap_or("").to_string();
+                    if said.starts_with("[SESSION ERROR]") {
+                        self.note(Event::Error(first));
+                    } else {
+                        self.note(Event::Info(first));
+                    }
+                    let query = self.sessions_query.clone();
+                    self.load_sessions(query).await;
+                }
+                Effect::EditSummary { id, text } => {
+                    match self.agent.edit_session(id, &text).await {
+                        Ok(said) => self.note(Event::Info(said)),
+                        Err(why) => self.note(Event::Error(why)),
+                    }
+                    let query = self.sessions_query.clone();
+                    self.load_sessions(query).await;
+                    self.show_session(id).await;
+                }
+                Effect::Doctor => {
+                    let to_screen = self.to_screen.clone();
+                    tokio::spawn(async move {
+                        let lines = match crate::doctor::run().await {
+                            Ok(checks) => crate::doctor::lines(&checks),
+                            Err(e) => vec![format!("the checks could not run: {}", e)],
+                        };
+                        report(&to_screen, "doctor", lines);
+                    });
+                }
+                Effect::Backups => {
+                    let to_screen = self.to_screen.clone();
+                    tokio::spawn(async move {
+                        let lines = tokio::task::spawn_blocking(backup_lines)
+                            .await
+                            .unwrap_or_else(|e| vec![format!("could not read them: {}", e)]);
+                        report(&to_screen, "backups", lines);
+                    });
+                }
+                Effect::Restore(id) => {
+                    self.note(Event::Info(
+                        "restoring... anything you type runs after it is done".to_string(),
+                    ));
+                    let to_screen = self.to_screen.clone();
+                    let agent = Arc::clone(&self.agent);
+                    tokio::spawn(async move {
+                        let lines = match agent.restore_snapshot(&id).await {
+                            Ok(lines) => lines,
+                            Err(said) => vec![said],
+                        };
+                        report(&to_screen, "restore", lines);
+                    });
+                }
+                Effect::Memory(query) => {
+                    let lines = Self::memory_lines(&self.agent, &query).await;
+                    self.note(Event::Report {
+                        title: "memory".to_string(),
+                        lines,
+                    });
+                }
+                Effect::Mic => self.mic_check(),
             }
         }
+    }
+
+    // ---------------------------------------------------------------- agents
+
+    fn stop_feed(&mut self) {
+        if let Some(feeder) = self.feeder.take() {
+            feeder.abort();
+        }
+    }
+
+    /// Streams one agent to the screen: what it did so far, then what it does.
+    async fn attach(&mut self, id: &str) {
+        self.stop_feed();
+        let mut watching = match self.agent.subscribe(id).await {
+            Ok(watching) => watching,
+            Err(e) => {
+                self.note(Event::Error(e.to_string()));
+                return;
+            }
+        };
+        for event in &watching.history {
+            self.note(Event::AgentLine {
+                agent: id.to_string(),
+                line: feed_line(event),
+            });
+        }
+        let to_screen = self.to_screen.clone();
+        let agent = id.to_string();
+        self.feeder = Some(tokio::spawn(async move {
+            while let Some(event) = watching.next().await {
+                let line = Event::AgentLine {
+                    agent: agent.clone(),
+                    line: feed_line(&event),
+                };
+                if to_screen.send(Incoming::Event(line)).is_err() {
+                    return;
+                }
+            }
+        }));
+        self.refresh_agents().await;
+    }
+
+    async fn refresh_agents(&mut self) {
+        let user_only: std::collections::HashSet<String> = self
+            .agent
+            .outstanding()
+            .await
+            .into_iter()
+            .filter(|wanted| wanted.user_only)
+            .map(|wanted| wanted.asked_by)
+            .collect();
+        let rows = self
+            .agent
+            .agent_tree()
+            .await
+            .into_iter()
+            .map(|entry| juma_tui::app::AgentRow {
+                awaiting_user: user_only.contains(&entry.agent_id),
+                depth: entry.depth,
+                kind: entry.kind.id().to_string(),
+                role: entry.role.clone().unwrap_or_default(),
+                state: entry.state.id().to_string(),
+                doing: entry.doing.clone(),
+                secs: entry.seconds,
+                id: entry.agent_id,
+            })
+            .collect();
+        self.note(Event::Agents(rows));
+    }
+
+    // -------------------------------------------------------------- sessions
+
+    async fn load_sessions(&mut self, query: Option<String>) {
+        let query = query.filter(|q| !q.trim().is_empty());
+        self.sessions_query = query.clone();
+        let rows: Result<Vec<SessionRow>, String> = match &query {
+            None => self
+                .agent
+                .list_sessions(SESSIONS_SHOWN)
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| SessionRow {
+                            id: row.id,
+                            title: row.title,
+                            started: row.started_at,
+                            ended: row.ended_at.is_some(),
+                            summary: first_line(&row.summary),
+                        })
+                        .collect()
+                })
+                .map_err(|e| e.to_string()),
+            Some(q) => self
+                .agent
+                .find_sessions(q, SESSIONS_SHOWN)
+                .await
+                .map(|hits| {
+                    hits.into_iter()
+                        .map(|hit| SessionRow {
+                            id: hit.id,
+                            title: hit.title,
+                            started: hit.started_at,
+                            ended: true,
+                            summary: first_line(&hit.excerpt),
+                        })
+                        .collect()
+                })
+                .map_err(|e| e.to_string()),
+        };
+        match rows {
+            Ok(rows) => self.note(Event::Sessions(rows)),
+            Err(why) => self.note(Event::Error(why)),
+        }
+    }
+
+    async fn show_session(&mut self, id: i64) {
+        let text = match self.agent.session_report(id).await {
+            Ok(Some(report)) => report,
+            Ok(None) => format!("there is no session #{}", id),
+            Err(e) => e.to_string(),
+        };
+        self.note(Event::SessionDetail { id, text });
+    }
+
+    // ---------------------------------------------------------------- reports
+
+    /// Facts and past messages that mention the query. Reads only.
+    async fn memory_lines(agent: &Agent, query: &str) -> Vec<String> {
+        let needle = query.to_lowercase();
+        let mut lines = Vec::new();
+
+        match agent.memory().known_facts().await {
+            Ok(facts) => {
+                let found: Vec<_> = facts
+                    .into_iter()
+                    .filter(|f| {
+                        [&f.subject, &f.key, &f.value]
+                            .iter()
+                            .any(|part| part.to_lowercase().contains(&needle))
+                    })
+                    .collect();
+                lines.push(format!("facts matching \"{}\": {}", query, found.len()));
+                for fact in found.iter().take(20) {
+                    lines.push(format!(
+                        "  {} · {} = {}",
+                        fact.subject, fact.key, fact.value
+                    ));
+                }
+            }
+            Err(e) => lines.push(format!("facts could not be read: {}", e)),
+        }
+
+        lines.push(String::new());
+        match agent.memory().search(query, 10).await {
+            Ok(hits) => {
+                lines.push(format!(
+                    "earlier messages matching \"{}\": {}",
+                    query,
+                    hits.len()
+                ));
+                for hit in hits {
+                    let day: String = hit.created_at.chars().take(10).collect();
+                    lines.push(format!(
+                        "  #{} {} {}: {}",
+                        hit.session_id,
+                        day,
+                        hit.role,
+                        first_line(&hit.content)
+                    ));
+                }
+            }
+            Err(e) => lines.push(format!("past messages could not be searched: {}", e)),
+        }
+        lines
+    }
+
+    /// The microphone level check, written into the report instead of over
+    /// the screen. It needs the device, so it waits for voice to let go.
+    fn mic_check(&mut self) {
+        if self.voice.is_some() {
+            self.note(Event::Report {
+                title: "mic".to_string(),
+                lines: vec![
+                    "the microphone is in use by voice mode".to_string(),
+                    "turn it off with /voice, then run /mic again".to_string(),
+                ],
+            });
+            return;
+        }
+        let to_screen = self.to_screen.clone();
+        tokio::task::spawn_blocking(move || {
+            let sender = to_screen.clone();
+            let mut say = move |line: String| {
+                let _ = sender.send(Incoming::Event(Event::ReportLine(line)));
+            };
+            if let Err(e) = crate::voice::mic::level_report(juma_tui::app::MIC_SECONDS, &mut say) {
+                let _ = to_screen.send(Incoming::Event(Event::ReportLine(format!(
+                    "the microphone check failed: {}",
+                    e
+                ))));
+            }
+        });
     }
 
     async fn decide(&mut self, id: &str, answer: Answer) {
@@ -723,6 +1045,54 @@ fn activity_line(seen: &Seen) -> String {
     format!("{} · {} · {}", who, seen.event.kind.id(), first)
 }
 
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn feed_line(event: &crate::core::events::Event) -> FeedLine {
+    use crate::core::events::EventKind;
+    FeedLine {
+        kind: match event.kind {
+            EventKind::Llm => FeedKind::Llm,
+            EventKind::Action => FeedKind::Action,
+            EventKind::Result => FeedKind::Result,
+            EventKind::Status => FeedKind::Status,
+            EventKind::Inbound => FeedKind::Inbound,
+        },
+        text: event.text.clone(),
+    }
+}
+
+/// A finished report for the screen, from a task that is not the screen's.
+fn report(to_screen: &UnboundedSender<Incoming>, title: &str, lines: Vec<String>) {
+    let _ = to_screen.send(Incoming::Event(Event::Report {
+        title: title.to_string(),
+        lines,
+    }));
+}
+
+fn backup_lines() -> Vec<String> {
+    match crate::supervisor::Supervisor::open().and_then(|s| s.list()) {
+        Ok(snapshots) if snapshots.is_empty() => vec!["no snapshots yet".to_string()],
+        Ok(snapshots) => {
+            let mut lines = vec![format!(
+                "{} snapshot(s), newest first. /restore <id> goes back to one.",
+                snapshots.len()
+            )];
+            for snapshot in snapshots {
+                lines.push(format!(
+                    "{}  {} file(s)  {}",
+                    snapshot.id,
+                    snapshot.files.len(),
+                    snapshot.reason
+                ));
+            }
+            lines
+        }
+        Err(e) => vec![format!("could not read the snapshots: {}", e)],
+    }
+}
+
 /// A request from the core's waiting list, as the screen shows it. Only one the
 /// user alone may settle takes over the screen.
 fn to_request(wanted: &Wanted) -> Request {
@@ -835,6 +1205,38 @@ mod tests {
             !asked.local,
             "the core's request was marked as the screen's own"
         );
+    }
+
+    #[test]
+    fn an_agents_step_keeps_its_kind_and_text_when_it_goes_to_the_stream() {
+        use crate::core::events::{Event as Step, EventKind};
+        let step = |kind| Step {
+            id: 1,
+            agent_id: "ab12".to_string(),
+            kind,
+            text: "thinking about it".to_string(),
+            at: String::new(),
+        };
+        assert_eq!(feed_line(&step(EventKind::Llm)).kind, FeedKind::Llm);
+        assert_eq!(feed_line(&step(EventKind::Inbound)).kind, FeedKind::Inbound);
+        assert_eq!(
+            feed_line(&step(EventKind::Result)).text,
+            "thinking about it"
+        );
+    }
+
+    #[test]
+    fn the_doctor_report_for_the_screen_has_no_colour_codes() {
+        let checks = vec![crate::doctor::Check {
+            level: crate::doctor::Level::Warn,
+            name: "docker".to_string(),
+            detail: "not found".to_string(),
+            hint: Some("install it".to_string()),
+        }];
+        let lines = crate::doctor::lines(&checks);
+        assert!(lines[0].starts_with("WARN") && lines[0].contains("not found"));
+        assert!(lines.iter().all(|l| !l.contains('\u{1b}')));
+        assert!(lines.iter().any(|l| l.contains("1 warning(s)")));
     }
 
     #[test]

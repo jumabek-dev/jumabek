@@ -114,7 +114,15 @@ fn capture_loop(
     }
 }
 
+/// `jumabek mic`: the level check, written to the terminal.
 pub fn level_check(seconds: u64) -> JumabekResult<()> {
+    level_report(seconds, &mut |line| println!("{}", line))
+}
+
+/// The level check, line by line to `say`, so that a screen which owns the
+/// terminal can show it instead of having it written over it. Blocks for
+/// about `seconds`: run it off the async threads.
+pub fn level_report(seconds: u64, say: &mut dyn FnMut(String)) -> JumabekResult<()> {
     let mut child = spawn_ffmpeg()?;
     let mut stdout = child
         .stdout
@@ -129,9 +137,9 @@ pub fn level_check(seconds: u64) -> JumabekResult<()> {
     let mut loudest = 0.0f64;
     let mut speaking_at_the_end = false;
 
-    println!();
-    println!("  say something. level, then the threshold it has to beat:");
-    println!();
+    say(String::new());
+    say("  say something. level, then the threshold it has to beat:".to_string());
+    say(String::new());
 
     for frame_index in 0..total + grace {
         if let Err(e) = std::io::Read::read_exact(&mut stdout, &mut raw) {
@@ -171,47 +179,61 @@ pub fn level_check(seconds: u64) -> JumabekResult<()> {
                 VadEvent::Utterance(_) => "utterance",
                 VadEvent::TooShort => "too short",
             };
-            println!(
+            say(format!(
                 "  {:>6.0} |{:<30}| needs {:>6.0}   {}",
                 level,
                 bar(level),
                 vad.threshold(),
                 verdict
-            );
+            ));
         }
     }
 
     let _ = child.kill();
     let _ = child.wait();
 
-    println!();
-    println!("  loudest frame: {:.0}", loudest);
-    println!("  noise floor settled at: {:.0}", vad.noise_floor());
-    println!("  complete utterances: {}", utterances);
-    println!();
+    say(String::new());
+    say(format!("  loudest frame: {:.0}", loudest));
+    say(format!(
+        "  noise floor settled at: {:.0}",
+        vad.noise_floor()
+    ));
+    say(format!("  complete utterances: {}", utterances));
+    say(String::new());
 
     if loudest < 50.0 {
-        println!("  Nothing reached the quietest level speech can be. The device opens but");
-        println!("  carries no signal — check that the right microphone is the default, and");
-        println!("  that its input volume is not at zero.");
+        say("  Nothing reached the quietest level speech can be. The device opens but".to_string());
+        say(
+            "  carries no signal — check that the right microphone is the default, and".to_string(),
+        );
+        say("  that its input volume is not at zero.".to_string());
     } else if speaking_at_the_end {
-        println!("  You were still talking when the run ended, so the last sentence never");
-        println!("  closed. Speech is being detected — run it again and stop a second early.");
+        say("  You were still talking when the run ended, so the last sentence never".to_string());
+        say(
+            "  closed. Speech is being detected — run it again and stop a second early."
+                .to_string(),
+        );
     } else if utterances == 0 {
-        println!("  Sound arrived but never became an utterance. Every burst was shorter than");
-        println!("  half a second, or dropped below the threshold before it got there.");
+        say(
+            "  Sound arrived but never became an utterance. Every burst was shorter than"
+                .to_string(),
+        );
+        say("  half a second, or dropped below the threshold before it got there.".to_string());
     } else {
-        println!("  The microphone works and speech is being detected.");
+        say("  The microphone works and speech is being detected.".to_string());
     }
 
     if loudest > 50.0 && loudest < 400.0 {
-        println!();
-        println!(
+        say(String::new());
+        say(format!(
             "  The signal is quiet: {:.0} at its loudest, where speech usually reaches",
             loudest
+        ));
+        say(
+            "  a few thousand. It clears the threshold, but transcription will be better"
+                .to_string(),
         );
-        println!("  a few thousand. It clears the threshold, but transcription will be better");
-        println!("  with the input level raised in the system sound settings.");
+        say("  with the input level raised in the system sound settings.".to_string());
     }
 
     Ok(())

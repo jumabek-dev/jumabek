@@ -6,7 +6,6 @@ mod doctor;
 mod error;
 mod interfaces;
 mod memory;
-mod panel;
 mod skill_layer;
 mod supervisor;
 mod token_counter;
@@ -707,16 +706,10 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             }
         }
 
-        Manage::Agents { once } => {
-            let (config, _) = Config::load()?;
-
-            if !config.inbox.enabled {
-                return Err(JumabekError::ConfigError(
-                    "watching agents needs the inbox open — set [inbox] enabled = true".to_string(),
-                ));
-            }
-
-            watch_agents(config.inbox.port, *once).await?;
+        Manage::Agents => {
+            println!("  the agents panel is part of the cockpit now.");
+            println!("  run `jumabek` and press F5 (or type /agents) to see who is working,");
+            println!("  select one and press enter to watch it and talk to it.");
         }
 
         Manage::Tokens => {
@@ -922,61 +915,6 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
     Ok(())
 }
 
-struct Endpoint {
-    client: reqwest::Client,
-    url: String,
-}
-
-impl panel::AsyncPoll for Endpoint {
-    async fn once(&mut self) -> Result<panel::Running, String> {
-        ask_for_agents(&self.client, &self.url).await
-    }
-}
-
-async fn ask_for_agents(client: &reqwest::Client, url: &str) -> Result<panel::Running, String> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("could not reach {}: {}", url, e))?;
-
-    response
-        .json::<panel::Running>()
-        .await
-        .map_err(|e| format!("{} answered something unreadable: {}", url, e))
-}
-
-fn draw_agents(entries: &[core::agents::AgentEntry]) {
-    println!();
-
-    if entries.is_empty() {
-        println!("  nothing running");
-        println!();
-        return;
-    }
-
-    println!(
-        "  {:<10} {:<19} {:>7} {:>6}  DOING",
-        "AGENT", "STATE", "ITER", "TIME"
-    );
-
-    for entry in entries {
-        let indent = "  ".repeat(entry.depth as usize);
-        println!(
-            "  {:<10} {:<19} {:>7} {:>5}s  {}{}",
-            entry.short_id(),
-            entry.state.id(),
-            entry.iteration,
-            entry.seconds,
-            indent,
-            entry.doing
-        );
-        println!("  {:<10} {}{}", "", indent, cut(&entry.task, 70));
-    }
-
-    println!();
-}
-
 fn seen_line(seen: &core::agent::Seen) -> String {
     format!(
         "{} {} · {}",
@@ -984,29 +922,6 @@ fn seen_line(seen: &core::agent::Seen) -> String {
         seen.role.as_deref().unwrap_or(seen.kind.id()),
         seen.event.line()
     )
-}
-
-fn cut(text: &str, limit: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(limit) {
-        Some((at, _)) => format!("{}…", &flat[..at]),
-        None => flat,
-    }
-}
-
-async fn watch_agents(port: u16, once: bool) -> JumabekResult<()> {
-    let url = format!("http://127.0.0.1:{}/agents", port);
-    let client = reqwest::Client::new();
-
-    if once {
-        let first = ask_for_agents(&client, &url)
-            .await
-            .map_err(|why| JumabekError::ConfigError(format!("{} — is jumabek running?", why)))?;
-        draw_agents(&first.agents);
-        return Ok(());
-    }
-
-    panel::watch(url.clone(), Endpoint { client, url }).await
 }
 
 fn parse_command(input: &str) -> Command {

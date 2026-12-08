@@ -17,6 +17,52 @@ pub struct Snapshot {
     pub files: Vec<String>,
 }
 
+/// How often a file that cannot be replaced yet is tried, and how long between.
+const RESTORE_TRIES: u32 = 4;
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A restore that did not finish: which files are already back, which one
+/// stopped it and which were never tried.
+#[derive(Debug, Clone)]
+pub struct RestoreFailure {
+    pub snapshot: String,
+    pub put_back: Vec<String>,
+    pub failed: Option<String>,
+    pub not_done: Vec<String>,
+    /// The snapshot of the state from just before, if it got that far.
+    pub saved_before: Option<String>,
+    pub cause: String,
+}
+
+impl std::fmt::Display for RestoreFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(failed) = &self.failed else {
+            return write!(f, "nothing was restored: {}", self.cause);
+        };
+        write!(
+            f,
+            "restore of {} stopped half way. Put back: {}. Failed on {} ({}). Not done: {}.",
+            self.snapshot,
+            list_or_none(&self.put_back),
+            failed,
+            self.cause,
+            list_or_none(&self.not_done)
+        )?;
+        if let Some(saved) = &self.saved_before {
+            write!(f, " The state from before is saved as {}.", saved)?;
+        }
+        Ok(())
+    }
+}
+
+fn list_or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "nothing".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
 pub struct Supervisor {
     root: PathBuf,
 }
@@ -133,35 +179,113 @@ impl Supervisor {
     }
 
     pub fn restore(&self, id: &str) -> JumabekResult<Snapshot> {
+        self.restore_steps(id)
+            .map_err(|failure| JumabekError::InternalError(failure.to_string()))
+    }
+
+    /// Like `restore`, but a failure says exactly what was already put back and
+    /// what was not, so a half-done restore is never reported as "nothing
+    /// happened". A file that cannot be replaced (a skill still running on
+    /// Windows) is retried a few times before giving up.
+    pub fn restore_steps(&self, id: &str) -> Result<Snapshot, Box<RestoreFailure>> {
+        self.restore_with(id, &|from, to| std::fs::copy(from, to).map(|_| ()))
+    }
+
+    fn restore_with(
+        &self,
+        id: &str,
+        copy: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Snapshot, Box<RestoreFailure>> {
+        let before_anything = |cause: String| {
+            Box::new(RestoreFailure {
+                snapshot: id.to_string(),
+                put_back: Vec::new(),
+                failed: None,
+                not_done: Vec::new(),
+                saved_before: None,
+                cause,
+            })
+        };
+
         let source = self.backups_dir().join(id);
         let manifest = source.join(MANIFEST);
 
         if !manifest.is_file() {
-            return Err(JumabekError::ConfigError(format!(
-                "no snapshot called '{}'",
-                id
-            )));
+            return Err(before_anything(format!("no snapshot called '{}'", id)));
         }
 
-        let snapshot: Snapshot = serde_json::from_str(&std::fs::read_to_string(&manifest)?)
-            .map_err(|e| JumabekError::InternalError(format!("broken manifest: {}", e)))?;
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| before_anything(format!("cannot read the manifest: {}", e)))?;
+        let snapshot: Snapshot = serde_json::from_str(&text)
+            .map_err(|e| before_anything(format!("broken manifest: {}", e)))?;
 
-        self.snapshot("before-restore")?;
+        let saved = self
+            .snapshot("before-restore")
+            .map_err(|e| before_anything(format!("the present state could not be saved: {}", e)))?;
 
-        for relative in &snapshot.files {
+        let wanted: Vec<&String> = snapshot
+            .files
+            .iter()
+            .filter(|relative| source.join(relative).is_file())
+            .collect();
+        let mut put_back: Vec<String> = Vec::new();
+
+        for (at, relative) in wanted.iter().enumerate() {
             let from = source.join(relative);
             let to = self.root.join(relative);
 
-            if !from.is_file() {
-                continue;
+            let mut outcome = match to.parent() {
+                Some(parent) => std::fs::create_dir_all(parent),
+                None => Ok(()),
+            };
+            if outcome.is_ok() {
+                for attempt in 0..RESTORE_TRIES {
+                    outcome = copy(&from, &to);
+                    if outcome.is_ok() {
+                        break;
+                    }
+                    if attempt + 1 < RESTORE_TRIES {
+                        std::thread::sleep(RESTORE_WAIT);
+                    }
+                }
             }
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
+
+            if let Err(e) = outcome {
+                let failure = RestoreFailure {
+                    snapshot: snapshot.id.clone(),
+                    put_back,
+                    failed: Some((*relative).clone()),
+                    not_done: wanted[at + 1..].iter().map(|r| (*r).clone()).collect(),
+                    saved_before: Some(saved.id),
+                    cause: e.to_string(),
+                };
+                self.log_event(&format!("restore of {} stopped: {}", snapshot.id, failure));
+                return Err(Box::new(failure));
             }
-            std::fs::copy(&from, &to)?;
+            put_back.push((*relative).clone());
         }
 
-        let removed = self.remove_skills_absent_from(&snapshot)?;
+        let removed = match self.remove_skills_absent_from(&snapshot) {
+            Ok(removed) => removed,
+            Err((stuck, cause)) => {
+                let failure = RestoreFailure {
+                    snapshot: snapshot.id.clone(),
+                    put_back,
+                    failed: stuck
+                        .first()
+                        .map(|name| format!("removing skills/{}", name)),
+                    not_done: stuck
+                        .iter()
+                        .skip(1)
+                        .map(|name| format!("removing skills/{}", name))
+                        .collect(),
+                    saved_before: Some(saved.id),
+                    cause,
+                };
+                self.log_event(&format!("restore of {} stopped: {}", snapshot.id, failure));
+                return Err(Box::new(failure));
+            }
+        };
 
         self.log_event(&format!(
             "restored snapshot {} ({} file(s) put back, {} removed)",
@@ -173,7 +297,12 @@ impl Supervisor {
         Ok(snapshot)
     }
 
-    fn remove_skills_absent_from(&self, snapshot: &Snapshot) -> JumabekResult<usize> {
+    /// Skills that are not in the snapshot are taken away. On failure: the
+    /// names that could not be removed, and why.
+    fn remove_skills_absent_from(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<usize, (Vec<String>, String)> {
         let skills = self.root.join("skills");
         if !skills.is_dir() {
             return Ok(0);
@@ -185,9 +314,12 @@ impl Supervisor {
             .filter_map(|f| f.strip_prefix("skills/"))
             .collect();
 
+        let entries = std::fs::read_dir(&skills).map_err(|e| (Vec::new(), e.to_string()))?;
         let mut removed = 0;
-        for entry in std::fs::read_dir(&skills)? {
-            let path = entry?.path();
+        let mut stuck: Vec<String> = Vec::new();
+        let mut cause = String::new();
+        for entry in entries {
+            let path = entry.map_err(|e| (Vec::new(), e.to_string()))?.path();
             if !path.is_file() {
                 continue;
             }
@@ -197,12 +329,20 @@ impl Supervisor {
             if kept.contains(&name) {
                 continue;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    cause = e.to_string();
+                    stuck.push(name.to_string());
+                }
             }
         }
 
-        Ok(removed)
+        if stuck.is_empty() {
+            Ok(removed)
+        } else {
+            Err((stuck, cause))
+        }
     }
 
     pub fn prune(&self, keep: usize) -> JumabekResult<usize> {
@@ -370,6 +510,45 @@ mod tests {
             dir.join("skills/alpha.exe").exists(),
             "the original skill was wiped too"
         );
+    }
+
+    #[test]
+    fn a_partial_restore_reports_what_was_put_back() {
+        let dir = scratch("partial");
+        std::fs::write(dir.join("skills/beta.exe"), b"b1").unwrap();
+        let supervisor = Supervisor::at(&dir).unwrap();
+        let good = supervisor.snapshot("good-state").unwrap();
+
+        // A running skill cannot be replaced: stands in for the locked .exe.
+        let locked = |from: &Path, to: &Path| {
+            if to.ends_with("alpha.exe") {
+                Err(std::io::Error::other("file is in use"))
+            } else {
+                std::fs::copy(from, to).map(|_| ())
+            }
+        };
+        let failure = supervisor
+            .restore_with(&good.id, &locked)
+            .expect_err("a locked file was restored");
+
+        assert_eq!(failure.failed.as_deref(), Some("skills/alpha.exe"));
+        assert!(failure.cause.contains("in use"));
+        assert!(failure.saved_before.is_some());
+        let mut accounted: Vec<String> = failure
+            .put_back
+            .iter()
+            .chain(failure.failed.iter())
+            .chain(failure.not_done.iter())
+            .cloned()
+            .collect();
+        accounted.sort();
+        let mut all = good.files.clone();
+        all.sort();
+        assert_eq!(accounted, all, "a file is neither put back nor reported");
+
+        let said = failure.to_string();
+        assert!(said.contains("Put back:") && said.contains("skills/alpha.exe"));
+        assert!(!said.contains("nothing was restored"));
     }
 
     #[test]

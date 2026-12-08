@@ -1039,6 +1039,9 @@ impl Agent {
         tokio::spawn(UNATTENDED.scope(
             quiet,
             crate::skill_layer::CALLER.scope(parent.clone(), async move {
+                // Children outlive the turn that started them: they hold the
+                // restore gate themselves, for as long as they work.
+                let _gate = me.restoring.clone().read_owned().await;
                 let mut detached =
                     crate::core::scheduler::subagent_ui(me.notifier_handle(), &child_id);
                 let started = std::time::Instant::now();

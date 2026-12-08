@@ -119,6 +119,38 @@ pub fn print(checks: &[Check]) {
     println!();
 }
 
+/// The same report as `print`, as plain lines for a screen that is not a
+/// terminal's scrollback: no colour codes, no direct writes to stdout.
+pub fn lines(checks: &[Check]) -> Vec<String> {
+    let mut out = Vec::new();
+    for check in checks {
+        let label = match check.level {
+            Level::Ok => "ok  ",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        };
+        out.push(format!("{} {:<12} {}", label, check.name, check.detail));
+        if let Some(hint) = &check.hint {
+            for line in hint.lines() {
+                out.push(format!("     {}", line));
+            }
+        }
+    }
+
+    let (ok, warn, fail) = summarise(checks);
+    out.push(String::new());
+    out.push(format!(
+        "{} ok, {} warning(s), {} failure(s)",
+        ok, warn, fail
+    ));
+    if fail == 0 && warn == 0 {
+        out.push("everything is in place".to_string());
+    } else if fail == 0 {
+        out.push("JumaBek will run; the warnings above disable parts of it".to_string());
+    }
+    out
+}
+
 pub async fn run() -> JumabekResult<Vec<Check>> {
     let mut checks = Vec::new();
 

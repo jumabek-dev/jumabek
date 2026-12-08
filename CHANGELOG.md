@@ -15,9 +15,19 @@
 - `MessageAgent` is now its own action; it was an alias of `AskAgent`.
 - The `risky` grant flag is removed (old configs still load). No grant can override a safety rule.
 - Database schema migrations v9 to v12 run automatically on first start.
+- `jumabek agents` (the separate agents panel, which read the inbox's `/agents`) is retired and
+  `--once` is gone. The command now only says where it went: the cockpit's agents view
+  (`F5` or `/agents`), which needs no inbox. The `/agents` endpoint of the inbox is unchanged.
 
 ### Added
 
+- Cockpit views for agents and sessions. Agents (`F5`, `/agents`): everybody under the one that
+  started them, with role, state, current action and age; enter attaches, and then the agent's
+  live stream (its reasoning included, which never appears in the conversation) is shown and what
+  you type goes to it. `ctrl-p` pauses, `ctrl-r` resumes, `ctrl-x` stops (after a confirmation).
+  Sessions (`F6`, `/sessions`): search, read, resume a topic, rewrite its summary (earlier wording
+  is kept). Also `/doctor`, `/skills`, `/memory <query>`, `/backups`, `/restore <id>` (asks first,
+  default no) and `/mic`, all listed in the palette and `/help`.
 - Work modes `plan`, `auto`, `manual` (default) and `watch`: `[agent] mode`, `--mode`, `/mode`.
 - Roles: `orchestrator`, `reader`, `thinker`, `doer` and `builder`, each with a model level and
   enforced limits. Override per role under `[roles.<name>]`.

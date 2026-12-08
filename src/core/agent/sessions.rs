@@ -447,6 +447,17 @@ impl Agent {
             return "[SESSION ERROR] only the main agent, talking to the user, changes topics."
                 .to_string();
         }
+        self.switch_topic(id).await
+    }
+
+    /// The user's own way back to an earlier topic (the cockpit's sessions
+    /// view): exactly what the model's `ResumeSession` does, minus the check
+    /// that a model is the one asking.
+    pub async fn resume_session_as_user(&self, id: i64) -> String {
+        self.switch_topic(id).await
+    }
+
+    async fn switch_topic(&self, id: i64) -> String {
         if id <= 0 {
             return "[SESSION ERROR] which session? SearchSessions finds the id.".to_string();
         }
@@ -572,6 +583,15 @@ impl Agent {
 
     pub async fn list_sessions(&self, limit: u32) -> JumabekResult<Vec<SessionRow>> {
         self.memory.sessions(limit).await
+    }
+
+    /// What `SearchSessions` finds, as rows rather than text.
+    pub async fn find_sessions(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> JumabekResult<Vec<crate::memory::sessions::SessionHit>> {
+        self.memory.search_sessions(query, limit).await
     }
 
     pub async fn session_report(&self, id: i64) -> JumabekResult<Option<String>> {

@@ -1,8 +1,8 @@
 //! The cockpit driven the way the program drives it, with no terminal and no
 //! agent: events in, keys in, effects out, and a mock standing in for the agent.
 
+use juma_tui::app::{AgentRow, FeedKind, FeedLine, Request, RoleLine, SessionRow};
 use juma_tui::app::{Answer, App, Ask, Cockpit, Effect, Event, Msg, UsageView, View, VoicePhase};
-use juma_tui::app::{Request, RoleLine};
 use juma_tui::{theme, view};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -15,6 +15,8 @@ struct MockAgent {
     modes: Vec<Option<String>>,
     interrupts: usize,
     quits: usize,
+    /// Every other thing the agent side was asked to do, in order.
+    asked: Vec<Effect>,
 }
 
 impl MockAgent {
@@ -22,6 +24,21 @@ impl MockAgent {
     fn run(&mut self, app: &mut App, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                other @ (Effect::Attach(_)
+                | Effect::Detach
+                | Effect::SendTo { .. }
+                | Effect::Pause(_)
+                | Effect::Resume(_)
+                | Effect::Stop(_)
+                | Effect::Sessions(_)
+                | Effect::ShowSession(_)
+                | Effect::ResumeSession(_)
+                | Effect::EditSummary { .. }
+                | Effect::Doctor
+                | Effect::Backups
+                | Effect::Restore(_)
+                | Effect::Memory(_)
+                | Effect::Mic) => self.asked.push(other),
                 Effect::Line(line) => self.lines.push(line),
                 Effect::Decide { id, answer } => self.decided.push((id, answer)),
                 Effect::SetMode(mode) => {
@@ -365,14 +382,480 @@ fn the_palette_lists_only_commands_that_exist() {
     app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
     let names: Vec<&str> = app.filtered().iter().map(|c| c.0).collect();
     for need in [
-        "mode", "voice", "allow", "deny", "answer", "waiting", "quit",
+        "mode", "voice", "allow", "deny", "answer", "waiting", "quit", "agents", "attach",
+        "detach", "stop", "pause", "resume", "sessions", "session", "doctor", "skills", "memory",
+        "backups", "restore", "mic",
     ] {
         assert!(names.contains(&need), "{need} is missing from the palette");
     }
-    for later in ["level", "doctor", "skills", "memory", "backups", "mic"] {
+    for later in ["level", "tokens", "reload"] {
         assert!(
             !names.contains(&later),
             "{later} is listed but not implemented yet"
+        );
+    }
+}
+
+/// Every name the palette lists does something when run: it is never
+/// answered as a task for the model.
+#[test]
+fn every_palette_command_is_handled_by_the_cockpit_itself() {
+    for (name, _) in juma_tui::app::COMMANDS {
+        let mut app = App::new("3.0.0");
+        app.apply(Event::Agents(vec![row("a1", "researcher", "running")]));
+        let effects = app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(effects.is_empty());
+        for c in name.chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let selected = app
+            .filtered()
+            .iter()
+            .position(|c| c.0 == name)
+            .expect("listed");
+        for _ in 0..selected {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let effects = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Line(_))),
+            "/{name} was sent to the model as a task"
+        );
+    }
+}
+
+fn row(id: &str, role: &str, state: &str) -> AgentRow {
+    AgentRow {
+        id: id.into(),
+        depth: 1,
+        kind: "sub".into(),
+        role: role.into(),
+        state: state.into(),
+        doing: "reading the docs".into(),
+        secs: 75,
+        awaiting_user: false,
+    }
+}
+
+fn feed(kind: FeedKind, text: &str) -> FeedLine {
+    FeedLine {
+        kind,
+        text: text.into(),
+    }
+}
+
+fn ctrl(app: &mut App, mock: &mut MockAgent, c: char) {
+    let effects = app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    mock.run(app, effects);
+}
+
+fn command(app: &mut App, mock: &mut MockAgent, line: &str) {
+    type_text(app, mock, line);
+    press(app, mock, KeyCode::Enter);
+}
+
+fn with_agents() -> App {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::Agents(vec![
+        AgentRow {
+            kind: "main".into(),
+            depth: 0,
+            ..row("main0001", "", "waiting")
+        },
+        row("ab12cd34", "researcher", "running"),
+        row("ef56ab78", "writer", "paused"),
+    ]));
+    app
+}
+
+#[test]
+fn attaching_shows_only_that_agents_events_and_never_puts_its_reasoning_in_the_chat() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/attach ab12");
+    assert_eq!(app.view, View::Agents);
+    assert_eq!(app.attached.as_deref(), Some("ab12cd34"));
+    assert_eq!(mock.asked, vec![Effect::Attach("ab12cd34".into())]);
+
+    app.apply(Event::AgentLine {
+        agent: "ab12cd34".into(),
+        line: feed(FeedKind::Llm, "I think the answer is in the second table"),
+    });
+    app.apply(Event::AgentLine {
+        agent: "ef56ab78".into(),
+        line: feed(FeedKind::Llm, "somebody else's secret reasoning"),
+    });
+    assert_eq!(app.feed.len(), 1, "another agent's event was kept");
+    assert!(
+        app.msgs.is_empty(),
+        "a child's reasoning reached the chat: {:?}",
+        app.msgs
+    );
+
+    let shown = text(&app, 130, 36);
+    assert!(shown.contains("second table"), "{shown}");
+    assert!(!shown.contains("secret reasoning"), "{shown}");
+
+    // Back in the conversation the reasoning is not there either.
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert_eq!(app.view, View::Main);
+    assert!(
+        !text(&app, 130, 36).contains("second table"),
+        "the stream leaked into the conversation"
+    );
+}
+
+#[test]
+fn events_of_an_agent_nobody_is_attached_to_are_not_kept() {
+    let mut app = with_agents();
+    app.apply(Event::AgentLine {
+        agent: "ab12cd34".into(),
+        line: feed(FeedKind::Action, "run ls"),
+    });
+    assert!(app.feed.is_empty() && app.msgs.is_empty());
+}
+
+#[test]
+fn text_typed_while_attached_goes_to_that_agent_and_not_to_the_main_one() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/attach ef56");
+    mock.asked.clear();
+    command(&mut app, &mut mock, "use the second source");
+    assert_eq!(
+        mock.asked,
+        vec![Effect::SendTo {
+            agent: "ef56ab78".into(),
+            text: "use the second source".into()
+        }]
+    );
+    assert!(mock.lines.is_empty(), "it was also sent as a task");
+
+    // Detached, the same words are a task again.
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert!(app.attached.is_none());
+    assert_eq!(mock.asked.last(), Some(&Effect::Detach));
+    command(&mut app, &mut mock, "and now for you");
+    assert_eq!(mock.lines, vec!["and now for you".to_string()]);
+}
+
+#[test]
+fn enter_on_the_selected_agent_attaches_to_it() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(5));
+    assert_eq!(app.view, View::Agents);
+    press(&mut app, &mut mock, KeyCode::Down);
+    press(&mut app, &mut mock, KeyCode::Down);
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(app.attached.as_deref(), Some("ef56ab78"));
+    assert_eq!(mock.asked, vec![Effect::Attach("ef56ab78".into())]);
+}
+
+#[test]
+fn an_agent_that_does_not_exist_is_refused_and_nothing_is_attached() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/attach zz");
+    assert!(app.attached.is_none() && mock.asked.is_empty());
+    assert!(matches!(app.msgs.last(), Some(Msg::Error(_))));
+}
+
+#[test]
+fn stop_asks_first_and_only_a_yes_stops_the_agent() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/stop ab12");
+    assert!(app.confirm.is_some(), "no question was asked");
+    assert!(mock.asked.is_empty(), "stopped before anybody agreed");
+    assert!(
+        text(&app, 100, 30).contains("are you sure?"),
+        "the question is not on screen"
+    );
+
+    // Enter takes the default, which is no.
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert!(app.confirm.is_none() && mock.asked.is_empty());
+
+    command(&mut app, &mut mock, "/stop ab12");
+    press(&mut app, &mut mock, KeyCode::Char('n'));
+    assert!(mock.asked.is_empty());
+
+    command(&mut app, &mut mock, "/stop ab12");
+    press(&mut app, &mut mock, KeyCode::Char('y'));
+    assert_eq!(mock.asked, vec![Effect::Stop("ab12cd34".into())]);
+}
+
+#[test]
+fn pause_and_resume_act_on_the_agent_selected_without_asking() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(5));
+    press(&mut app, &mut mock, KeyCode::Down);
+    ctrl(&mut app, &mut mock, 'p');
+    ctrl(&mut app, &mut mock, 'r');
+    assert_eq!(
+        mock.asked,
+        vec![
+            Effect::Pause("ab12cd34".into()),
+            Effect::Resume("ab12cd34".into())
+        ]
+    );
+    // The stop key asks, it does not stop.
+    ctrl(&mut app, &mut mock, 'x');
+    assert!(app.confirm.is_some() && mock.asked.len() == 2);
+}
+
+#[test]
+fn an_agent_that_already_ended_cannot_be_stopped_again() {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::Agents(vec![row(
+        "ab12cd34",
+        "researcher",
+        "finished",
+    )]));
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/stop ab12");
+    assert!(app.confirm.is_none() && mock.asked.is_empty());
+}
+
+#[test]
+fn an_agent_waiting_for_the_user_is_marked_in_the_list() {
+    let mut app = with_agents();
+    let mut waiting = row("ab12cd34", "researcher", "awaiting_permission");
+    waiting.awaiting_user = true;
+    app.apply(Event::Agents(vec![waiting]));
+    app.open(View::Agents);
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("awaiting user"), "{shown}");
+    assert!(shown.contains("! "), "{shown}");
+}
+
+#[test]
+fn a_question_for_the_user_pulls_you_out_of_the_stream_and_cancels_a_stop_question() {
+    let mut app = with_agents();
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/stop ab12");
+    assert!(app.confirm.is_some());
+    app.apply(Event::Outstanding(vec![request("q1", "high", true)]));
+    assert!(app.confirm.is_none(), "a stop question hid the real one");
+    assert_eq!(app.view, View::Main);
+}
+
+fn some_sessions() -> Vec<SessionRow> {
+    vec![
+        SessionRow {
+            id: 7,
+            title: "printer setup".into(),
+            started: "2026-12-01T10:00:00Z".into(),
+            ended: true,
+            summary: "The printer is at home now.".into(),
+        },
+        SessionRow {
+            id: 9,
+            title: "tax papers".into(),
+            started: "2026-12-05T10:00:00Z".into(),
+            ended: false,
+            summary: "Forms for 2025.".into(),
+        },
+    ]
+}
+
+#[test]
+fn the_sessions_view_loads_the_recent_ones_and_a_typed_line_is_a_search() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(6));
+    assert_eq!(app.view, View::Sessions);
+    assert_eq!(mock.asked, vec![Effect::Sessions(None)]);
+    app.apply(Event::Sessions(some_sessions()));
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("printer setup") && shown.contains("tax papers"));
+
+    command(&mut app, &mut mock, "принтер");
+    assert_eq!(
+        mock.asked.last(),
+        Some(&Effect::Sessions(Some("принтер".into())))
+    );
+    assert!(mock.lines.is_empty(), "the search was sent to the model");
+
+    // The answer replaces the list with what matched.
+    app.apply(Event::Sessions(some_sessions()[..1].to_vec()));
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("printer setup") && !shown.contains("tax papers"));
+    assert!(shown.contains("принтер"), "the query is not shown");
+}
+
+#[test]
+fn enter_on_a_session_opens_it_and_resume_goes_through_the_resume_path() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(6));
+    app.apply(Event::Sessions(some_sessions()));
+    press(&mut app, &mut mock, KeyCode::Down);
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(mock.asked.last(), Some(&Effect::ShowSession(9)));
+    app.apply(Event::SessionDetail {
+        id: 9,
+        text: "#9 tax papers\nsummary: Forms for 2025.".into(),
+    });
+    assert!(text(&app, 100, 30).contains("Forms for 2025"));
+
+    ctrl(&mut app, &mut mock, 'r');
+    assert_eq!(mock.asked.last(), Some(&Effect::ResumeSession(9)));
+
+    command(&mut app, &mut mock, "/session resume 7");
+    assert_eq!(mock.asked.last(), Some(&Effect::ResumeSession(7)));
+}
+
+#[test]
+fn resuming_while_busy_produces_no_resume_effect() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(6));
+    app.apply(Event::Sessions(some_sessions()));
+    app.apply(Event::Busy(true));
+
+    ctrl(&mut app, &mut mock, 'r');
+    command(&mut app, &mut mock, "/session resume 7");
+    assert!(
+        !mock
+            .asked
+            .iter()
+            .any(|e| matches!(e, Effect::ResumeSession(_))),
+        "a topic was switched under a running turn: {:?}",
+        mock.asked
+    );
+    assert!(matches!(app.msgs.last(), Some(Msg::Error(_))));
+
+    // Once the turn is over it goes through.
+    app.apply(Event::Busy(false));
+    ctrl(&mut app, &mut mock, 'r');
+    assert_eq!(mock.asked.last(), Some(&Effect::ResumeSession(7)));
+}
+
+#[test]
+fn a_summary_is_rewritten_with_what_is_typed_next_and_escape_cancels() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(6));
+    app.apply(Event::Sessions(some_sessions()));
+    ctrl(&mut app, &mut mock, 't');
+    assert_eq!(app.sessions.editing, Some(7));
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert!(app.sessions.editing.is_none());
+
+    ctrl(&mut app, &mut mock, 't');
+    command(&mut app, &mut mock, "/home printer, not the office");
+    assert_eq!(
+        mock.asked.last(),
+        Some(&Effect::EditSummary {
+            id: 7,
+            text: "/home printer, not the office".into()
+        })
+    );
+    assert!(mock.lines.is_empty());
+
+    command(&mut app, &mut mock, "/session edit 9 final forms");
+    assert_eq!(
+        mock.asked.last(),
+        Some(&Effect::EditSummary {
+            id: 9,
+            text: "final forms".into()
+        })
+    );
+}
+
+#[test]
+fn restore_asks_first_and_the_default_answer_is_no() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/restore snap-1");
+    let asked = app.confirm.clone().expect("no question");
+    assert!(!asked.yes, "the question starts on yes");
+    assert!(mock.asked.is_empty());
+    assert!(text(&app, 100, 30).contains("snap-1"));
+
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert!(mock.asked.is_empty(), "Enter restored on the default");
+
+    command(&mut app, &mut mock, "/backups restore snap-1");
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert!(mock.asked.is_empty(), "Esc restored");
+
+    command(&mut app, &mut mock, "/restore snap-1");
+    press(&mut app, &mut mock, KeyCode::Tab);
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(mock.asked, vec![Effect::Restore("snap-1".into())]);
+}
+
+#[test]
+fn restore_without_an_id_is_refused() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/restore");
+    assert!(app.confirm.is_none() && mock.asked.is_empty());
+}
+
+#[test]
+fn doctor_backups_memory_and_mic_open_a_report_and_ask_the_agent_side() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/doctor");
+    assert_eq!(app.view, View::Report);
+    app.apply(Event::Report {
+        title: "doctor".into(),
+        lines: vec![
+            "ok   llm   reachable".into(),
+            "FAIL docker not found".into(),
+        ],
+    });
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("reachable") && shown.contains("docker not found"));
+
+    command(&mut app, &mut mock, "/backups");
+    command(&mut app, &mut mock, "/memory printer");
+    command(&mut app, &mut mock, "/mic");
+    assert_eq!(
+        mock.asked,
+        vec![
+            Effect::Doctor,
+            Effect::Backups,
+            Effect::Memory("printer".into()),
+            Effect::Mic
+        ]
+    );
+    app.apply(Event::ReportLine("level 1200".into()));
+    assert!(text(&app, 100, 30).contains("level 1200"));
+}
+
+#[test]
+fn memory_needs_something_to_look_for_and_skills_lists_what_is_installed() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/memory");
+    assert!(mock.asked.is_empty());
+    assert!(matches!(app.msgs.last(), Some(Msg::Error(_))));
+
+    app.apply(Event::Cockpit(Cockpit {
+        skills: vec!["read_file".into(), "remind".into()],
+        ..Cockpit::default()
+    }));
+    command(&mut app, &mut mock, "/skills");
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("read_file") && shown.contains("2 installed"));
+}
+
+#[test]
+fn the_help_view_explains_every_command_the_palette_lists() {
+    let mut app = App::new("3.0.0");
+    app.open(View::Help);
+    // Tall enough that nothing needs scrolling.
+    let shown = text(&app, 120, 60);
+    for (name, _) in juma_tui::app::COMMANDS {
+        assert!(
+            shown.contains(&format!("/{name}")),
+            "/{name} is not in /help"
         );
     }
 }
