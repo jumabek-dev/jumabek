@@ -90,7 +90,8 @@ protocol = "openai"
 # override this for one run.
 mode = "manual"
 max_fix_iterations = 5
-interface = "cli"
+# tui (the full-screen cockpit), cli or voice. `--interface` overrides it.
+interface = "tui"
 skill_timeout_sec = 360
 voice_name = "Microsoft Irina Desktop"
 language = "ru"

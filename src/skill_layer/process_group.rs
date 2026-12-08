@@ -42,7 +42,10 @@ impl ProcessGroup {
         {
             match windows::Job::containing(pid) {
                 Ok(job) => self.job = Some(job),
-                Err(e) => eprintln!("[skill_layer] cannot contain process {}: {}", pid, e),
+                Err(e) => crate::diag::report(format!(
+                    "[skill_layer] cannot contain process {}: {}",
+                    pid, e
+                )),
             }
         }
 

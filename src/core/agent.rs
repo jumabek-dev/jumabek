@@ -26,8 +26,8 @@ use crate::interfaces::UserInterface;
 use crate::memory::{Memory, NewMessage, Role};
 use crate::skill_layer::SkillRegistry;
 use crate::skill_layer::rpc_client::SkillRpcClient;
-pub use control::Seen;
 use control::{Flow, STOPPED, kind_of, run_stoppably};
+pub use control::{Overview, Seen};
 use jumabek_sdk::SkillModule;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -4409,8 +4409,11 @@ mod subagent_tests {
     }
 }
 
+mod cockpit;
 mod control;
 mod sessions;
+
+pub use cockpit::Glance;
 
 #[cfg(test)]
 mod mode_tests;

@@ -343,6 +343,25 @@ impl Memory {
         Ok(())
     }
 
+    /// What the provider counted since `since` (an RFC 3339 time, as the rows
+    /// are stamped): turns, tokens in, tokens out. Nothing is estimated.
+    pub async fn usage_since(&self, since: &str) -> JumabekResult<(u32, u32, u32)> {
+        let conn = self.conn.lock().await;
+        let row = conn.query_row(
+            "SELECT count(*), coalesce(sum(counted_in), 0), coalesce(sum(counted_out), 0)
+               FROM token_usage WHERE created_at >= ?1",
+            params![since],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u32,
+                    row.get::<_, i64>(1)? as u32,
+                    row.get::<_, i64>(2)? as u32,
+                ))
+            },
+        )?;
+        Ok(row)
+    }
+
     pub async fn spending(&self) -> JumabekResult<Vec<Spending>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(

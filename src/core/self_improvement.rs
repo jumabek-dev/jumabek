@@ -223,7 +223,10 @@ impl SelfImprovement {
                 format!("before-adding-{}", module)
             };
             if let Err(e) = supervisor.snapshot(&reason) {
-                eprintln!("[supervisor] could not snapshot before deploy: {}", e);
+                crate::diag::report(format!(
+                    "[supervisor] could not snapshot before deploy: {}",
+                    e
+                ));
             }
         }
 

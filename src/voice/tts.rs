@@ -29,14 +29,26 @@ impl Tts {
     async fn run(&self, text: &str) -> JumabekResult<()> {
         let mut command = self.build_command(text)?;
 
-        let status = command.status().await.map_err(|e| {
-            JumabekError::InternalError(format!("cannot start the speech synthesiser: {}", e))
-        })?;
+        // Nothing it prints may reach the terminal an interface is drawing on:
+        // stdin and stdout are closed, stderr is read and shown only as the reason.
+        let output = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| {
+                JumabekError::InternalError(format!("cannot start the speech synthesiser: {}", e))
+            })?;
 
-        if !status.success() {
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr);
+            let said = said.trim();
             return Err(JumabekError::InternalError(format!(
-                "speech synthesiser exited with {}",
-                status
+                "speech synthesiser exited with {}{}{}",
+                output.status,
+                if said.is_empty() { "" } else { ": " },
+                said.lines().next().unwrap_or("")
             )));
         }
 

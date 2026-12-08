@@ -11,7 +11,9 @@ fn tokenizer() -> Option<&'static CoreBPE> {
         .get_or_init(|| match tiktoken_rs::cl100k_base() {
             Ok(bpe) => Some(bpe),
             Err(e) => {
-                eprintln!("[token_counter] tokenizer unavailable, falling back to estimate: {e}");
+                crate::diag::report(format!(
+                    "[token_counter] tokenizer unavailable, falling back to estimate: {e}"
+                ));
                 None
             }
         })

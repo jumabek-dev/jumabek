@@ -53,7 +53,7 @@ impl Supervisor {
             .open(self.log_path())
             .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
         {
-            eprintln!("[supervisor] cannot write the event log: {}", e);
+            crate::diag::report(format!("[supervisor] cannot write the event log: {}", e));
         }
     }
 

@@ -111,7 +111,7 @@ pub async fn load_into(
                 loaded += 1;
             }
             Err(e) => {
-                eprintln!("[skill_layer] skipped '{}': {}", path.display(), e);
+                crate::diag::report(format!("[skill_layer] skipped '{}': {}", path.display(), e));
                 metadata_cache::forget(&path);
             }
         }

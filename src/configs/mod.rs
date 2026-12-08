@@ -365,7 +365,7 @@ fn default_max_fix_iterations() -> u32 {
     5
 }
 fn default_interface() -> String {
-    "cli".to_string()
+    "tui".to_string()
 }
 fn default_skill_timeout() -> u64 {
     360
@@ -469,9 +469,10 @@ impl Config {
     pub fn interface_mode(&self) -> JumabekResult<InterfaceMode> {
         match self.agent.interface.to_lowercase().as_str() {
             "cli" => Ok(InterfaceMode::Cli),
+            "tui" => Ok(InterfaceMode::Tui),
             "voice" => Ok(InterfaceMode::Voice),
             other => Err(JumabekError::ConfigError(format!(
-                "unknown interface '{}', expected 'cli' or 'voice'",
+                "unknown interface '{}', expected 'tui', 'cli' or 'voice'",
                 other
             ))),
         }

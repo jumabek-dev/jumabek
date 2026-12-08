@@ -65,9 +65,12 @@ impl SkillRpcClient {
         let mut group = ProcessGroup::new();
         group.prepare(&mut command);
 
+        // stderr is the skill's own notebook. It must never reach the terminal
+        // the interface is drawing on, so it is read here and kept in a log.
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
@@ -77,6 +80,10 @@ impl SkillRpcClient {
                     e
                 ))
             })?;
+
+        if let Some(stderr) = child.stderr.take() {
+            crate::diag::drain_stderr(label, stderr);
+        }
 
         let stdin = child.stdin.take().ok_or_else(|| {
             JumabekError::InternalError(format!("skill '{}' has no stdin pipe", path.display()))
@@ -203,7 +210,10 @@ impl SkillRpcClient {
         if !self.alive.load(Ordering::Relaxed) {
             match self.restart(&mut pipes).await {
                 Ok(()) => {
-                    eprintln!("[skill_layer] restarted '{}'", self.metadata.name);
+                    crate::diag::report(format!(
+                        "[skill_layer] restarted '{}'",
+                        self.metadata.name
+                    ));
                 }
                 Err(e) => return Err(e),
             }
@@ -272,6 +282,7 @@ impl SkillRpcClient {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
@@ -280,6 +291,10 @@ impl SkillRpcClient {
                     self.metadata.name, e
                 ))
             })?;
+
+        if let Some(stderr) = child.stderr.take() {
+            crate::diag::drain_stderr(&self.metadata.name, stderr);
+        }
 
         let stdin = child.stdin.take().ok_or_else(|| {
             JumabekError::InternalError("restarted skill has no stdin pipe".to_string())

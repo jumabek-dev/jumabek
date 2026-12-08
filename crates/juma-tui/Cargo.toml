@@ -1,0 +1,13 @@
+[package]
+name = "juma-tui"
+description = "JumaBek cockpit: chat, live skill tree, activity log and command palette in one terminal screen"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Same ratatui as the agent: one copy in the build, no second backend.
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+unicode-width = "0.2"

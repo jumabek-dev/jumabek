@@ -1,6 +1,7 @@
 mod cli_args;
 mod configs;
 mod core;
+mod diag;
 mod doctor;
 mod error;
 mod interfaces;
@@ -23,6 +24,7 @@ use core::scheduler::{Notifier, PlainNotifier, Scheduler, SharedNotifier};
 use error::{JumabekError, JumabekResult};
 use interfaces::UserInterface;
 use interfaces::cli::Cli;
+use interfaces::tui;
 use memory::Memory;
 use skill_layer::{SkillRegistry, loader};
 use supervisor::Supervisor;
@@ -73,6 +75,14 @@ async fn main() -> JumabekResult<()> {
         return manage(command).await;
     }
 
+    if args.demo {
+        // No config, no agent: the scripted cockpit, every figure on it demo data.
+        return Ok(juma_tui::term::run_demo(
+            env!("CARGO_PKG_VERSION"),
+            juma_tui::theme::from_env(),
+        )?);
+    }
+
     if let Some(flag) = args.flag_like_task() {
         return Err(JumabekError::ConfigError(format!(
             "'{}' was read as the text of a task, not as an option. Anything after `--` is \
@@ -88,16 +98,31 @@ async fn main() -> JumabekResult<()> {
         config.system_prompt = core::prompt_version::RELEASE.to_string();
     }
 
-    let mut mode = match args.requested_mode() {
-        Some(mode) => mode,
-        None => match config.interface_mode()? {
-            core::task::InterfaceMode::Cli => Mode::Cli,
-            core::task::InterfaceMode::Voice => Mode::Voice,
-        },
-    };
-
     let one_shot = args.one_shot_task();
-    let (mut ui, notifier) = build_ui(mode, &config)?;
+    let requested = args.requested_mode();
+    let configured = match requested {
+        Some(_) => core::task::InterfaceMode::Cli,
+        None => config.interface_mode()?,
+    };
+    let is_terminal = {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    };
+    let mut mode =
+        cli_args::choose_interface(requested, configured, one_shot.is_some(), is_terminal);
+
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let mut cockpit: Option<tui::Pending> = None;
+    let mut cockpit_shared: Option<Arc<tui::Shared>> = None;
+    let (mut ui, notifier) = if mode == Mode::Tui {
+        let (cockpit_ui, pending) = tui::channel();
+        let notifier = pending.notifier();
+        cockpit_shared = Some(cockpit_ui.shared());
+        cockpit = Some(pending);
+        (Box::new(cockpit_ui) as Box<dyn UserInterface>, notifier)
+    } else {
+        build_ui(mode, &config)?
+    };
     let notifier = Arc::new(SharedNotifier::new(notifier));
 
     if !config.llm.intelligence.enabled() {
@@ -235,7 +260,7 @@ async fn main() -> JumabekResult<()> {
             listening = Some(Arc::clone(&serving));
             tokio::spawn(async move {
                 if let Err(e) = Arc::clone(&serving).serve().await {
-                    eprintln!("[inbox] {}", e);
+                    diag::report(format!("[inbox] {}", e));
                 }
             });
         }
@@ -259,6 +284,21 @@ async fn main() -> JumabekResult<()> {
         }
     }
 
+    // The cockpit takes the terminal now, so what was said while starting up is
+    // already waiting in it, and a question can be answered while a turn runs.
+    let mut running: Option<tui::Running> = cockpit.take().map(|pending| {
+        let factory_config = config.clone();
+        pending.start(
+            Arc::clone(&agent),
+            tui::Options {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                voice: Arc::new(move |echo| build_voice(&factory_config, echo)),
+                voice_on_start: args.voice_in_the_cockpit(),
+                since: started_at.clone(),
+            },
+        )
+    });
+
     while let Some(input) = ui.read_request().await? {
         match parse_command(&input) {
             Command::Quit => break,
@@ -270,6 +310,12 @@ async fn main() -> JumabekResult<()> {
 
             Command::Switch(next) => match build_ui(next, &config) {
                 Ok((replacement, printer)) => {
+                    // Leaving the cockpit: the terminal goes back before the
+                    // other interface starts writing to it.
+                    if let Some(screen) = running.take() {
+                        let _ = screen.shutdown().await;
+                        cockpit_shared = None;
+                    }
                     ui = replacement;
                     notifier.replace(printer);
                     mode = next;
@@ -432,7 +478,13 @@ async fn main() -> JumabekResult<()> {
             }
 
             Command::Sessions => {
-                let listed = agent.list_sessions(20).await?;
+                let listed = match agent.list_sessions(20).await {
+                    Ok(listed) => listed,
+                    Err(e) => {
+                        ui.show_error(&e.to_string()).await?;
+                        continue;
+                    }
+                };
                 if listed.is_empty() {
                     ui.show_status("no sessions on record").await?;
                 }
@@ -448,12 +500,13 @@ async fn main() -> JumabekResult<()> {
                 }
             }
 
-            Command::Session(id) => match agent.session_report(id).await? {
-                Some(report) => ui.show_response(&report).await?,
-                None => {
+            Command::Session(id) => match agent.session_report(id).await {
+                Ok(Some(report)) => ui.show_response(&report).await?,
+                Ok(None) => {
                     ui.show_error(&format!("there is no session #{}", id))
                         .await?
                 }
+                Err(e) => ui.show_error(&e.to_string()).await?,
             },
 
             Command::SessionEdit(id, text) => match agent.edit_session(id, &text).await {
@@ -463,7 +516,7 @@ async fn main() -> JumabekResult<()> {
 
             Command::Unknown(name) => {
                 ui.show_error(&format!(
-                    "unknown command '{}'. try /mode plan|auto|manual|watch, /cli, /voice, \
+                    "unknown command '{}'. try /mode plan|auto|manual|watch, /interface <cli|voice>, /cli, /voice, \
                      /allow <id>, /deny <id>, /waiting, /agents, /attach <id>, /detach, \
                      /stop <id>, /pause <id>, /resume <id>, /sessions, /session <id>, \
                      /session edit <id> <text>, /quit",
@@ -492,14 +545,20 @@ async fn main() -> JumabekResult<()> {
                 // Nothing from a job, an agent working on its own or the inbox
                 // may land in the middle of the answer being written. It waits
                 // and comes out afterwards, in the order it was said.
-                notifier.hold();
+                // The cockpit shows them as they happen, beside the answer.
+                let holding = cockpit_shared.is_none();
+                if holding {
+                    notifier.hold();
+                }
 
                 let outcome = tokio::select! {
                     result = agent.handle(ui.as_mut(), task) => Some(result),
-                    _ = tokio::signal::ctrl_c() => None,
+                    _ = interrupted(cockpit_shared.as_deref()) => None,
                 };
 
-                notifier.release();
+                if holding {
+                    notifier.release();
+                }
 
                 match outcome {
                     Some(Ok(())) => {}
@@ -517,9 +576,16 @@ async fn main() -> JumabekResult<()> {
         }
     }
 
+    // The terminal comes back before anything more is printed.
+    if let Some(screen) = running.take()
+        && let Err(e) = screen.shutdown().await
+    {
+        eprintln!("the cockpit stopped on an error: {}", e);
+    }
+
     let dropped = agent.agents().running().await;
     if !dropped.is_empty() {
-        ui.show_error(&format!(
+        let said = format!(
             "{} agent(s) were still working. They pick up where they were the next time this \
              starts: {}",
             dropped.len(),
@@ -528,8 +594,12 @@ async fn main() -> JumabekResult<()> {
                 .map(|entry| entry.short_id())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ))
-        .await?;
+        );
+        if mode == Mode::Tui {
+            println!("{}", said);
+        } else {
+            ui.show_error(&said).await?;
+        }
     }
 
     agent.memory().close().await?;
@@ -1027,11 +1097,26 @@ fn parse_command(input: &str) -> Command {
     }
 }
 
+/// Ends when the turn that is running should stop: ctrl-c in the cockpit, which
+/// holds the terminal in raw mode and so never raises a signal, or the signal in
+/// every other interface.
+async fn interrupted(cockpit: Option<&tui::Shared>) {
+    match cockpit {
+        Some(shared) => shared.interrupt.notified().await,
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
 fn build_ui(
     mode: Mode,
     config: &Config,
 ) -> JumabekResult<(Box<dyn UserInterface>, Arc<dyn Notifier>)> {
     match mode {
+        Mode::Tui => Err(JumabekError::ConfigError(
+            "the cockpit starts with the program: restart with --interface tui".to_string(),
+        )),
         Mode::Cli => {
             let mut cli = Cli::new()?;
             let notifier = cli
@@ -1040,13 +1125,13 @@ fn build_ui(
             Ok((Box::new(cli), notifier))
         }
         Mode::Voice => Ok((
-            Box::new(build_voice(config)?),
+            Box::new(build_voice(config, voice::Echo::Terminal)?),
             Arc::new(PlainNotifier) as Arc<dyn Notifier>,
         )),
     }
 }
 
-fn build_voice(config: &Config) -> JumabekResult<Voice> {
+fn build_voice(config: &Config, echo: voice::Echo) -> JumabekResult<Voice> {
     let key = configs::secrets::groq_api_key()?.ok_or_else(|| {
         JumabekError::ConfigError(
             "voice mode needs a Groq key: set JUMABEK_GROQ_API_KEY, \
@@ -1059,7 +1144,7 @@ fn build_voice(config: &Config) -> JumabekResult<Voice> {
         key,
         config.agent.voice_name.clone(),
         Some(config.agent.language.clone()),
-        true,
+        echo,
     )
 }
 

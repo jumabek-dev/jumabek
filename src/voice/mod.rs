@@ -6,6 +6,8 @@ pub mod tts;
 pub mod vad;
 pub mod wav;
 
+use std::sync::Arc;
+
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -17,14 +19,34 @@ use crate::voice::state::VoiceGate;
 use crate::voice::stt::Stt;
 use crate::voice::tts::Tts;
 
+/// Where what the voice is doing is shown.
+#[derive(Clone)]
+pub enum Echo {
+    /// As lines on the terminal, for the plain voice loop.
+    Terminal,
+    /// To whoever draws the screen, which owns the terminal.
+    Notes(Arc<dyn Fn(Note) + Send + Sync>),
+}
+
+/// One thing the voice did, in the order it happens: it listens, hears
+/// something, turns it into text; and it speaks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Note {
+    Listening,
+    Transcribing { seconds: f64 },
+    Nothing,
+    Heard(String),
+    Speaking(String),
+    Spoken,
+}
+
 pub struct Voice {
     gate: VoiceGate,
     tts: Tts,
     stt: Stt,
-    #[allow(dead_code)]
     mic: Mic,
     utterances: Mutex<UnboundedReceiver<Vec<i16>>>,
-    echo_to_terminal: bool,
+    echo: Echo,
 }
 
 impl Voice {
@@ -32,7 +54,7 @@ impl Voice {
         groq_api_key: impl Into<String>,
         voice_name: Option<String>,
         language: Option<String>,
-        echo_to_terminal: bool,
+        echo: Echo,
     ) -> JumabekResult<Self> {
         let gate = VoiceGate::new();
         let (mic, utterances) = Mic::start(gate.clone())?;
@@ -43,29 +65,51 @@ impl Voice {
             mic,
             utterances: Mutex::new(utterances),
             gate,
-            echo_to_terminal,
+            echo,
         })
     }
 
-    async fn say(&self, text: &str) -> JumabekResult<()> {
+    /// How loud the microphone is hearing things right now, 0.0 to 1.0.
+    pub fn level(&self) -> f32 {
+        self.mic.level()
+    }
+
+    fn note(&self, note: Note) {
+        match &self.echo {
+            Echo::Notes(show) => show(note),
+            Echo::Terminal => match note {
+                Note::Listening => println!("  · listening"),
+                Note::Transcribing { seconds } => {
+                    println!("  · heard {:.1}s, transcribing", seconds)
+                }
+                Note::Nothing => println!("  · nothing recognisable in that, still listening"),
+                Note::Heard(text) => println!("  you  {}", text),
+                Note::Speaking(text) => {
+                    println!("  · speaking");
+                    println!("  juma  {}", text);
+                }
+                Note::Spoken => {}
+            },
+        }
+    }
+
+    /// Says `text` aloud, stripped of what cannot be spoken.
+    pub async fn say(&self, text: &str) -> JumabekResult<()> {
         let spoken = speech::to_speakable(text);
         if spoken.is_empty() {
             return Ok(());
         }
 
-        if self.echo_to_terminal {
-            println!("  {}", spoken);
-        }
-
-        self.tts.speak(&spoken).await
+        self.note(Note::Speaking(spoken.clone()));
+        let said = self.tts.speak(&spoken).await;
+        self.note(Note::Spoken);
+        said
     }
 
-    async fn listen(&mut self) -> JumabekResult<Option<String>> {
+    /// Waits for one sentence and returns it as text.
+    pub async fn listen(&self) -> JumabekResult<Option<String>> {
         self.gate.begin_listening();
-
-        if self.echo_to_terminal {
-            println!("  · listening");
-        }
+        self.note(Note::Listening);
 
         let mut utterances = self.utterances.lock().await;
 
@@ -76,25 +120,31 @@ impl Voice {
                 ));
             };
 
-            if self.echo_to_terminal {
-                println!(
-                    "  · heard {:.1}s, transcribing",
-                    samples.len() as f64 / vad::SAMPLE_RATE as f64
-                );
-            }
+            self.note(Note::Transcribing {
+                seconds: samples.len() as f64 / vad::SAMPLE_RATE as f64,
+            });
 
             let text = self.stt.transcribe(&samples).await?;
             if text.trim().is_empty() {
-                if self.echo_to_terminal {
-                    println!("  · nothing recognisable in that, still listening");
-                }
+                self.note(Note::Nothing);
+                self.note(Note::Listening);
                 continue;
             }
-            if self.echo_to_terminal {
-                println!("  you  {}", text);
-            }
+            self.note(Note::Heard(text.clone()));
             return Ok(Some(text));
         }
+    }
+
+    /// The words that end a voice session when they are all that was said.
+    pub fn is_exit_word(text: &str) -> bool {
+        let lowered = text.to_lowercase();
+        let trimmed = lowered.trim_end_matches(['.', '!', '?']).trim();
+        ["выход", "выйди", "стоп", "закройся", "exit", "quit"].contains(&trimmed)
+    }
+
+    /// Stops listening: the gate goes deaf and the capture goes quiet.
+    pub fn hush(&self) {
+        self.gate.idle();
     }
 
     fn first_word(answer: &str) -> Option<String> {
@@ -231,7 +281,7 @@ fn spoken_ordinal(index: usize) -> &'static str {
 #[async_trait::async_trait]
 impl UserInterface for Voice {
     async fn banner(&mut self) -> JumabekResult<()> {
-        if self.echo_to_terminal {
+        if matches!(self.echo, Echo::Terminal) {
             println!();
             println!("  voice mode — speak, or say выход to leave");
             println!("  if it never hears you, run: jumabek mic");
@@ -243,14 +293,11 @@ impl UserInterface for Voice {
     async fn read_request(&mut self) -> JumabekResult<Option<String>> {
         let text = self.listen().await?;
 
-        if let Some(text) = &text {
-            let lowered = text.to_lowercase();
-            let trimmed = lowered.trim_end_matches(['.', '!', '?']).trim();
-            if ["выход", "выйди", "стоп", "закройся", "exit", "quit"].contains(&trimmed)
-            {
-                self.gate.idle();
-                return Ok(None);
-            }
+        if let Some(text) = &text
+            && Self::is_exit_word(text)
+        {
+            self.hush();
+            return Ok(None);
         }
 
         Ok(text)
@@ -262,7 +309,7 @@ impl UserInterface for Voice {
     }
 
     async fn show_status(&mut self, text: &str) -> JumabekResult<()> {
-        if self.echo_to_terminal {
+        if matches!(self.echo, Echo::Terminal) {
             println!("  · {}", text);
         }
         Ok(())

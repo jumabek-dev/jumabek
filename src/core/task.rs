@@ -290,6 +290,7 @@ pub struct TaskObject {
 #[serde(rename_all = "lowercase")]
 pub enum InterfaceMode {
     Cli,
+    Tui,
     Voice,
 }
 
@@ -297,6 +298,7 @@ impl InterfaceMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             InterfaceMode::Cli => "cli",
+            InterfaceMode::Tui => "tui",
             InterfaceMode::Voice => "voice",
         }
     }

@@ -374,7 +374,10 @@ impl AgentRegistry {
                 ],
             );
             if let Err(e) = written {
-                eprintln!("[agents] could not write {} down: {}", entry.agent_id, e);
+                crate::diag::report(format!(
+                    "[agents] could not write {} down: {}",
+                    entry.agent_id, e
+                ));
             }
         }
 

@@ -21,9 +21,14 @@ fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
     version
 )]
 pub struct Args {
-    /// How the agent is shown: cli or voice.
+    /// How the agent is shown: tui (the default), cli or voice.
     #[arg(short, long, value_delimiter = ',', value_name = "INTERFACE")]
     pub interface: Vec<Mode>,
+
+    /// Play the cockpit's scripted demo. Everything on screen is demo data and
+    /// no agent is started.
+    #[arg(long)]
+    pub demo: bool,
 
     /// How much the agent may do on its own: plan, auto, manual or watch.
     #[arg(
@@ -86,6 +91,7 @@ pub enum Manage {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
     Cli,
+    Tui,
     Voice,
 }
 
@@ -93,13 +99,23 @@ impl Mode {
     pub fn as_interface_mode(&self) -> InterfaceMode {
         match self {
             Mode::Cli => InterfaceMode::Cli,
+            Mode::Tui => InterfaceMode::Tui,
             Mode::Voice => InterfaceMode::Voice,
+        }
+    }
+
+    pub fn from_interface_mode(mode: InterfaceMode) -> Mode {
+        match mode {
+            InterfaceMode::Cli => Mode::Cli,
+            InterfaceMode::Tui => Mode::Tui,
+            InterfaceMode::Voice => Mode::Voice,
         }
     }
 
     pub fn parse(name: &str) -> Option<Mode> {
         match name.trim().to_lowercase().as_str() {
             "cli" | "text" | "текст" => Some(Mode::Cli),
+            "tui" | "cockpit" => Some(Mode::Tui),
             "voice" | "голос" => Some(Mode::Voice),
             _ => None,
         }
@@ -108,8 +124,26 @@ impl Mode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Mode::Cli => "cli",
+            Mode::Tui => "tui",
             Mode::Voice => "voice",
         }
+    }
+}
+
+/// Which interface starts. An explicit flag wins over the config, and the
+/// config over the default (the cockpit). The cockpit needs a real terminal and
+/// somebody to talk to, so a one-shot task or piped input gets the plain CLI.
+pub fn choose_interface(
+    requested: Option<Mode>,
+    configured: InterfaceMode,
+    one_shot: bool,
+    is_terminal: bool,
+) -> Mode {
+    let wanted = requested.unwrap_or(Mode::from_interface_mode(configured));
+    if wanted == Mode::Tui && (one_shot || !is_terminal) {
+        Mode::Cli
+    } else {
+        wanted
     }
 }
 
@@ -138,6 +172,12 @@ impl Args {
             return Some(Mode::Cli);
         }
         None
+    }
+
+    /// `--interface tui --voice`: the cockpit, with the microphone already on.
+    /// `--voice` alone is the voice loop, as it always was.
+    pub fn voice_in_the_cockpit(&self) -> bool {
+        self.voice && self.interface.first() == Some(&Mode::Tui)
     }
 
     pub fn flag_like_task(&self) -> Option<&str> {
@@ -248,6 +288,77 @@ mod tests {
                 .flag_like_task()
                 .is_none()
         );
+    }
+
+    fn started_with(args: &[&str], configured: InterfaceMode, is_terminal: bool) -> Mode {
+        let args = parse(args);
+        choose_interface(
+            args.requested_mode(),
+            configured,
+            args.one_shot_task().is_some(),
+            is_terminal,
+        )
+    }
+
+    #[test]
+    fn no_arguments_start_the_cockpit() {
+        assert_eq!(started_with(&[], InterfaceMode::Tui, true), Mode::Tui);
+    }
+
+    #[test]
+    fn the_interface_flag_picks_the_old_cli_or_the_voice_loop() {
+        assert_eq!(
+            started_with(&["--interface", "cli"], InterfaceMode::Tui, true),
+            Mode::Cli
+        );
+        assert_eq!(
+            started_with(&["--cli"], InterfaceMode::Tui, true),
+            Mode::Cli
+        );
+        assert_eq!(
+            started_with(&["--interface", "voice"], InterfaceMode::Tui, true),
+            Mode::Voice
+        );
+        assert_eq!(
+            started_with(&["--voice"], InterfaceMode::Tui, true),
+            Mode::Voice
+        );
+        assert_eq!(
+            started_with(&["--interface", "tui"], InterfaceMode::Cli, true),
+            Mode::Tui
+        );
+    }
+
+    #[test]
+    fn the_config_decides_when_no_flag_does() {
+        assert_eq!(started_with(&[], InterfaceMode::Cli, true), Mode::Cli);
+        assert_eq!(started_with(&[], InterfaceMode::Voice, true), Mode::Voice);
+    }
+
+    #[test]
+    fn a_one_shot_task_or_a_pipe_never_opens_the_full_screen_cockpit() {
+        assert_eq!(
+            started_with(&["list", "files"], InterfaceMode::Tui, true),
+            Mode::Cli
+        );
+        assert_eq!(started_with(&[], InterfaceMode::Tui, false), Mode::Cli);
+        assert_eq!(
+            started_with(&["--interface", "tui"], InterfaceMode::Tui, false),
+            Mode::Cli
+        );
+    }
+
+    #[test]
+    fn the_microphone_starts_on_in_the_cockpit_only_when_both_are_asked_for() {
+        assert!(parse(&["--interface", "tui", "--voice"]).voice_in_the_cockpit());
+        assert!(!parse(&["--voice"]).voice_in_the_cockpit());
+        assert!(!parse(&["--interface", "tui"]).voice_in_the_cockpit());
+    }
+
+    #[test]
+    fn the_demo_is_a_flag_of_its_own() {
+        assert!(parse(&["--demo"]).demo);
+        assert!(!parse(&[]).demo);
     }
 
     #[test]

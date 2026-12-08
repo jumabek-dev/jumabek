@@ -1607,6 +1607,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "juma-tui"
+version = "3.0.0"
+dependencies = [
+ "ratatui",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
 name = "jumabek"
 version = "3.0.0"
 dependencies = [
@@ -1618,6 +1626,7 @@ dependencies = [
  "crossterm",
  "fastembed",
  "futures",
+ "juma-tui",
  "jumabek_sdk",
  "libc",
  "ratatui",

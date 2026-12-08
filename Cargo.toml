@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "jumabek_sdk",
+    "crates/juma-tui",
     "skills/shell_executor",
     "skills/telegram",
     "skills/telegram_bot",
@@ -23,6 +24,7 @@ repository.workspace = true
 
 [dependencies]
 jumabek_sdk = { path = "jumabek_sdk" }
+juma-tui = { path = "crates/juma-tui" }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 async-trait = "0.1"

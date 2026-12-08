@@ -1,5 +1,7 @@
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -8,8 +10,13 @@ use crate::error::{JumabekError, JumabekResult};
 use crate::voice::state::VoiceGate;
 use crate::voice::vad::{FRAME_SAMPLES, SAMPLE_RATE, Vad, VadEvent};
 
+/// The frame loudness that counts as a full bar, the same scale `jumabek mic`
+/// draws.
+const FULL_BAR: f64 = 3000.0;
+
 pub struct Mic {
     child: Option<Child>,
+    level: Arc<AtomicU32>,
 }
 
 impl Mic {
@@ -22,9 +29,23 @@ impl Mic {
             .ok_or_else(|| JumabekError::InternalError("ffmpeg gave no stdout pipe".to_string()))?;
 
         let (tx, rx) = unbounded_channel();
-        thread::spawn(move || capture_loop(stdout, gate, tx));
+        let level = Arc::new(AtomicU32::new(0));
+        let measured = Arc::clone(&level);
+        thread::spawn(move || capture_loop(stdout, gate, tx, measured));
 
-        Ok((Mic { child: Some(child) }, rx))
+        Ok((
+            Mic {
+                child: Some(child),
+                level,
+            },
+            rx,
+        ))
+    }
+
+    /// How loud the last frame was, 0.0 to 1.0. Zero while the mic is deaf on
+    /// purpose, as it is when the assistant is speaking.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     pub fn stop(&mut self) {
@@ -41,14 +62,22 @@ impl Drop for Mic {
     }
 }
 
-fn capture_loop(mut reader: impl Read, gate: VoiceGate, tx: UnboundedSender<Vec<i16>>) {
+fn capture_loop(
+    mut reader: impl Read,
+    gate: VoiceGate,
+    tx: UnboundedSender<Vec<i16>>,
+    level: Arc<AtomicU32>,
+) {
     let mut vad = Vad::new();
     let mut raw = vec![0u8; FRAME_SAMPLES * 2];
     let mut was_capturing = false;
 
     loop {
-        if let Err(e) = reader.read_exact(&mut raw) {
-            eprintln!("[voice] microphone stream ended: {}", e);
+        if reader.read_exact(&mut raw).is_err() {
+            // Not printed: over the full-screen cockpit it would land in the
+            // middle of the screen. Dropping `tx` is what the listener sees, and
+            // it reports that the capture stopped.
+            level.store(0f32.to_bits(), Ordering::Relaxed);
             return;
         }
 
@@ -58,6 +87,7 @@ fn capture_loop(mut reader: impl Read, gate: VoiceGate, tx: UnboundedSender<Vec<
                 vad.reset();
             }
             was_capturing = false;
+            level.store(0f32.to_bits(), Ordering::Relaxed);
             continue;
         }
         was_capturing = true;
@@ -69,7 +99,11 @@ fn capture_loop(mut reader: impl Read, gate: VoiceGate, tx: UnboundedSender<Vec<
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
 
-        match vad.push_frame(&frame) {
+        let event = vad.push_frame(&frame);
+        let bar = (vad.last_rms() / FULL_BAR).min(1.0) as f32;
+        level.store(bar.to_bits(), Ordering::Relaxed);
+
+        match event {
             VadEvent::Utterance(samples) => {
                 if tx.send(samples).is_err() {
                     return;
