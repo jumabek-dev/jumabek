@@ -135,10 +135,9 @@
       el.classList.toggle('seen', seen.has(el.dataset.b + ':' + el.dataset.n));
     });
     lines.forEach((ls, i) => ls.forEach((l, k) => l.classList.toggle('on', i === bi && k <= ni)));
-    // camera: zoom about the midpoint of the root and the branch, so both stay in frame
+    // camera: pan toward the branch (no scaling, no transform)
     const [x, y] = pos(bi, 2);
-    stage.style.transformOrigin = `${(x + CX) / 2 / W * 100}% ${(y + CY) / 2 / H * 100}%`;
-    if (!reduce) stage.style.transform = 'scale(1.12)';
+    pan(((W / 2) - (x + CX) / 2) * 0.12, ((H / 2) - (y + CY) / 2) * 0.12);
     const nd = B[bi].n[ni];
     detail.style.setProperty('--c', B[bi].col);
     detail.innerHTML = '<span class="tag"></span><h3></h3><p></p>';
@@ -153,7 +152,7 @@
     picked = null; seen.clear(); branch = 0;
     fanNodes.forEach((el) => el.classList.remove('sel', 'dim', 'seen'));
     lines.forEach((ls) => ls.forEach((l) => l.classList.remove('on')));
-    stage.style.transform = ''; stage.style.transformOrigin = '';
+    pan(0, 0);
     detail.innerHTML = '<p class="muted">Pick a node.</p>';
     markTabs(); renderList(); progress();
   }
@@ -191,6 +190,37 @@
     try { await navigator.clipboard.writeText(t); e.target.textContent = 'Copied'; } catch { e.target.textContent = 'Select and copy'; }
     setTimeout(() => (e.target.textContent = 'Copy'), 1500);
   };
+
+  // Whole-pixel base positions: left/top and integer margins centre each node (no translate(-50%)).
+  // The idle drift is a CSS keyframe animation (smooth, compositor-driven); the camera is a
+  // translate-only pan that settles on whole device pixels. Nothing is ever scaled.
+  const dpr = () => window.devicePixelRatio || 1;
+  const snap = (v) => Math.round(v * dpr()) / dpr();
+  let camT = null; // pan target in design units, or null
+  function camPx() {
+    const f = fan.clientWidth / W;
+    return camT ? `translate(${snap(camT[0] * f)}px,${snap(camT[1] * f)}px)` : '';
+  }
+  function layout() {
+    const w = fan.clientWidth, h = fan.clientHeight;
+    if (!w) return;
+    [root, ...fanNodes].forEach((el) => {
+      el.style.left = snap(+el.dataset.fx * w) + 'px'; el.style.top = snap(+el.dataset.fy * h) + 'px';
+      el.style.marginLeft = -Math.round(el.offsetWidth / 2) + 'px'; el.style.marginTop = -Math.round(el.offsetHeight / 2) + 'px';
+    });
+    stage.style.transform = camPx();
+  }
+  function pan(tx, ty) {
+    camT = tx || ty ? [tx, ty] : null;
+    stage.style.transform = camPx(); // target is already on whole device pixels; the CSS transition eases there
+  }
+  root.dataset.fx = CX / W; root.dataset.fy = CY / H;
+  fanNodes.forEach((el) => {
+    const [x, y] = pos(+el.dataset.b, +el.dataset.n);
+    el.dataset.fx = x / W; el.dataset.fy = y / H;
+  });
+  new ResizeObserver(layout).observe(fan);
+  layout();
 
   renderList(); progress();
 })();
