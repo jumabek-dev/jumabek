@@ -29,8 +29,8 @@ pub struct ModuleMetadata {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingSpec {
     pub key: String,
-    /// A secret (token, password, API key) is only ever typed by the user and
-    /// kept in secrets.toml; it never passes through the model.
+    /// A secret (token, password, API key) is typed by the user (or set by the
+    /// agent in `auto` mode) and kept in secrets.toml, never in config.toml.
     #[serde(default)]
     pub secret: bool,
     /// The skill cannot work without it.

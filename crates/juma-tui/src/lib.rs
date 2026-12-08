@@ -5,6 +5,7 @@
 //! with no terminal. `term` is the thin layer that does touch the terminal.
 
 pub mod app;
+pub mod commands;
 pub mod term;
 pub mod theme;
 pub mod view;

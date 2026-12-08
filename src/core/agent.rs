@@ -662,7 +662,7 @@ impl Agent {
         self.note(
             &agent_id,
             EventKind::Status,
-            &format!("started · {}", first_line(&task.message)),
+            &format!("started · {}", task.message.trim()),
         )
         .await;
 
@@ -684,12 +684,7 @@ impl Agent {
         self.note(
             &agent_id,
             EventKind::Status,
-            match (&outcome, stopped) {
-                (_, true) => "stopped",
-                (Ok(ended), _) if ended.finished => "finished",
-                (Ok(_), _) => "gave up",
-                (Err(_), _) => "failed",
-            },
+            &closing_note(&outcome, stopped),
         )
         .await;
 
@@ -4026,6 +4021,20 @@ fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// What the record says when an agent's run is over. A run that did not end
+/// well says why: "failed" alone leaves whoever reads it nothing to act on.
+fn closing_note(outcome: &JumabekResult<Ended>, stopped: bool) -> String {
+    match (outcome, stopped) {
+        (_, true) => "stopped".to_string(),
+        (Ok(ended), _) if ended.finished => "finished".to_string(),
+        (Ok(ended), _) => match ended.text.trim() {
+            "" => "gave up".to_string(),
+            why => format!("gave up · {}", why),
+        },
+        (Err(e), _) => format!("failed · {}", e.to_string().trim()),
+    }
+}
+
 fn first_line(text: &str) -> String {
     text.lines()
         .next()
@@ -4965,5 +4974,32 @@ mod expansion_tests {
             !is_circling(&recent),
             "different steps were mistaken for being stuck"
         );
+    }
+}
+
+#[cfg(test)]
+mod closing_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_run_event_carries_its_error_message() {
+        let failed: JumabekResult<Ended> = Err(JumabekError::InternalError(
+            "the model did not answer: connection refused".to_string(),
+        ));
+        let note = closing_note(&failed, false);
+        assert!(note.starts_with("failed · "), "{note}");
+        assert!(note.contains("connection refused"), "{note}");
+    }
+
+    #[test]
+    fn a_run_that_gave_up_says_what_it_said_and_a_stopped_one_says_stopped() {
+        let gave_up: JumabekResult<Ended> = Ok(Ended::stopped("no skill can open it".to_string()));
+        assert_eq!(
+            closing_note(&gave_up, false),
+            "gave up · no skill can open it"
+        );
+        assert_eq!(closing_note(&gave_up, true), "stopped");
+        let done: JumabekResult<Ended> = Ok(Ended::done("all good".to_string()));
+        assert_eq!(closing_note(&done, false), "finished");
     }
 }

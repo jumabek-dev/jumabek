@@ -89,11 +89,24 @@ pub enum Manage {
         subject: String,
     },
     Mic {
-        #[arg(default_value_t = 10)]
+        #[arg(default_value_t = juma_tui::commands::MIC_SECONDS)]
         seconds: u64,
     },
     Doctor,
     Where,
+    /// Looks up the latest release, shows what changed and installs it after a
+    /// yes. `--check` only looks; `--rollback` goes back to the version before.
+    Update {
+        /// Only report whether a newer version exists.
+        #[arg(long, conflicts_with_all = ["yes", "rollback"])]
+        check: bool,
+        /// Install without asking.
+        #[arg(short, long)]
+        yes: bool,
+        /// Go back to the version that was running before the last update.
+        #[arg(long)]
+        rollback: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

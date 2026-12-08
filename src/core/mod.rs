@@ -13,6 +13,7 @@ pub mod json_repair;
 pub mod languages;
 pub mod llm;
 pub mod mailbox;
+pub mod narrate;
 pub mod planner;
 pub mod preflight;
 pub mod profile;

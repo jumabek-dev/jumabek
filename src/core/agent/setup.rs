@@ -1,10 +1,13 @@
 //! Keys, tokens and settings supplied without anyone editing a file.
 //!
-//! A secret is typed by the user into a field that does not echo it, goes
-//! straight into secrets.toml and is never handed to the model, an event, the
-//! transcript or a log: the model hears only that it was set. An ordinary
-//! setting is changed in config.toml, line by line, after a snapshot, and only
-//! if it is on the allow-list in `configs::settings`.
+//! The policy follows the work mode. In `auto` the model has full control of
+//! secrets (it can set, read, remove and list them with `RequestSecret`) and
+//! applies the settings on the allow-list in `configs::settings`, saying so; its
+//! values are kept out of events, logs and memory. In `manual` only the user
+//! changes them: a secret is typed into a field that does not echo it and goes
+//! straight into secrets.toml, the model hears only that it was set, and a
+//! setting is applied once the user says yes. Every change to config.toml is
+//! made line by line, after a snapshot.
 
 use std::collections::BTreeMap;
 use std::path::Path;

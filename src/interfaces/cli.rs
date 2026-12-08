@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use colored::Colorize;
-use rustyline::completion::Completer;
+use juma_tui::commands::{self, Hints, Stage, Surface};
+use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
@@ -22,9 +24,17 @@ const FALLBACK_WIDTH: usize = 80;
 const CHIP_BG: (u8, u8, u8) = (31, 42, 55);
 const BAR: (u8, u8, u8) = (66, 132, 152);
 
-struct Prompt;
+/// The line editor's helper: completes and hints from the shared command
+/// table, with the values the core last offered.
+struct Prompt {
+    hints: Arc<Mutex<Hints>>,
+}
 
 impl Highlighter for Prompt {
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Cow::Owned(hint.bright_black().to_string())
+    }
+
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,
@@ -45,10 +55,52 @@ impl Highlighter for Prompt {
 }
 
 impl Completer for Prompt {
-    type Candidate = String;
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let typed = &line[..pos];
+        let hints = self.hints.lock().map(|h| h.clone()).unwrap_or_default();
+        let Some(found) = commands::complete(typed, &hints, Surface::Console) else {
+            return Ok((pos, vec![]));
+        };
+        let from = typed
+            .char_indices()
+            .nth(found.start)
+            .map_or(typed.len(), |(at, _)| at);
+        let options = found
+            .options
+            .iter()
+            .map(|o| {
+                let (shown, more) = match found.stage {
+                    Stage::Command => (
+                        format!("/{} {}", o.value, o.args).trim_end().to_string(),
+                        !o.args.is_empty(),
+                    ),
+                    Stage::Argument => (o.value.clone(), true),
+                };
+                Pair {
+                    display: format!("{shown:<32} {}", o.note).trim_end().to_string(),
+                    replacement: format!("{}{}", o.value, if more { " " } else { "" }),
+                }
+            })
+            .collect();
+        Ok((from, options))
+    }
 }
 impl Hinter for Prompt {
     type Hint = String;
+
+    fn hint(&self, line: &str, pos: usize, _ctx: &rustyline::Context<'_>) -> Option<String> {
+        if pos != line.len() {
+            return None;
+        }
+        commands::hint(line, Surface::Console)
+    }
 }
 impl Validator for Prompt {}
 impl Helper for Prompt {}
@@ -56,6 +108,7 @@ impl Helper for Prompt {}
 pub struct Cli {
     editor: Editor<Prompt, DefaultHistory>,
     live: Live,
+    hints: Arc<Mutex<Hints>>,
 }
 
 /// The tail of an answer being repainted while it arrives. It never grows past
@@ -183,7 +236,10 @@ fn body_width() -> usize {
 impl Cli {
     pub fn new() -> JumabekResult<Self> {
         let mut editor: Editor<Prompt, DefaultHistory> = Editor::new()?;
-        editor.set_helper(Some(Prompt));
+        let hints = Arc::new(Mutex::new(Hints::default()));
+        editor.set_helper(Some(Prompt {
+            hints: Arc::clone(&hints),
+        }));
 
         for key in [
             KeyEvent(KeyCode::Enter, Modifiers::SHIFT),
@@ -195,6 +251,7 @@ impl Cli {
         Ok(Cli {
             editor,
             live: Live::default(),
+            hints,
         })
     }
 
@@ -216,7 +273,8 @@ impl Cli {
         println!(
             "{}{}",
             INDENT,
-            "type a task · shift+enter for a new line · ctrl-c to leave".bright_black()
+            "type a task · / lists commands (Tab completes, /help explains) · shift+enter for a new line · ctrl-c to leave"
+                .bright_black()
         );
         println!();
     }
@@ -258,6 +316,12 @@ impl UserInterface for Cli {
     async fn banner(&mut self) -> JumabekResult<()> {
         self.print_banner();
         Ok(())
+    }
+
+    fn offer_hints(&mut self, hints: Hints) {
+        if let Ok(mut held) = self.hints.lock() {
+            *held = hints;
+        }
     }
 
     async fn read_request(&mut self) -> JumabekResult<Option<String>> {
@@ -412,7 +476,7 @@ impl UserInterface for Cli {
         println!(
             "{}{}",
             INDENT,
-            "typed hidden; it stays on this machine and the model never sees it".bright_black()
+            "typed hidden; it stays on this machine and is never shown in the chat".bright_black()
         );
 
         let typed =
@@ -485,5 +549,68 @@ impl UserInterface for Cli {
                 format!("enter a number from 1 to {}", options.len()).bright_black()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use juma_tui::commands::Candidate;
+
+    fn prompt() -> Prompt {
+        Prompt {
+            hints: Arc::new(Mutex::new(Hints {
+                agents: vec![
+                    Candidate::new("a1b2c3d4", "researcher · running"),
+                    Candidate::new("ff00ee11", "doer · paused"),
+                ],
+                ..Hints::default()
+            })),
+        }
+    }
+
+    fn complete(prompt: &Prompt, line: &str) -> (usize, Vec<String>) {
+        let history = DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+        let (at, found) = prompt.complete(line, line.len(), &ctx).unwrap();
+        (at, found.into_iter().map(|p| p.replacement).collect())
+    }
+
+    #[test]
+    fn cli_completer_completes_commands_and_arguments() {
+        let prompt = prompt();
+
+        let (at, found) = complete(&prompt, "/att");
+        assert_eq!(at, 1, "the slash must stay");
+        assert_eq!(found[0], "attach ");
+
+        let (at, found) = complete(&prompt, "/attach ");
+        assert_eq!(at, "/attach ".len());
+        assert_eq!(found, vec!["a1b2c3d4 ", "ff00ee11 "]);
+
+        let (at, found) = complete(&prompt, "/attach ff");
+        assert_eq!(at, "/attach ".len());
+        assert_eq!(found, vec!["ff00ee11 "]);
+
+        let (_, found) = complete(&prompt, "/mode ");
+        assert!(found.contains(&"manual ".to_string()));
+
+        // The cockpit's screens are not offered in a plain terminal.
+        let (_, found) = complete(&prompt, "/tre");
+        assert!(!found.contains(&"tree".to_string()));
+
+        // Plain text is not completed.
+        assert!(complete(&prompt, "open the logs").1.is_empty());
+    }
+
+    #[test]
+    fn the_cli_hint_after_a_command_name_says_what_comes_next() {
+        let prompt = prompt();
+        let history = DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+        let hint = prompt.hint("/attach ", "/attach ".len(), &ctx).unwrap();
+        assert!(hint.starts_with("<agent>") && hint.contains("watch one agent live"));
+        assert!(prompt.hint("/attach ", 3, &ctx).is_none());
+        assert!(prompt.hint("hello", 5, &ctx).is_none());
     }
 }

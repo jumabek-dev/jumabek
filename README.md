@@ -60,9 +60,22 @@ jumabek                               # interactive session
 jumabek "how many files here?"        # one task, then exit
 ```
 
-Keys are typed, never edited into files. Type `/secret set llm` in a session (or run `jumabek secret set llm` from a shell) and the key is read hidden, straight into `secrets.toml`, without passing through the model. When a skill needs a key it asks for it the same way. In `auto` mode the agent may also read, write and remove secrets itself; in the other modes it can only list their names or ask you to type one. For automation, the `JUMABEK_API_KEY` environment variable still works.
+Keys are typed, never edited into files. Type `/secret set llm` in a session (or run `jumabek secret set llm` from a shell) and the key is read hidden, straight into `secrets.toml`, and it is never shown in the chat. When a skill needs a key it asks for it the same way. In `auto` mode the agent may also read, write and remove secrets itself; in the other modes it can only list their names or ask you to type one. For automation, the `JUMABEK_API_KEY` environment variable still works.
 
-Re-running the installer upgrades the binaries. It never overwrites your `config.toml` or `secrets.toml`. `prompt.md` is brought forward only if you have not edited it; otherwise you are told and nothing is overwritten.
+## Updating
+
+```bash
+jumabek update              # shows what is new and what changed, asks, then installs
+jumabek update --check      # only says whether a newer version exists
+jumabek update --yes        # installs without asking (for scripts)
+jumabek update --rollback   # goes back to the version before
+```
+
+Inside a session the same is `/update` (and `/update check`). It looks up the latest GitHub release, prints the changelog entries between your version and that one, and asks `[y/N]`. It installs the way the installer does: the release archive for your system is downloaded and checked against its published checksum, a snapshot of your settings and skills is taken, and the program and the shipped `shell_executor` skill are replaced (the running program is renamed aside, not overwritten, so this works on Windows too; the old one is kept as `jumabek.exe.previous`). Restart JumaBek afterwards. If you run from a source checkout (`cargo run`, `target/`), `update` tells you to `git pull && cargo build --release` instead of touching the build.
+
+Once a day, when you start an interactive session, JumaBek checks quietly and prints one line, `JumaBek X available — /update`, if there is a newer release. A failed check (no network) says nothing. The model cannot update JumaBek: there is no action for it.
+
+Re-running the installer works too. It never overwrites your `config.toml` or `secrets.toml`. `prompt.md` is brought forward on the next start only if you have not edited it; otherwise you are told and nothing is overwritten.
 
 **What it needs**
 
@@ -87,7 +100,7 @@ $ jumabek doctor
 
 ## Modes
 
-A work mode says how much JumaBek may do on its own and who has to say yes. Pick one with `/set agent.mode <mode>` (or by asking JumaBek), with `--mode` (`-m`) for one run, or with `/mode` inside a session.
+A work mode says how much JumaBek may do on its own and who has to say yes. Pick one with `/set agent.mode <mode>` (or by asking JumaBek), with `--mode` (`-m`) for one run, or with `/mode <name>` inside a session. `/mode` alone shows the current one and says what each allows.
 
 | Mode                 | What it does                                                                                      |
 | -------------------- | ------------------------------------------------------------------------------------------------- |
@@ -102,6 +115,25 @@ jumabek -m auto "rename the photos by date"
 ```
 
 The interface is a separate setting: `--interface` (`-i`) takes `cli` or `voice`, and `/interface` switches inside a session.
+
+## Commands
+
+You do not need this page to find your way around. Type `/` and the commands that fit are listed with what they take and what they do; **Tab** completes the selected one, up and down pick, **Esc** closes the list. After a command name a dim hint shows what is still to come (`/attach` shows `<agent>`). **Tab** also completes the values: agent ids with their role and state, session numbers with their titles, snapshot ids with their dates, waiting request ids, modes, secret names, setting paths. The plain terminal (`--cli`) completes the same way and the cockpit's `ctrl-k` palette lists the same commands.
+
+`/help` lists every command by topic (chat and modes, agents, sessions and memory, settings and secrets, skills and system, interface) and explains the words it uses (role, snapshot, grant, preflight); `/help <command>` explains one in full. A word that is no command is never taken for a task: you are told, with the nearest command. A command used without what it needs prints its usage and where to find the value.
+
+The cockpit and the plain terminal share one list of commands. A few belong to one of them: `/tree`, `/activity` and `/status` are cockpit screens, `/watch` follows every agent in a plain terminal; each says so where it does not apply.
+
+| Topic | Commands |
+| ----- | -------- |
+| Chat and modes | `/help [command]` `/mode [plan\|auto\|manual\|watch]` `/allow [id]` `/deny [id]` `/answer [id] <words>` `/waiting` `/quit` |
+| Agents | `/agents` `/attach <agent>` `/detach` `/pause <agent>` `/resume <agent>` `/stop <agent>` `/watch` |
+| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` |
+| Settings and secrets | `/secret <set\|list\|remove> [name]` `/set <path> <value>` `/config` |
+| Skills and system | `/skills` `/doctor` `/backups` `/restore <backup>` `/update [check]` `/mic` |
+| Interface | `/tree` `/activity` `/status` `/interface <cli\|voice>` `/cli` `/voice` |
+
+The activity log (`F3`, `/activity`) shows the time of day, who did what in plain words (`orchestrator: task failed (0.7 s): <reason>`), and in colour whether it went well. Up and down select a line, and its whole text is shown below the list.
 
 ## How it works
 
@@ -173,7 +205,7 @@ Set a role's level or model with `/set roles.<name>.level <level>` (or `.model`)
 
 Agents are not fire-and-forget. While one runs you can message it, ask for its status, stop, pause or resume it, attach new context, or let it notify its parent (the actions are `MessageAgent`, `AgentStatus`, `StopAgent`, `PauseAgent`, `ResumeAgent`, `AttachContext` and `NotifyParent`). Agents also share a task board and can ask each other questions (`AskAgent`, `AnswerAgent`). Running agents survive a restart and are told they were interrupted.
 
-From the terminal you drive the same controls with `/agents`, `/attach <id>`, `/detach`, `/stop <id>`, `/pause <id>`, `/resume <id>` and `/watch`. `jumabek agents` shows them live from a second terminal; it needs `[inbox] enabled = true`.
+The same controls work in the cockpit (`F5`) and in a plain terminal: `/agents`, `/attach <agent>`, `/detach`, `/stop <agent>`, `/pause <agent>`, `/resume <agent>`, and `/watch` in a terminal. `jumabek agents` shows them live from a second terminal; it needs the inbox on (`jumabek inbox on`, then restart).
 
 In `manual` mode, requests from sub-agents (a command to confirm, a safety-rule match, a skill build, a `PermissionRequest` or `PromptToUser`) come to you as a line. A permission looks like `? <agent id> the <role> wants to <action> (<risk> risk) — <details> · /allow <id> · /deny <id>`, and a question like `? <agent id> the <role> asks: <message> [options] · /answer <id> <your answer>`. `/waiting` lists them. No agent, the orchestrator included, can answer for you. The asking agent waits until you do, and Stop cancels it.
 

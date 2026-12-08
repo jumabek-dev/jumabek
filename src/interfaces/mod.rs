@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod hints;
 pub mod markdown;
 pub mod tui;
 
@@ -12,6 +13,10 @@ pub trait UserInterface: Send + Sync {
     }
 
     async fn read_request(&mut self) -> JumabekResult<Option<String>>;
+
+    /// What the arguments of commands can be, for completing them while a line is
+    /// typed. An interface with nothing to complete with ignores it.
+    fn offer_hints(&mut self, _hints: juma_tui::commands::Hints) {}
 
     async fn show_response(&mut self, text: &str) -> JumabekResult<()>;
 

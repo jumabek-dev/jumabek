@@ -1,4 +1,7 @@
-use crate::app::{AgentRow, App, Ask, COMMANDS, Cockpit, FeedKind, Msg, St, View, VoicePhase};
+use crate::app::{
+    ActivityLine, AgentRow, App, Ask, Cockpit, FeedKind, Msg, St, Tone, View, VoicePhase,
+};
+use crate::commands::{self, Stage, Surface};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -236,6 +239,7 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme) {
     if app.confirm.is_some() {
         confirm(f, main_col, app, th);
     }
+    suggestions(f, area, rows[2], app, th);
     if app.palette.is_some() {
         palette(f, area, app, th);
     }
@@ -720,33 +724,87 @@ fn tree(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
 
+fn tone_color(th: &Theme, tone: Tone) -> ratatui::style::Color {
+    match tone {
+        Tone::Plain => th.fg,
+        Tone::Ok => th.ok,
+        Tone::Failed => th.brand,
+        Tone::Waiting => th.warn,
+        Tone::Running => th.info,
+    }
+}
+
+/// One row of the log: when, who, what happened (coloured by how it went) and,
+/// dim, which agent.
+fn activity_row(line: &ActivityLine, room: usize, th: &Theme, picked: bool) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{} ", line.time), th.c(th.dim))];
+    let id = if line.id.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", line.id)
+    };
+    let who = if line.who.is_empty() {
+        String::new()
+    } else {
+        format!("{}: ", line.who)
+    };
+    let used = line.time.chars().count() + 1 + id.chars().count();
+    let text_room = room.saturating_sub(used).max(4);
+    let shown = clip(&format!("{who}{}", line.text), text_room);
+    let tone = tone_color(th, line.tone);
+    let style = if picked {
+        th.bold(tone).add_modifier(Modifier::REVERSED)
+    } else {
+        th.c(tone)
+    };
+    spans.push(Span::styled(shown, style));
+    if !id.is_empty() {
+        spans.push(Span::styled(id, th.c(th.dim)));
+    }
+    Line::from(spans)
+}
+
 fn activity(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
     let block = panel(th, title, false);
     let inner = block.inner(r);
-    let h = inner.height as usize;
-    let room = (inner.width as usize).saturating_sub(9);
+    let full = app.view == View::Activity;
+    let room = inner.width as usize;
     let n = app.log.len();
-    let skip = n.saturating_sub(h);
-    let lines: Vec<Line<'static>> = app
-        .log
-        .iter()
-        .enumerate()
-        .skip(skip)
-        .map(|(i, (t, s))| {
-            let last = i + 1 == n;
-            Line::from(vec![
-                Span::styled(format!("{:>6.1}s ", *t as f32 * 0.08), th.c(th.dim)),
-                Span::styled(
-                    clip(s, room.max(4)),
-                    if last { th.base() } else { th.c(th.dim) },
-                ),
-            ])
-        })
-        .collect();
-    if lines.is_empty() {
+    if n == 0 {
         let quiet = vec![Line::from(Span::styled(" nothing yet", th.c(th.dim)))];
         f.render_widget(Paragraph::new(quiet).block(block).style(th.base()), r);
         return;
+    }
+    let sel = app.log_sel.min(n - 1);
+    // The whole text of the selected line goes under the list, so that nothing
+    // is only ever half readable.
+    let detail_h = if full && inner.height >= 9 { 5 } else { 0 };
+    let list_h = (inner.height as usize).saturating_sub(detail_h).max(1);
+    let end = if sel < list_h {
+        n
+    } else {
+        n - (sel + 1 - list_h)
+    };
+    let from = end.saturating_sub(list_h);
+    let mut lines: Vec<Line<'static>> = app.log[from..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| activity_row(line, room, th, full && from + i == n - 1 - sel))
+        .collect();
+    if detail_h > 0 {
+        while lines.len() < list_h {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled("─".repeat(room), th.c(th.border))));
+        let picked = &app.log[n - 1 - sel];
+        let mut body = wrap(picked.full(), room.saturating_sub(1));
+        body.truncate(detail_h - 1);
+        for l in body {
+            lines.push(Line::from(Span::styled(
+                format!(" {l}"),
+                th.c(tone_color(th, picked.tone)),
+            )));
+        }
     }
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
@@ -813,10 +871,12 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
             Span::styled(clip(&hint, avail.saturating_sub(1)), th.c(th.dim)),
         ])
     } else if app.typing.is_empty() && app.msgs.is_empty() {
-        let hint = if pl.w >= 70 {
-            " Ask for anything. Missing a skill? Juma builds it."
+        let hint = if pl.w >= 96 {
+            " Ask for anything. Missing a skill? Juma builds it. Type / for commands (Tab completes), /help explains."
+        } else if pl.w >= 70 {
+            " Ask for anything · / commands, Tab completes · /help"
         } else {
-            " Ask for anything"
+            " Ask · / commands"
         };
         Line::from(vec![
             Span::styled(" ❯ ", th.bold(th.brand)),
@@ -825,6 +885,7 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         ])
     } else {
         let (before, under, after) = input_window(&app.typing, app.cursor, avail);
+        let before_w = before.chars().count();
         let mut sp = vec![
             Span::styled(" ❯ ", th.bold(th.brand)),
             Span::styled(before, th.base()),
@@ -837,7 +898,13 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
                 th.base().add_modifier(Modifier::REVERSED),
             ));
         }
+        let room = avail.saturating_sub(before_w + 1 + after.chars().count());
         sp.push(Span::styled(after, th.base()));
+        if let Some(hint) = app.hint()
+            && room > 3
+        {
+            sp.push(Span::styled(clip(&hint, room), th.c(th.dim)));
+        }
         Line::from(sp)
     };
     if !boxed {
@@ -937,6 +1004,9 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
             items.push(("^t".into(), "edit".into(), None));
         }
         _ => {}
+    }
+    if app.suggestions().is_some() {
+        items.insert(0, ("tab".into(), "complete".into(), None));
     }
     items.push(("ctrl-k".into(), "commands".into(), None));
     if app.view == View::Main {
@@ -1123,6 +1193,10 @@ fn help(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         ])
     };
     let mut lines = vec![
+        k(
+            "/",
+            "type a slash to see the commands; tab completes, up/down pick, esc closes",
+        ),
         k("ctrl-k", "command palette; type to filter, up/down, enter"),
         k("F1", "this help"),
         k("F2", "skill tree, full screen"),
@@ -1154,8 +1228,13 @@ fn help(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         Line::from(""),
         Line::from(Span::styled(" Commands", th.bold(th.fg))),
     ];
-    for (name, what) in COMMANDS {
-        lines.push(k(&format!("/{name}"), what));
+    for text in commands::overview(Surface::Cockpit).into_iter().skip(1) {
+        let heading = !text.is_empty() && !text.starts_with(' ');
+        lines.push(if heading {
+            Line::from(Span::styled(format!(" {text}"), th.bold(th.brand)))
+        } else {
+            Line::from(Span::styled(format!(" {text}"), th.c(th.dim)))
+        });
     }
     let shown = top_window(lines, inner.height as usize, app);
     f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
@@ -1648,7 +1727,7 @@ fn modal(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
             }
             body.push(Line::from(""));
             body.push(dim(
-                "it stays on this machine; the model never sees it".into()
+                "it stays on this machine and is never shown in the chat".into(),
             ));
             tail.push(Line::from(""));
             // Dots, never the characters: what is typed is not drawn anywhere.
@@ -1728,7 +1807,7 @@ fn palette(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
             th.c(th.border),
         )),
     ];
-    for (i, (n, d)) in shown {
+    for (i, item) in shown {
         let on = i == sel;
         let st = if on {
             Style::default()
@@ -1744,10 +1823,10 @@ fn palette(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
             th.c(th.dim)
         };
         let dw = inner.saturating_sub(3 + 10);
-        let d: String = d.chars().take(dw).collect();
+        let d: String = item.note.chars().take(dw).collect();
         lines.push(Line::from(vec![
             Span::styled(if on { " ▸ " } else { "   " }, st),
-            Span::styled(format!("{n:<10}"), st),
+            Span::styled(format!("{:<10}", item.value), st),
             Span::styled(format!("{d:<dw$}"), sd),
         ]));
     }
@@ -1759,6 +1838,96 @@ fn palette(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
         .border_type(BorderType::Rounded)
         .border_style(th.c(th.brand))
         .title(Span::styled(" commands ", th.bold(th.fg)))
+        .style(th.base());
+    f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
+}
+
+/// The commands (or values) that fit what is typed, in a box above the input.
+fn suggestions(f: &mut Frame, area: Rect, input: Rect, app: &App, th: &Theme) {
+    let Some(shown) = app.suggestions() else {
+        return;
+    };
+    let sel = app.suggestion_at(shown.options.len());
+    let w = area.width.saturating_sub(2).min(78);
+    if w < 24 {
+        return;
+    }
+    let max_rows = (input.y.saturating_sub(area.y + 3) as usize).clamp(1, 8);
+    let start = if sel >= max_rows {
+        sel + 1 - max_rows
+    } else {
+        0
+    };
+    let rows: Vec<_> = shown
+        .options
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_rows)
+        .collect();
+    let h = rows.len() as u16 + 2;
+    let r = Rect {
+        x: input.x + 1,
+        y: input.y.saturating_sub(h),
+        width: w.min(input.width.saturating_sub(2)),
+        height: h,
+    };
+    let inner = (r.width as usize).saturating_sub(2);
+    let name_w = shown
+        .options
+        .iter()
+        .map(|o| {
+            let lead = if shown.stage == Stage::Command { 1 } else { 0 };
+            lead + o.value.chars().count()
+                + usize::from(!o.args.is_empty())
+                + o.args.chars().count()
+        })
+        .max()
+        .unwrap_or(0)
+        .min(inner / 2);
+    f.render_widget(Clear, r);
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .map(|(i, o)| {
+            let on = i == sel;
+            let name = match shown.stage {
+                Stage::Command if o.args.is_empty() => format!("/{}", o.value),
+                Stage::Command => format!("/{} {}", o.value, o.args),
+                Stage::Argument => o.value.clone(),
+            };
+            let name = clip(&name, name_w.max(4));
+            let pad = name_w.saturating_sub(name.chars().count());
+            let note_room = inner.saturating_sub(name_w + 3);
+            let note = clip(&o.note, note_room);
+            let (st, sd) = if on {
+                (
+                    Style::default()
+                        .fg(th.bg)
+                        .bg(th.brand)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(th.bg).bg(th.brand),
+                )
+            } else {
+                (th.base(), th.c(th.dim))
+            };
+            Line::from(vec![
+                Span::styled(if on { "▸ " } else { "  " }, st),
+                Span::styled(format!("{name}{}", " ".repeat(pad)), st),
+                Span::styled(format!("  {note}"), sd),
+            ])
+        })
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(th.c(th.brand))
+        .title(Span::styled(
+            match shown.stage {
+                Stage::Command => " commands · tab completes ",
+                Stage::Argument => " values · tab completes ",
+            },
+            th.c(th.dim),
+        ))
         .style(th.base());
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }

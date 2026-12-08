@@ -1,8 +1,11 @@
 //! The cockpit driven the way the program drives it, with no terminal and no
 //! agent: events in, keys in, effects out, and a mock standing in for the agent.
 
-use juma_tui::app::{AgentRow, FeedKind, FeedLine, Request, RoleLine, SessionRow};
+use juma_tui::app::{
+    ActivityLine, AgentRow, FeedKind, FeedLine, Request, RoleLine, SessionRow, Tone,
+};
 use juma_tui::app::{Answer, App, Ask, Cockpit, Effect, Event, Msg, UsageView, View, VoicePhase};
+use juma_tui::commands::{self, Scope, Surface};
 use juma_tui::{theme, view};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -39,6 +42,8 @@ impl MockAgent {
                 | Effect::Restore(_)
                 | Effect::Memory(_)
                 | Effect::Mic
+                | Effect::UpdateCheck { .. }
+                | Effect::Update
                 | Effect::Core(_)) => self.asked.push(other),
                 Effect::Line(line) => self.lines.push(line),
                 Effect::Decide { id, answer } => self.decided.push((id, answer)),
@@ -381,7 +386,8 @@ fn slash_quit_leaves_even_in_the_middle_of_a_turn() {
 fn the_palette_lists_only_commands_that_exist() {
     let mut app = App::new("3.0.0");
     app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    let names: Vec<&str> = app.filtered().iter().map(|c| c.0).collect();
+    let names: Vec<String> = app.filtered().into_iter().map(|c| c.value).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     for need in [
         "mode", "voice", "allow", "deny", "answer", "waiting", "quit", "agents", "attach",
         "detach", "stop", "pause", "resume", "sessions", "session", "doctor", "skills", "memory",
@@ -401,7 +407,11 @@ fn the_palette_lists_only_commands_that_exist() {
 /// answered as a task for the model.
 #[test]
 fn every_palette_command_is_handled_by_the_cockpit_itself() {
-    for (name, _) in juma_tui::app::COMMANDS {
+    for command in commands::COMMANDS
+        .iter()
+        .filter(|c| c.scope.covers(Surface::Cockpit))
+    {
+        let name = command.name;
         let mut app = App::new("3.0.0");
         app.apply(Event::Agents(vec![row("a1", "researcher", "running")]));
         let effects = app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
@@ -412,7 +422,7 @@ fn every_palette_command_is_handled_by_the_cockpit_itself() {
         let selected = app
             .filtered()
             .iter()
-            .position(|c| c.0 == name)
+            .position(|c| c.value == name)
             .expect("listed");
         for _ in 0..selected {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -852,11 +862,15 @@ fn the_help_view_explains_every_command_the_palette_lists() {
     let mut app = App::new("3.0.0");
     app.open(View::Help);
     // Tall enough that nothing needs scrolling.
-    let shown = text(&app, 120, 60);
-    for (name, _) in juma_tui::app::COMMANDS {
+    let shown = text(&app, 120, 120);
+    for command in commands::COMMANDS
+        .iter()
+        .filter(|c| c.scope.covers(Surface::Cockpit))
+    {
         assert!(
-            shown.contains(&format!("/{name}")),
-            "/{name} is not in /help"
+            shown.contains(&format!("/{}", command.name)),
+            "/{} is not in /help",
+            command.name
         );
     }
 }
@@ -866,9 +880,9 @@ fn a_palette_command_that_needs_an_argument_leaves_the_cursor_ready_for_it() {
     let mut app = App::new("3.0.0");
     let mut mock = MockAgent::default();
     app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    type_text(&mut app, &mut mock, "mode");
+    type_text(&mut app, &mut mock, "restore");
     press(&mut app, &mut mock, KeyCode::Enter);
-    assert_eq!(app.typing, "/mode ");
+    assert_eq!(app.typing, "/restore ");
     assert!(app.palette.is_none());
 }
 
@@ -1111,4 +1125,319 @@ fn the_secret_command_without_a_value_goes_on_to_the_core() {
         vec![Effect::Core("/secret set llm".to_string())],
         "the command did not reach the core"
     );
+}
+
+// ------------------------------------------------------------ suggestions
+
+fn names(app: &App) -> Vec<String> {
+    app.suggestions()
+        .map(|c| c.options.into_iter().map(|o| o.value).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn typing_a_slash_shows_matching_commands_with_arguments() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "/att");
+    assert_eq!(names(&app).first().map(String::as_str), Some("attach"));
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("/attach <agent>"), "{shown}");
+    assert!(shown.contains("watch one agent live"), "{shown}");
+
+    // Narrow terminals cut the rows rather than breaking the screen.
+    let narrow = text(&app, 40, 20);
+    assert!(narrow.contains("/attach"), "{narrow}");
+}
+
+#[test]
+fn tab_completes_the_selected_command() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "/");
+    press(&mut app, &mut mock, KeyCode::Down);
+    let second = names(&app)[1].clone();
+    press(&mut app, &mut mock, KeyCode::Tab);
+    assert!(
+        app.typing.starts_with(&format!("/{second}")),
+        "{}",
+        app.typing
+    );
+    assert!(mock.lines.is_empty() && mock.asked.is_empty());
+}
+
+#[test]
+fn tab_completes_an_agent_id_argument() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.apply(Event::Agents(vec![
+        row("a1b2c3d4e5", "researcher", "running"),
+        row("ff00ee11dd", "doer", "paused"),
+    ]));
+    type_text(&mut app, &mut mock, "/attach ");
+    assert_eq!(names(&app), vec!["a1b2c3d4", "ff00ee11"]);
+    assert!(text(&app, 100, 30).contains("researcher"));
+    type_text(&mut app, &mut mock, "ff");
+    assert_eq!(names(&app), vec!["ff00ee11"]);
+    press(&mut app, &mut mock, KeyCode::Tab);
+    assert_eq!(app.typing, "/attach ff00ee11 ");
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(mock.asked, vec![Effect::Attach("ff00ee11dd".into())]);
+}
+
+#[test]
+fn enter_on_part_of_a_command_completes_it_instead_of_running_it() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "/atta");
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(app.typing, "/attach ");
+    assert!(mock.lines.is_empty() && app.msgs.is_empty());
+}
+
+#[test]
+fn esc_closes_the_suggestions_without_leaving_the_view() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.open(View::Status);
+    type_text(&mut app, &mut mock, "/st");
+    assert!(app.suggestions().is_some());
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert!(app.suggestions().is_none());
+    assert_eq!(app.view, View::Status, "esc left the view");
+    assert_eq!(app.typing, "/st");
+
+    // Typing again brings them back; a second Esc then leaves the view.
+    type_text(&mut app, &mut mock, "a");
+    assert!(app.suggestions().is_some());
+    press(&mut app, &mut mock, KeyCode::Esc);
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert_eq!(app.view, View::Main);
+}
+
+#[test]
+fn up_and_down_walk_the_history_when_no_suggestions_are_shown() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "open the logs");
+    press(&mut app, &mut mock, KeyCode::Enter);
+    press(&mut app, &mut mock, KeyCode::Up);
+    assert_eq!(app.typing, "open the logs");
+}
+
+#[test]
+fn an_unknown_command_is_not_sent_to_the_agent_and_suggests_the_closest() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/atach a1");
+    assert!(
+        mock.lines.is_empty() && mock.asked.is_empty(),
+        "it went to the agent"
+    );
+    match app.msgs.last() {
+        Some(Msg::Error(said)) => {
+            assert!(said.contains("unknown command /atach"), "{said}");
+            assert!(said.contains("did you mean /attach"), "{said}");
+            assert!(said.contains("/help lists all"), "{said}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[test]
+fn a_command_missing_its_argument_shows_its_usage() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    for (line, usage, lists) in [
+        ("/attach", "/attach <agent>", "/agents lists them"),
+        ("/restore", "/restore <backup>", "/backups lists them"),
+        ("/set", "/set <path> <value>", "/config lists the paths"),
+    ] {
+        command(&mut app, &mut mock, line);
+        match app.msgs.last() {
+            Some(Msg::Error(said)) => {
+                assert!(said.contains(usage), "{said}");
+                assert!(said.contains(lists), "{said}");
+            }
+            other => panic!("{line} was not refused: {other:?}"),
+        }
+    }
+    assert!(mock.lines.is_empty() && mock.asked.is_empty());
+}
+
+#[test]
+fn a_command_that_belongs_to_the_plain_terminal_says_so() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/watch");
+    assert!(matches!(app.msgs.last(), Some(Msg::Error(said)) if said.contains("plain terminal")));
+    assert!(mock.lines.is_empty());
+}
+
+#[test]
+fn slash_help_with_a_command_explains_that_command() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/help attach");
+    assert_eq!(app.view, View::Report);
+    let shown = text(&app, 100, 30);
+    assert!(
+        shown.contains("/attach <agent>") && shown.contains("/agents lists them"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn every_tui_command_is_also_handled_by_the_cli_or_marked_tui_only() {
+    for command in commands::COMMANDS {
+        let in_cockpit = command.scope.covers(Surface::Cockpit);
+        let in_console = command.scope.covers(Surface::Console);
+        assert!(in_cockpit || in_console, "/{} is nowhere", command.name);
+        if in_cockpit && !in_console {
+            assert_eq!(
+                command.scope,
+                Scope::CockpitOnly,
+                "/{} is cockpit-only without saying so",
+                command.name
+            );
+            assert!(
+                commands::elsewhere(command, Surface::Console).contains("cockpit"),
+                "the terminal does not explain /{}",
+                command.name
+            );
+        }
+    }
+}
+
+#[test]
+fn secret_modal_and_palette_still_work_with_suggestions() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "/se");
+    assert!(app.suggestions().is_some());
+
+    // The palette takes the keys, and the suggestions stay out of its way.
+    app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert!(app.suggestions().is_none());
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert!(app.suggestions().is_some());
+
+    // A secret asked for holds the screen; what is typed goes into the hidden
+    // field, never into the input line, and no suggestion is drawn.
+    app.apply(Event::Ask(Request {
+        id: "s1".into(),
+        who: "juma".into(),
+        ask: Ask::Secret {
+            target: "llm".into(),
+            why: String::new(),
+        },
+        blocking: true,
+        local: true,
+    }));
+    assert!(app.suggestions().is_none());
+    let before = app.typing.clone();
+    type_text(&mut app, &mut mock, "/sk-abc");
+    assert_eq!(app.typing, before, "a secret was typed into the line");
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("never shown in the chat"), "{shown}");
+    assert!(!shown.contains("sk-abc"));
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert!(matches!(
+        mock.decided.last(),
+        Some((id, Answer::Secret(v))) if id == "s1" && v == "/sk-abc"
+    ));
+}
+
+// ---------------------------------------------------------------- activity
+
+#[test]
+fn activity_shows_wall_clock_time_and_the_failure_reason() {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::Activity(ActivityLine {
+        time: "14:03:07".into(),
+        who: "orchestrator".into(),
+        id: "5e25".into(),
+        text: "task failed (0.7 s): the model did not answer: connection refused".into(),
+        detail: "the model did not answer: connection refused (os error 111) while \
+                 reaching http://localhost:1234/v1"
+            .into(),
+        tone: Tone::Failed,
+    }));
+    app.open(View::Activity);
+    let shown = text(&app, 120, 30);
+    assert!(shown.contains("14:03:07"), "{shown}");
+    assert!(
+        shown.contains("orchestrator: task failed (0.7 s)"),
+        "{shown}"
+    );
+    assert!(shown.contains("connection refused"), "{shown}");
+    assert!(shown.contains("5e25"), "{shown}");
+    // The whole reason is readable when the line is selected.
+    assert!(
+        shown.contains("reaching http://localhost:1234/v1"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("s 5e25 orchestrator"),
+        "the old seconds column is back"
+    );
+}
+
+#[test]
+fn the_activity_view_selects_older_lines_with_the_arrow_keys() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    for n in 0..3 {
+        app.apply(Event::Activity(ActivityLine {
+            time: format!("10:00:0{n}"),
+            text: format!("step {n}"),
+            detail: format!("the whole of step {n}"),
+            ..ActivityLine::default()
+        }));
+    }
+    app.open(View::Activity);
+    assert!(text(&app, 100, 30).contains("the whole of step 2"));
+    press(&mut app, &mut mock, KeyCode::Up);
+    assert!(text(&app, 100, 30).contains("the whole of step 1"));
+    press(&mut app, &mut mock, KeyCode::Down);
+    assert!(text(&app, 100, 30).contains("the whole of step 2"));
+}
+
+#[test]
+fn a_newer_release_is_offered_and_installing_it_waits_for_a_yes() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/update");
+    assert_eq!(mock.asked, vec![Effect::UpdateCheck { ask: true }]);
+    app.apply(Event::UpdateAvailable {
+        version: "3.1.0".into(),
+        text: "Update JumaBek 3.0.0 to 3.1.0 now?".into(),
+    });
+    assert!(app.confirm.is_some());
+    press(&mut app, &mut mock, KeyCode::Char('n'));
+    assert_eq!(mock.asked.len(), 1, "it updated without a yes");
+
+    app.apply(Event::UpdateAvailable {
+        version: "3.1.0".into(),
+        text: "Update JumaBek 3.0.0 to 3.1.0 now?".into(),
+    });
+    press(&mut app, &mut mock, KeyCode::Char('y'));
+    assert_eq!(mock.asked.last(), Some(&Effect::Update));
+}
+
+#[test]
+fn tab_pressed_again_cycles_through_the_values() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.apply(Event::Agents(vec![
+        row("a1b2c3d4e5", "researcher", "running"),
+        row("ff00ee11dd", "doer", "paused"),
+    ]));
+    type_text(&mut app, &mut mock, "/attach ");
+    press(&mut app, &mut mock, KeyCode::Tab);
+    assert_eq!(app.typing, "/attach a1b2c3d4 ");
+    press(&mut app, &mut mock, KeyCode::Tab);
+    assert_eq!(app.typing, "/attach ff00ee11 ");
+    press(&mut app, &mut mock, KeyCode::Tab);
+    assert_eq!(app.typing, "/attach a1b2c3d4 ");
 }

@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use juma_tui::app::{
-    Answer, App, Ask as Question, Cockpit as Panels, Effect, Event, FeedKind, FeedLine, Member,
-    Request, RoleLine, SessionRow, UsageView, VoicePhase,
+    ActivityLine, Answer, App, Ask as Question, Cockpit as Panels, Effect, Event, FeedKind,
+    FeedLine, Member, Request, RoleLine, SessionRow, UsageView, VoicePhase,
 };
+use juma_tui::commands;
 use juma_tui::term::{self, Term};
 use juma_tui::theme::{self, Theme};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -27,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::core::agent::{Agent, Glance, Overview, Seen};
 use crate::core::asking::{Ask, Reply, Wanted};
+use crate::core::narrate::Narrator;
 use crate::core::scheduler::Notifier;
 use crate::core::task::Choice;
 use crate::core::work_mode::WorkMode;
@@ -339,12 +341,14 @@ impl Pending {
         // log, not written over the screen.
         let remarks = self.screen.clone();
         crate::diag::install(Arc::new(move |line| {
-            let _ = remarks.send(Incoming::Event(Event::Activity(line)));
+            let _ = remarks.send(Incoming::Event(Event::Activity(ActivityLine::note(&line))));
         }));
         let panics = self.screen.clone();
         term::install_panic_hook();
         term::on_background_panic(Arc::new(move |message| {
-            let _ = panics.send(Incoming::Event(Event::Activity(message)));
+            let _ = panics.send(Incoming::Event(Event::Activity(ActivityLine::note(
+                &message,
+            ))));
         }));
 
         let task = tokio::spawn(run(self, agent, options));
@@ -416,6 +420,8 @@ struct Screen {
     feeder: Option<JoinHandle<()>>,
     /// What the sessions list was last asked for, so a change can reload it.
     sessions_query: Option<String>,
+    /// Tells what the agents did in words, with how long each run took.
+    narrator: Narrator,
 }
 
 /// How many recent sessions the list holds.
@@ -455,10 +461,12 @@ async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Resul
         since: options.since,
         feeder: None,
         sessions_query: None,
+        narrator: Narrator::default(),
     };
     if let Some(feed) = &feed {
         for seen in &feed.history {
-            screen.note(Event::Activity(activity_line(seen)));
+            let line = screen.narrator.line(seen);
+            screen.note(Event::Activity(line));
         }
     }
     screen.refresh().await;
@@ -503,7 +511,10 @@ impl Screen {
                 }
                 Some(message) = incoming.recv() => self.receive(message).await,
                 seen = next_seen(feed) => match seen {
-                    Some(seen) => self.note(Event::Activity(activity_line(&seen))),
+                    Some(seen) => {
+                        let line = self.narrator.line(&seen);
+                        self.note(Event::Activity(line));
+                    }
                     None => *feed = None,
                 },
                 _ = tick.tick() => {
@@ -566,10 +577,9 @@ impl Screen {
                 Effect::Decide { id, answer } => self.decide(&id, answer).await,
                 Effect::SetMode(None) => {
                     let now = self.agent.work_mode().await;
-                    self.note(Event::Info(format!(
-                        "work mode {} (one of {})",
-                        now,
-                        WorkMode::names()
+                    self.note(Event::Info(commands::mode_lines(&now.to_string()).join(
+                        "
+",
                     )));
                 }
                 Effect::SetMode(Some(asked)) => match WorkMode::parse(&asked) {
@@ -579,7 +589,7 @@ impl Screen {
                         self.note(Event::Info(format!("work mode {}", mode)));
                     }
                     None => self.note(Event::Error(format!(
-                        "mode {} (the modes are {})",
+                        "'{}' is not a work mode: the modes are {} (/mode explains them)",
                         asked,
                         WorkMode::names()
                     ))),
@@ -681,13 +691,49 @@ impl Screen {
                     });
                 }
                 Effect::Memory(query) => {
-                    let lines = Self::memory_lines(&self.agent, &query).await;
+                    let lines = memory_lines(&self.agent, &query).await;
                     self.note(Event::Report {
                         title: "memory".to_string(),
                         lines,
                     });
                 }
                 Effect::Mic => self.mic_check(),
+                Effect::UpdateCheck { ask } => {
+                    let to_screen = self.to_screen.clone();
+                    tokio::spawn(async move {
+                        match crate::update::lookup_lines().await {
+                            Ok((lines, found)) => {
+                                report(&to_screen, "update", lines);
+                                if ask && let Some(found) = found {
+                                    let _ = to_screen.send(Incoming::Event(Event::UpdateAvailable {
+                                        text: format!(
+                                            "Install JumaBek {} now? Your settings and skills are saved first. Restart afterwards.",
+                                            found.latest
+                                        ),
+                                        version: found.latest,
+                                    }));
+                                }
+                            }
+                            Err(why) => report(&to_screen, "update", vec![why]),
+                        }
+                    });
+                }
+                Effect::Update => {
+                    self.note(Event::Info(
+                        "updating... anything you type runs after it is done".to_string(),
+                    ));
+                    let to_screen = self.to_screen.clone();
+                    tokio::spawn(async move {
+                        let lines = match crate::update::lookup_lines().await {
+                            Ok((_, Some(found))) => crate::update::install_now(&found)
+                                .await
+                                .unwrap_or_else(|why| vec![why]),
+                            Ok((lines, None)) => lines,
+                            Err(why) => vec![why],
+                        };
+                        report(&to_screen, "update", lines);
+                    });
+                }
                 // The agent loop carries these out: it owns the files, and the
                 // hidden field for a secret is asked from there.
                 Effect::Core(line) => {
@@ -821,56 +867,6 @@ impl Screen {
 
     // ---------------------------------------------------------------- reports
 
-    /// Facts and past messages that mention the query. Reads only.
-    async fn memory_lines(agent: &Agent, query: &str) -> Vec<String> {
-        let needle = query.to_lowercase();
-        let mut lines = Vec::new();
-
-        match agent.memory().known_facts().await {
-            Ok(facts) => {
-                let found: Vec<_> = facts
-                    .into_iter()
-                    .filter(|f| {
-                        [&f.subject, &f.key, &f.value]
-                            .iter()
-                            .any(|part| part.to_lowercase().contains(&needle))
-                    })
-                    .collect();
-                lines.push(format!("facts matching \"{}\": {}", query, found.len()));
-                for fact in found.iter().take(20) {
-                    lines.push(format!(
-                        "  {} · {} = {}",
-                        fact.subject, fact.key, fact.value
-                    ));
-                }
-            }
-            Err(e) => lines.push(format!("facts could not be read: {}", e)),
-        }
-
-        lines.push(String::new());
-        match agent.memory().search(query, 10).await {
-            Ok(hits) => {
-                lines.push(format!(
-                    "earlier messages matching \"{}\": {}",
-                    query,
-                    hits.len()
-                ));
-                for hit in hits {
-                    let day: String = hit.created_at.chars().take(10).collect();
-                    lines.push(format!(
-                        "  #{} {} {}: {}",
-                        hit.session_id,
-                        day,
-                        hit.role,
-                        first_line(&hit.content)
-                    ));
-                }
-            }
-            Err(e) => lines.push(format!("past messages could not be searched: {}", e)),
-        }
-        lines
-    }
-
     /// The microphone level check, written into the report instead of over
     /// the screen. It needs the device, so it waits for voice to let go.
     fn mic_check(&mut self) {
@@ -890,7 +886,7 @@ impl Screen {
             let mut say = move |line: String| {
                 let _ = sender.send(Incoming::Event(Event::ReportLine(line)));
             };
-            if let Err(e) = crate::voice::mic::level_report(juma_tui::app::MIC_SECONDS, &mut say) {
+            if let Err(e) = crate::voice::mic::level_report(commands::MIC_SECONDS, &mut say) {
                 let _ = to_screen.send(Incoming::Event(Event::ReportLine(format!(
                     "the microphone check failed: {}",
                     e
@@ -948,16 +944,22 @@ impl Screen {
     async fn refresh(&mut self) {
         let glance = self.agent.glance().await;
         let usage = self.agent.memory().usage_since(&self.since).await.ok();
-        let snapshots = tokio::task::spawn_blocking(|| {
-            crate::supervisor::Supervisor::open()
-                .and_then(|s| s.list())
-                .ok()
-                .map(|all| all.len())
+        let (snapshots, choices) = tokio::task::spawn_blocking(|| {
+            let backups = super::hints::backups();
+            (
+                backups.as_ref().map(|all| all.len()),
+                (
+                    backups.unwrap_or_default(),
+                    super::hints::settings(),
+                    super::hints::secrets(),
+                ),
+            )
         })
         .await
-        .ok()
-        .flatten();
-        self.note(Event::Cockpit(panels(glance, usage, snapshots)));
+        .unwrap_or_default();
+        let mut shown = panels(glance, usage, snapshots);
+        (shown.backups, shown.settings, shown.secrets) = choices;
+        self.note(Event::Cockpit(shown));
     }
 
     async fn toggle_voice(&mut self) {
@@ -1064,15 +1066,6 @@ fn short(id: &str) -> String {
     id.chars().take(4).collect()
 }
 
-fn activity_line(seen: &Seen) -> String {
-    let who = match &seen.role {
-        Some(role) => format!("{} {}", short(&seen.event.agent_id), role),
-        None => short(&seen.event.agent_id),
-    };
-    let first = seen.event.text.lines().next().unwrap_or("").trim();
-    format!("{} · {} · {}", who, seen.event.kind.id(), first)
-}
-
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
@@ -1091,6 +1084,56 @@ fn feed_line(event: &crate::core::events::Event) -> FeedLine {
     }
 }
 
+/// Facts and past messages that mention the query. Reads only.
+pub async fn memory_lines(agent: &Agent, query: &str) -> Vec<String> {
+    let needle = query.to_lowercase();
+    let mut lines = Vec::new();
+
+    match agent.memory().known_facts().await {
+        Ok(facts) => {
+            let found: Vec<_> = facts
+                .into_iter()
+                .filter(|f| {
+                    [&f.subject, &f.key, &f.value]
+                        .iter()
+                        .any(|part| part.to_lowercase().contains(&needle))
+                })
+                .collect();
+            lines.push(format!("facts matching \"{}\": {}", query, found.len()));
+            for fact in found.iter().take(20) {
+                lines.push(format!(
+                    "  {} · {} = {}",
+                    fact.subject, fact.key, fact.value
+                ));
+            }
+        }
+        Err(e) => lines.push(format!("facts could not be read: {}", e)),
+    }
+
+    lines.push(String::new());
+    match agent.memory().search(query, 10).await {
+        Ok(hits) => {
+            lines.push(format!(
+                "earlier messages matching \"{}\": {}",
+                query,
+                hits.len()
+            ));
+            for hit in hits {
+                let day: String = hit.created_at.chars().take(10).collect();
+                lines.push(format!(
+                    "  #{} {} {}: {}",
+                    hit.session_id,
+                    day,
+                    hit.role,
+                    first_line(&hit.content)
+                ));
+            }
+        }
+        Err(e) => lines.push(format!("past messages could not be searched: {}", e)),
+    }
+    lines
+}
+
 /// A finished report for the screen, from a task that is not the screen's.
 fn report(to_screen: &UnboundedSender<Incoming>, title: &str, lines: Vec<String>) {
     let _ = to_screen.send(Incoming::Event(Event::Report {
@@ -1099,7 +1142,7 @@ fn report(to_screen: &UnboundedSender<Incoming>, title: &str, lines: Vec<String>
     }));
 }
 
-fn backup_lines() -> Vec<String> {
+pub fn backup_lines() -> Vec<String> {
     match crate::supervisor::Supervisor::open().and_then(|s| s.list()) {
         Ok(snapshots) if snapshots.is_empty() => vec!["no snapshots yet".to_string()],
         Ok(snapshots) => {
@@ -1194,6 +1237,9 @@ fn panels(glance: Glance, usage: Option<(u32, u32, u32)>, snapshots: Option<usiz
             cache_pct: None,
         }),
         work_mode: glance.work_mode.to_string(),
+        backups: vec![],
+        settings: vec![],
+        secrets: vec![],
     }
 }
 

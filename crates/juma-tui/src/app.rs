@@ -11,6 +11,8 @@ use ratatui::crossterm::event::{
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use crate::commands::{self, Candidate, Completion, Hints, Stage, Surface};
+
 /// Id of the one request the demo script asks.
 pub const DEMO_ID: &str = "demo";
 
@@ -63,6 +65,68 @@ pub enum View {
 pub struct Palette {
     pub query: String,
     pub sel: usize,
+}
+
+/// How a line of the activity log reads: its colour says whether it went well.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Plain,
+    Ok,
+    Failed,
+    Waiting,
+    Running,
+}
+
+/// One line of the activity log, in words a person reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActivityLine {
+    /// Local wall-clock time, `14:03:07`.
+    pub time: String,
+    /// Who did it: the agent's role, or empty for the program itself.
+    pub who: String,
+    /// The first letters of the agent's id, shown dim.
+    pub id: String,
+    /// What happened, in one line (a failure includes its reason).
+    pub text: String,
+    /// All of it, for when the line is selected. May be empty.
+    pub detail: String,
+    pub tone: Tone,
+}
+
+impl ActivityLine {
+    /// A line the program itself wrote just now.
+    pub fn note(text: &str) -> ActivityLine {
+        ActivityLine {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            text: text.to_string(),
+            ..ActivityLine::default()
+        }
+    }
+
+    /// `14:03:07 orchestrator: task failed (0.7 s) [5e25]`, for a plain terminal.
+    pub fn plain(&self) -> String {
+        let who = if self.who.is_empty() {
+            String::new()
+        } else {
+            format!("{}: ", self.who)
+        };
+        let id = if self.id.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.id)
+        };
+        format!("{} {}{}{}", self.time, who, self.text, id)
+    }
+
+    /// The whole of it: what the line says, and what is behind it.
+    pub fn full(&self) -> &str {
+        if self.detail.is_empty() {
+            &self.text
+        } else {
+            &self.detail
+        }
+    }
 }
 
 /// One agent, job or inbox run, as the agents view lists it.
@@ -165,6 +229,8 @@ pub struct Report {
 pub enum Sure {
     Stop(String),
     Restore(String),
+    /// Install this version of JumaBek.
+    Update(String),
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +287,10 @@ pub struct Cockpit {
     pub roles: Vec<RoleLine>,
     pub usage: Option<UsageView>,
     pub work_mode: String,
+    /// What the arguments of commands can be, for completion.
+    pub backups: Vec<Candidate>,
+    pub settings: Vec<Candidate>,
+    pub secrets: Vec<Candidate>,
 }
 
 /// What somebody is asking the person at the keyboard.
@@ -332,6 +402,13 @@ pub enum Effect {
     Backups,
     /// Only ever after the person said yes.
     Restore(String),
+    /// Look up the latest release and show what changed. With `ask`, offer to
+    /// install it.
+    UpdateCheck {
+        ask: bool,
+    },
+    /// Only ever after the person said yes.
+    Update,
     /// Look through what is remembered; reads, never writes.
     Memory(String),
     Mic,
@@ -353,7 +430,12 @@ pub enum Event {
     Info(String),
     Error(String),
     /// One line for the activity log.
-    Activity(String),
+    Activity(ActivityLine),
+    /// A newer release exists: ask whether to install it.
+    UpdateAvailable {
+        version: String,
+        text: String,
+    },
     Cockpit(Cockpit),
     /// Every request waiting on somebody, as the core has them right now.
     Outstanding(Vec<Request>),
@@ -450,8 +532,17 @@ pub struct App {
     /// A skill that has just appeared, and the tick its highlight ends.
     pub fresh: Option<(String, u32)>,
     pub toast: Option<(String, u32)>,
-    pub log: Vec<(u32, String)>,
+    pub log: Vec<ActivityLine>,
     pub log_total: usize,
+    /// The selected line of the activity view, counted back from the newest.
+    pub log_sel: usize,
+    /// Which suggestion is selected while a `/` command is typed.
+    sugg_sel: usize,
+    /// Esc closed the suggestions; typing anything brings them back.
+    sugg_off: bool,
+    /// Tab on a value: the line before it, the line it made, and which option
+    /// that was, so that Tab again moves to the next value.
+    tab_cycle: Option<(String, String, usize)>,
     pub palette: Option<Palette>,
     /// The root is working on a turn.
     pub busy: bool,
@@ -483,54 +574,6 @@ pub struct App {
     pub pane_max: Cell<usize>,
 }
 
-/// Commands the palette lists and /help explains. Only things that exist.
-pub const COMMANDS: [(&str, &str); 29] = [
-    ("tree", "skill tree, full screen (F2)"),
-    ("activity", "activity log, full screen (F3)"),
-    ("status", "mode, roles, tokens, layout (F4)"),
-    ("help", "keys and what is hidden here (F1)"),
-    ("agents", "who is working, and attach to one (F5)"),
-    ("attach", "watch one agent live; what you type goes to it"),
-    ("detach", "stop watching, back to the conversation"),
-    ("pause", "hold an agent at its next checkpoint"),
-    ("resume", "let a paused agent carry on"),
-    ("stop", "stop an agent and everything below it (asks first)"),
-    (
-        "sessions",
-        "earlier topics: search, read, resume, edit (F6)",
-    ),
-    (
-        "session",
-        "one topic: /session <id>, resume <id>, edit <id> <text>",
-    ),
-    ("memory", "search what is remembered (read only)"),
-    ("skills", "the skills that are installed"),
-    ("doctor", "check the environment: model, Docker, languages"),
-    ("backups", "snapshots of the install, newest first"),
-    ("restore", "go back to a snapshot (asks first, default no)"),
-    ("mic", "microphone level check"),
-    ("mode", "work mode: plan, auto, manual or watch"),
-    ("voice", "turn the microphone on or off"),
-    (
-        "secret",
-        "keys and tokens, typed hidden: set <name>, list, remove <name>",
-    ),
-    ("set", "change a setting: /set <path> <value>"),
-    (
-        "config",
-        "the settings that can be changed, and their values",
-    ),
-    ("allow", "say yes to a waiting request"),
-    ("deny", "say no to a waiting request"),
-    ("answer", "answer a question in words"),
-    ("waiting", "list what is waiting on you"),
-    ("interface", "leave the cockpit: cli or voice"),
-    ("quit", "leave JumaBek"),
-];
-
-/// How long the microphone check listens.
-pub const MIC_SECONDS: u64 = 6;
-
 impl App {
     pub fn new(version: impl Into<String>) -> App {
         App {
@@ -558,6 +601,10 @@ impl App {
             toast: None,
             log: vec![],
             log_total: 0,
+            log_sel: 0,
+            sugg_sel: 0,
+            sugg_off: false,
+            tab_cycle: None,
             palette: None,
             busy: false,
             interrupted: false,
@@ -610,6 +657,9 @@ impl App {
                 cache_pct: Some(62),
             }),
             work_mode: "manual".into(),
+            backups: vec![],
+            settings: vec![],
+            secrets: vec![],
         });
         app
     }
@@ -726,7 +776,10 @@ impl App {
                 self.aside(&text, true);
                 self.msgs.push(Msg::Error(text));
             }
-            Event::Activity(line) => self.log_line(&line),
+            Event::Activity(line) => self.push_log(line),
+            Event::UpdateAvailable { version, text } => {
+                self.ask(Sure::Update(version), text);
+            }
             Event::Cockpit(data) => self.set_cockpit(data),
             Event::Outstanding(list) => self.set_outstanding(list),
             Event::Ask(mut request) => {
@@ -884,12 +937,19 @@ impl App {
             self.confirm = None;
             self.modal_pick = None;
             self.answer_text.clear();
-            self.log_line(&format!("{who} is waiting for you: {what}"));
+            self.push_log(ActivityLine {
+                tone: Tone::Waiting,
+                ..ActivityLine::note(&format!("{who} is waiting for you: {what}"))
+            });
         }
     }
 
     fn log_line(&mut self, s: &str) {
-        self.log.push((self.t, s.to_string()));
+        self.push_log(ActivityLine::note(s));
+    }
+
+    fn push_log(&mut self, line: ActivityLine) {
+        self.log.push(line);
         self.log_total += 1;
         if self.log.len() > LOG_KEEP {
             self.log.remove(0);
@@ -916,6 +976,9 @@ impl App {
         if self.waiting()
             && let Some(done) = self.modal_key(k.code, ctrl)
         {
+            return done;
+        }
+        if let Some(done) = self.suggestion_key(k.code) {
             return done;
         }
         match k.code {
@@ -959,7 +1022,8 @@ impl App {
             }
             KeyCode::Enter => return self.submit(),
             KeyCode::Up | KeyCode::Down
-                if self.typing.is_empty() && matches!(self.view, View::Agents | View::Sessions) =>
+                if self.typing.is_empty()
+                    && matches!(self.view, View::Agents | View::Sessions | View::Activity) =>
             {
                 self.move_selection(k.code == KeyCode::Down);
             }
@@ -974,20 +1038,26 @@ impl App {
             KeyCode::Char('u') if ctrl => {
                 self.typing.clear();
                 self.cursor = 0;
+                self.touched();
             }
-            KeyCode::Char('w') if ctrl => self.delete_word(),
+            KeyCode::Char('w') if ctrl => {
+                self.delete_word();
+                self.touched();
+            }
             KeyCode::Backspace => {
                 if self.cursor > 0 {
                     let at = self.byte_at(self.cursor - 1);
                     self.typing.remove(at);
                     self.cursor -= 1;
                 }
+                self.touched();
             }
             KeyCode::Delete => {
                 if self.cursor < self.typing.chars().count() {
                     let at = self.byte_at(self.cursor);
                     self.typing.remove(at);
                 }
+                self.touched();
             }
             // Any printable key is text, whatever it would mean elsewhere:
             // `?` and `q` included.
@@ -995,7 +1065,7 @@ impl App {
                 let at = self.byte_at(self.cursor);
                 self.typing.insert(at, c);
                 self.cursor += 1;
-                self.hist_at = None;
+                self.touched();
             }
             _ => {}
         }
@@ -1031,6 +1101,7 @@ impl App {
             self.typing.insert(at, c);
             self.cursor += 1;
         }
+        self.touched();
     }
 
     fn byte_at(&self, chars: usize) -> usize {
@@ -1182,10 +1253,23 @@ impl App {
         {
             return Ok(row);
         }
-        Err("which agent? attach to one, pick it in /agents, or give its id".into())
+        Err(
+            "which agent? attach to one, pick it in /agents, or give its id (/agents lists them)"
+                .into(),
+        )
     }
 
     fn move_selection(&mut self, down: bool) {
+        if self.view == View::Activity {
+            // Up is further back in time: the selection counts from the newest.
+            let last = self.log.len().saturating_sub(1);
+            self.log_sel = if down {
+                self.log_sel.saturating_sub(1)
+            } else {
+                (self.log_sel + 1).min(last)
+            };
+            return;
+        }
         let (sel, len) = match self.view {
             View::Agents => (&mut self.agent_sel, self.agents.len()),
             _ => (&mut self.sessions.sel, self.sessions.rows.len()),
@@ -1326,6 +1410,10 @@ impl App {
             Sure::Restore(id) => {
                 self.toast = Some((format!("restoring {id}"), self.t + 24));
                 vec![Effect::Restore(id)]
+            }
+            Sure::Update(version) => {
+                self.toast = Some((format!("updating to {version}"), self.t + 24));
+                vec![Effect::Update]
             }
         }
     }
@@ -1596,31 +1684,48 @@ impl App {
             return self.plain(line);
         };
         let mut words = rest.split_whitespace();
-        let name = words.next().unwrap_or("").to_lowercase();
+        let typed = words.next().unwrap_or("").to_lowercase();
         let arg: Vec<&str> = words.collect();
-        match name.as_str() {
+        // Nothing that starts with a slash is ever taken for a task: a word that
+        // is no command is answered here, with the nearest one that is.
+        let Some(cmd) = commands::find(&typed) else {
+            return self.refuse(commands::unknown(&typed, Surface::Cockpit));
+        };
+        if !cmd.scope.covers(Surface::Cockpit) {
+            return self.refuse(commands::elsewhere(cmd, Surface::Cockpit));
+        }
+        match cmd.name {
             "tree" => self.show(View::Tree),
             "activity" => self.show(View::Activity),
             "status" => self.show(View::Status),
-            "help" => self.show(View::Help),
+            "help" => match arg.first() {
+                None => self.show(View::Help),
+                Some(word) => {
+                    self.report = Some(Report {
+                        title: format!("help {word}"),
+                        lines: commands::detail(word, Surface::Cockpit),
+                    });
+                    self.set_view(View::Report);
+                }
+            },
             "agents" => self.show(View::Agents),
             "attach" => {
                 return match arg.first() {
                     Some(id) => self.attach(id),
-                    None => self.refuse("attach needs an agent id: /agents lists them".into()),
+                    None => self.refuse(commands::usage_error(cmd)),
                 };
             }
             "detach" => return self.detach(),
             "pause" => return self.steer(Steer::Pause, arg.first().copied()),
             "resume" => return self.steer(Steer::Resume, arg.first().copied()),
             "stop" => return self.steer(Steer::Stop, arg.first().copied()),
-            "sessions" | "topics" => {
+            "sessions" => {
                 self.show(View::Sessions);
                 self.sessions.query.clear();
                 self.sessions.detail = None;
                 return vec![Effect::Sessions(None)];
             }
-            "session" => return self.session_command(&arg),
+            "session" => return self.session_command(cmd, &arg),
             "skills" => self.skills_report(),
             "doctor" => {
                 self.open_report("doctor", "running the checks, this takes a moment...");
@@ -1631,22 +1736,34 @@ impl App {
                     self.open_report("backups", "reading the snapshots...");
                     return vec![Effect::Backups];
                 }
-                ["restore", rest @ ..] => return self.restore_command(rest),
+                ["restore", rest @ ..] => return self.restore_command(cmd, rest),
                 _ => return self.refuse("/backups lists them; /restore <id> goes back".into()),
             },
-            "restore" => return self.restore_command(&arg),
+            "restore" => return self.restore_command(cmd, &arg),
             "memory" => {
                 let query = arg.join(" ");
                 if query.is_empty() {
-                    return self.refuse("/memory needs something to look for".into());
+                    return self.refuse(commands::usage_error(cmd));
                 }
                 self.open_report("memory", "searching...");
                 return vec![Effect::Memory(query)];
             }
+            "update" => {
+                let ask = match arg.as_slice() {
+                    [] => true,
+                    ["check"] => false,
+                    _ => return self.refuse(commands::usage_error(cmd)),
+                };
+                self.open_report("update", "looking up the latest release...");
+                return vec![Effect::UpdateCheck { ask }];
+            }
             "mic" => {
                 self.open_report(
                     "mic",
-                    &format!("listening for {MIC_SECONDS} seconds: say something"),
+                    &format!(
+                        "listening for {} seconds: say something",
+                        commands::MIC_SECONDS
+                    ),
                 );
                 return vec![Effect::Mic];
             }
@@ -1662,22 +1779,23 @@ impl App {
                 );
             }
             "secret" | "set" | "config" => {
-                if name == "set" && arg.len() < 2 {
-                    return self
-                        .refuse("/set needs a path and a value: /set <path> <value>".into());
+                if cmd.name == "set" && arg.len() < 2 {
+                    return self.refuse(commands::usage_error(cmd));
                 }
                 self.msgs.push(Msg::User(line.to_string()));
                 return vec![Effect::Core(line.to_string())];
             }
+            // Carried out by the program that owns the interfaces.
+            "interface" | "cli" => return vec![Effect::Core(line.to_string())],
             "allow" => return self.decide_command(true, &arg),
-            "deny" | "refuse" => return self.decide_command(false, &arg),
+            "deny" => return self.decide_command(false, &arg),
             "answer" => return self.answer_command(&arg),
-            "waiting" | "asks" => self.list_waiting(),
-            "quit" | "exit" | "q" => {
+            "waiting" => self.list_waiting(),
+            "quit" => {
                 self.quit = true;
                 return vec![Effect::Quit];
             }
-            _ => return self.send(line),
+            _ => return self.refuse(commands::unknown(&typed, Surface::Cockpit)),
         }
         vec![]
     }
@@ -1699,7 +1817,7 @@ impl App {
         self.send(line)
     }
 
-    fn session_command(&mut self, arg: &[&str]) -> Vec<Effect> {
+    fn session_command(&mut self, cmd: &commands::Command, arg: &[&str]) -> Vec<Effect> {
         let number = |text: &str| text.trim_start_matches('#').parse::<i64>().ok();
         match arg {
             ["edit", id, text @ ..] if number(id).is_some() && !text.is_empty() => {
@@ -1714,14 +1832,11 @@ impl App {
             }
             ["resume", id] if number(id).is_some() => self.resume_session(number(id)),
             [id] if number(id).is_some() => self.show_session(number(id).unwrap_or_default()),
-            _ => self.refuse(
-                "/session <id> reads one; /session resume <id>; /session edit <id> <new summary>"
-                    .into(),
-            ),
+            _ => self.refuse(commands::usage_error(cmd)),
         }
     }
 
-    fn restore_command(&mut self, arg: &[&str]) -> Vec<Effect> {
+    fn restore_command(&mut self, cmd: &commands::Command, arg: &[&str]) -> Vec<Effect> {
         match arg.first() {
             Some(id) => {
                 self.ask(
@@ -1733,7 +1848,7 @@ impl App {
                 );
                 vec![]
             }
-            None => self.refuse("restore needs a snapshot id: /backups lists them".into()),
+            None => self.refuse(commands::usage_error(cmd)),
         }
     }
 
@@ -1864,36 +1979,166 @@ impl App {
     pub fn run_palette(&mut self) -> Vec<Effect> {
         let items = self.filtered();
         let sel = self.palette.as_ref().map(|p| p.sel).unwrap_or(0);
-        let name = items
+        let picked = items
             .get(sel.min(items.len().saturating_sub(1)))
-            .map(|x| x.0);
+            .map(|c| (c.value.clone(), c.args.contains('<')));
         self.palette = None;
-        match name {
+        match picked {
             // These need something typed after them: leave the cursor ready.
-            Some(
-                n @ ("mode" | "allow" | "deny" | "answer" | "interface" | "attach" | "session"
-                | "memory" | "restore" | "secret" | "set"),
-            ) => {
-                self.typing = format!("/{n} ");
+            Some((name, true)) => {
+                self.typing = format!("/{name} ");
                 self.cursor = self.typing.chars().count();
+                self.touched();
                 vec![]
             }
-            Some(n) => self.command(&format!("/{n}")),
+            Some((name, false)) => self.command(&format!("/{name}")),
             None => vec![],
         }
     }
 
-    pub fn filtered(&self) -> Vec<(&'static str, &'static str)> {
-        let q = self
+    /// The commands the palette lists for what is typed in it.
+    pub fn filtered(&self) -> Vec<Candidate> {
+        let word: String = self
             .palette
             .as_ref()
-            .map(|p| p.query.to_lowercase())
+            .map(|p| p.query.chars().filter(|c| !c.is_whitespace()).collect())
             .unwrap_or_default();
-        COMMANDS
+        commands::complete(&format!("/{word}"), &Hints::default(), Surface::Cockpit)
+            .map(|c| c.options)
+            .unwrap_or_default()
+    }
+
+    // ----------------------------------------------------------- suggestions
+
+    /// What the arguments of commands can be, from what the cockpit knows.
+    fn hints(&self) -> Hints {
+        let agents = self
+            .agents
             .iter()
-            .copied()
-            .filter(|(n, _)| n.contains(q.as_str()))
-            .collect()
+            .map(|r| {
+                let note = if r.role.is_empty() {
+                    format!("{} · {}", r.kind, r.status())
+                } else {
+                    format!("{} · {}", r.role, r.status())
+                };
+                Candidate::new(r.short(), note)
+            })
+            .collect();
+        let sessions = self
+            .sessions
+            .rows
+            .iter()
+            .map(|r| {
+                let day: String = r.started.chars().take(10).collect();
+                Candidate::new(r.id.to_string(), format!("{} · {day}", r.title))
+            })
+            .collect();
+        let waiting = self
+            .requests
+            .iter()
+            .map(|r| Candidate::new(r.id.clone(), r.summary()))
+            .collect();
+        Hints {
+            agents,
+            sessions,
+            backups: self.data.backups.clone(),
+            waiting,
+            skills: self
+                .data
+                .skills
+                .iter()
+                .map(|s| Candidate::new(s.clone(), ""))
+                .collect(),
+            settings: self.data.settings.clone(),
+            secrets: self.data.secrets.clone(),
+        }
+    }
+
+    /// The commands (or values) that fit what is typed, while a `/` line is
+    /// being typed and nothing else holds the keyboard.
+    pub fn suggestions(&self) -> Option<Completion> {
+        if self.sugg_off
+            || self.waiting()
+            || self.palette.is_some()
+            || self.confirm.is_some()
+            || self.hist_at.is_some()
+            || self.sessions.editing.is_some()
+            || !self.typing.starts_with('/')
+            || self.cursor != self.typing.chars().count()
+        {
+            return None;
+        }
+        commands::complete(&self.typing, &self.hints(), Surface::Cockpit)
+            .filter(|c| !c.options.is_empty())
+    }
+
+    /// The selected row of the suggestions, for a list of `len` rows.
+    pub fn suggestion_at(&self, len: usize) -> usize {
+        self.sugg_sel.min(len.saturating_sub(1))
+    }
+
+    /// The dim text after the cursor: what the command still wants.
+    pub fn hint(&self) -> Option<String> {
+        if self.waiting() || self.cursor != self.typing.chars().count() {
+            return None;
+        }
+        commands::hint(&self.typing, Surface::Cockpit)
+    }
+
+    /// Anything typed brings the suggestions back at their first row.
+    fn touched(&mut self) {
+        self.sugg_sel = 0;
+        self.sugg_off = false;
+        self.tab_cycle = None;
+        self.hist_at = None;
+    }
+
+    /// Keys while suggestions are shown. `None` leaves the key to the usual.
+    fn suggestion_key(&mut self, code: KeyCode) -> Option<Vec<Effect>> {
+        if code == KeyCode::Tab
+            && let Some((base, made, at)) = self.tab_cycle.clone()
+            && made == self.typing
+            && let Some(again) = commands::complete(&base, &self.hints(), Surface::Cockpit)
+        {
+            let next = (at + 1) % again.options.len().max(1);
+            if let Some(line) = again.apply(&base, next) {
+                self.cursor = line.chars().count();
+                self.tab_cycle = Some((base, line.clone(), next));
+                self.typing = line;
+                return Some(vec![]);
+            }
+        }
+        let shown = self.suggestions()?;
+        let at = self.suggestion_at(shown.options.len());
+        let last = shown.options.len() - 1;
+        match code {
+            KeyCode::Down => self.sugg_sel = (at + 1).min(last),
+            KeyCode::Up => self.sugg_sel = at.saturating_sub(1),
+            KeyCode::BackTab => self.sugg_sel = at.saturating_sub(1),
+            KeyCode::Tab => {
+                let before = self.typing.clone();
+                self.accept(&shown, at);
+                if shown.stage == Stage::Argument && shown.options.len() > 1 {
+                    self.tab_cycle = Some((before, self.typing.clone(), at));
+                }
+            }
+            KeyCode::Enter
+                if shown.stage == Stage::Command && shown.completes_on_enter(&self.typing, at) =>
+            {
+                self.accept(&shown, at)
+            }
+            KeyCode::Esc => self.sugg_off = true,
+            _ => return None,
+        }
+        Some(vec![])
+    }
+
+    fn accept(&mut self, shown: &Completion, at: usize) {
+        if let Some(line) = shown.apply(&self.typing, at) {
+            self.typing = line;
+            self.cursor = self.typing.chars().count();
+            self.touched();
+        }
     }
 
     // ------------------------------------------------------------------ demo

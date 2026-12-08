@@ -9,6 +9,7 @@ mod memory;
 mod skill_layer;
 mod supervisor;
 mod token_counter;
+mod update;
 mod voice;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use error::{JumabekError, JumabekResult};
 use interfaces::UserInterface;
 use interfaces::cli::Cli;
 use interfaces::tui;
+use juma_tui::commands::{self, Surface};
 use memory::Memory;
 use skill_layer::{SkillRegistry, loader};
 use supervisor::Supervisor;
@@ -69,8 +71,24 @@ enum Command {
     },
     /// `/config`: what can be changed, and what it is now.
     ShowConfig,
+    /// `/help` and `/help <command>`.
+    Help(Option<String>),
+    Skills,
+    Doctor,
+    Backups,
+    /// `/restore <backup>`: after a yes.
+    Restore(String),
+    /// `/memory <words>`: look through what is remembered.
+    Memory(String),
+    Mic,
+    /// `/update`, or `/update check` to only look.
+    Update {
+        check: bool,
+    },
     Quit,
-    Unknown(String),
+    /// Not run: the text is what to answer with. A word that is no command, a
+    /// command of the other interface, or one used without what it needs.
+    Refused(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +262,17 @@ async fn main() -> JumabekResult<()> {
         .await?;
     }
 
+    // One quiet lookup a day, beside everything else; it says something only
+    // when there is a newer release.
+    if is_terminal {
+        let notice = Arc::clone(&notifier);
+        tokio::spawn(async move {
+            if let Some(line) = update::startup_notice_now().await {
+                notice.notify(line);
+            }
+        });
+    }
+
     let mut attached: Option<(String, tokio::task::JoinHandle<()>)> = None;
 
     let mut listening: Option<Arc<core::inbox::Inbox>> = None;
@@ -312,7 +341,14 @@ async fn main() -> JumabekResult<()> {
         )
     });
 
-    while let Some(input) = ui.read_request().await? {
+    loop {
+        // The values Tab can complete are read fresh before each prompt.
+        if mode == Mode::Cli {
+            ui.offer_hints(interfaces::hints::gather(&agent).await);
+        }
+        let Some(input) = ui.read_request().await? else {
+            break;
+        };
         match parse_command(&input) {
             Command::Quit => break,
 
@@ -343,13 +379,118 @@ async fn main() -> JumabekResult<()> {
             },
 
             Command::Work(None) => {
-                ui.show_status(&format!(
-                    "work mode {} (one of {})",
-                    agent.work_mode().await,
-                    core::work_mode::WorkMode::names()
-                ))
-                .await?;
+                let now = agent.work_mode().await.to_string();
+                ui.show_response(&fenced(&commands::mode_lines(&now)))
+                    .await?;
             }
+
+            Command::Help(about) => {
+                let lines = match about {
+                    None => commands::overview(Surface::Console),
+                    Some(word) => commands::detail(&word, Surface::Console),
+                };
+                ui.show_response(&fenced(&lines)).await?;
+            }
+
+            Command::Skills => {
+                let skills = agent.glance().await.skills;
+                if skills.is_empty() {
+                    ui.show_status("no skills installed").await?;
+                }
+                for name in &skills {
+                    ui.show_status(name).await?;
+                }
+                if !skills.is_empty() {
+                    ui.show_status(&format!("{} installed", skills.len()))
+                        .await?;
+                }
+            }
+
+            Command::Doctor => match doctor::run().await {
+                Ok(checks) => {
+                    for line in doctor::lines(&checks) {
+                        ui.show_status(&line).await?;
+                    }
+                }
+                Err(e) => {
+                    ui.show_error(&format!("the checks could not run: {}", e))
+                        .await?
+                }
+            },
+
+            Command::Backups => {
+                for line in interfaces::tui::backup_lines() {
+                    ui.show_status(&line).await?;
+                }
+            }
+
+            Command::Restore(id) => {
+                let go = ui
+                    .ask_permission(
+                        &format!("go back to snapshot {}", id),
+                        "What is installed now is replaced; the present state is saved first, \
+                         so a restore can be undone.",
+                        "medium",
+                    )
+                    .await?;
+                if go {
+                    match agent.restore_snapshot(&id).await {
+                        Ok(lines) => {
+                            for line in lines {
+                                ui.show_status(&line).await?;
+                            }
+                        }
+                        Err(why) => ui.show_error(&why).await?,
+                    }
+                }
+            }
+
+            Command::Memory(query) => {
+                let lines = interfaces::tui::memory_lines(&agent, &query).await;
+                ui.show_response(&fenced(&lines)).await?;
+            }
+
+            Command::Mic => {
+                let level =
+                    tokio::task::spawn_blocking(|| voice::mic::level_check(commands::MIC_SECONDS))
+                        .await;
+                match level {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => ui.show_error(&e.to_string()).await?,
+                    Err(e) => ui.show_error(&e.to_string()).await?,
+                }
+            }
+
+            Command::Update { check } => match update::lookup_lines().await {
+                Err(why) => ui.show_error(&why).await?,
+                Ok((lines, found)) => {
+                    for line in lines {
+                        ui.show_status(&line).await?;
+                    }
+                    if let Some(found) = found {
+                        if check {
+                            ui.show_status("/update installs it").await?;
+                        } else if ui
+                            .ask_permission(
+                                &format!("update JumaBek to {}", found.latest),
+                                "Your settings and skills are saved first. Restart JumaBek \
+                                 afterwards to use the new version.",
+                                "low",
+                            )
+                            .await?
+                        {
+                            match update::install_now(&found).await {
+                                Ok(lines) => {
+                                    for line in lines {
+                                        ui.show_status(&line).await?;
+                                    }
+                                }
+                                Err(why) => ui.show_error(&why).await?,
+                            }
+                        }
+                    }
+                }
+            },
 
             Command::Work(Some(next)) => {
                 agent.set_work_mode(next).await;
@@ -442,8 +583,9 @@ async fn main() -> JumabekResult<()> {
                     if let Some((_, old)) = attached.take() {
                         old.abort();
                     }
+                    let mut narrator = core::narrate::Narrator::default();
                     for seen in &everybody.history {
-                        ui.show_status(&seen_line(seen)).await?;
+                        ui.show_status(&narrator.line(seen).plain()).await?;
                     }
                     ui.show_status("watching every agent · /detach to stop")
                         .await?;
@@ -451,7 +593,7 @@ async fn main() -> JumabekResult<()> {
                     let printer = Arc::clone(&notifier) as Arc<dyn Notifier>;
                     let watcher = tokio::spawn(async move {
                         while let Some(seen) = everybody.next().await {
-                            printer.notify(format!("  {}", seen_line(&seen)));
+                            printer.notify(format!("  {}", narrator.line(&seen).plain()));
                         }
                     });
                     attached = Some(("*".to_string(), watcher));
@@ -603,17 +745,7 @@ async fn main() -> JumabekResult<()> {
                 }
             }
 
-            Command::Unknown(name) => {
-                ui.show_error(&format!(
-                    "unknown command '{}'. try /mode plan|auto|manual|watch, /interface <cli|voice>, /cli, /voice, \
-                     /allow <id>, /deny <id>, /waiting, /agents, /attach <id>, /detach, \
-                     /stop <id>, /pause <id>, /resume <id>, /sessions, /session <id>, \
-                     /session edit <id> <text>, /secret set|list|remove <name>, /set <path> <value>, \
-                     /config, /quit",
-                    name
-                ))
-                .await?;
-            }
+            Command::Refused(said) => ui.show_error(&said).await?,
 
             Command::Task(_) if attached.as_ref().is_some_and(|(id, _)| id == "*") => {
                 ui.show_error("watching everybody: /attach <id> to talk to one agent")
@@ -987,6 +1119,14 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             doctor::print(&checks);
         }
 
+        Manage::Update {
+            check,
+            yes,
+            rollback,
+        } => update::console(*check, *yes, *rollback)
+            .await
+            .map_err(JumabekError::ConfigError)?,
+
         Manage::Where => {
             let Some(home) = configs::jumabek_dir() else {
                 return Err(JumabekError::ConfigError(
@@ -1099,13 +1239,9 @@ fn secret_command(action: &SecretAction) -> JumabekResult<()> {
     Ok(())
 }
 
-fn seen_line(seen: &core::agent::Seen) -> String {
-    format!(
-        "{} {} · {}",
-        &seen.event.agent_id[..seen.event.agent_id.len().min(8)],
-        seen.role.as_deref().unwrap_or(seen.kind.id()),
-        seen.event.line()
-    )
+/// Lines that must come out as they are, whatever markdown would make of them.
+fn fenced(lines: &[String]) -> String {
+    format!("```\n{}\n```", lines.join("\n"))
 }
 
 fn parse_command(input: &str) -> Command {
@@ -1116,17 +1252,27 @@ fn parse_command(input: &str) -> Command {
     };
 
     let mut parts = rest.split_whitespace();
-    let name = parts.next().unwrap_or("").to_lowercase();
+    let typed = parts.next().unwrap_or("").to_lowercase();
     let argument = parts.next().unwrap_or("");
 
-    match name.as_str() {
-        "quit" | "exit" | "q" => Command::Quit,
+    // Nothing that starts with a slash is ever taken for a task: a word that is
+    // no command is answered with the nearest one that is.
+    let Some(cmd) = commands::find(&typed) else {
+        return Command::Refused(commands::unknown(&typed, Surface::Console));
+    };
+    if !cmd.scope.covers(Surface::Console) {
+        return Command::Refused(commands::elsewhere(cmd, Surface::Console));
+    }
+    let usage = || Command::Refused(commands::usage_error(cmd));
+
+    match cmd.name {
+        "quit" => Command::Quit,
         "allow" | "deny" | "answer" if argument.is_empty() => Command::Waiting,
         "allow" => Command::Decide {
             id: argument.to_string(),
             reply: core::asking::Reply::Allowed(true),
         },
-        "deny" | "refuse" => Command::Decide {
+        "deny" => Command::Decide {
             id: argument.to_string(),
             reply: core::asking::Reply::Allowed(false),
         },
@@ -1138,7 +1284,7 @@ fn parse_command(input: &str) -> Command {
                 .join(" ");
 
             if said.is_empty() {
-                Command::Unknown("answer needs the answer after the id".to_string())
+                usage()
             } else {
                 Command::Decide {
                     id: argument.to_string(),
@@ -1146,22 +1292,26 @@ fn parse_command(input: &str) -> Command {
                 }
             }
         }
-        "waiting" | "asks" => Command::Waiting,
+        "waiting" => Command::Waiting,
         "secret" => {
             // Nothing typed after the name is ever repeated back: a value put on
             // the command line by mistake must not be echoed in an error.
             let words: Vec<&str> = rest.split_whitespace().skip(1).collect();
             match words.as_slice() {
                 ["set", target] => Command::SecretSet(target.to_string()),
-                ["set"] => Command::Unknown("secret set needs a name: llm, voice, or skills.<skill>.<key>".to_string()),
-                ["set", ..] => Command::Unknown(
+                ["set"] => Command::Refused(
+                    "secret set needs a name: llm, voice, or skills.<skill>.<key> (/secret list \
+                     shows them)"
+                        .to_string(),
+                ),
+                ["set", ..] => Command::Refused(
                     "never type a secret on the command line: /secret set <name> asks for it hidden"
                         .to_string(),
                 ),
                 [] | ["list"] => Command::SecretList,
                 ["remove", target] => Command::SecretRemove(target.to_string()),
                 ["answer", id] => Command::SecretAnswer(id.to_string()),
-                _ => Command::Unknown("secret takes set <name>, list, remove <name>".to_string()),
+                _ => usage(),
             }
         }
         "config" => Command::ShowConfig,
@@ -1173,23 +1323,21 @@ fn parse_command(input: &str) -> Command {
                 .collect::<Vec<_>>()
                 .join(" ");
             if path.is_empty() || value.is_empty() {
-                Command::Unknown("set needs a path and a value: /set <path> <value>".to_string())
+                usage()
             } else {
                 Command::SetSetting { path, value }
             }
         }
         "agents" => Command::Agents,
-        "attach" if argument.is_empty() => Command::Unknown("attach needs an agent id".to_string()),
+        "attach" if argument.is_empty() => usage(),
         "attach" => Command::Attach(argument.to_string()),
         "detach" => Command::Detach,
         "watch" => Command::Watch,
-        "stop" | "pause" | "resume" if argument.is_empty() => {
-            Command::Unknown(format!("{} needs an agent id", name))
-        }
+        "stop" | "pause" | "resume" if argument.is_empty() => usage(),
         "stop" => Command::Steer(Steering::Stop, argument.to_string()),
         "pause" => Command::Steer(Steering::Pause, argument.to_string()),
         "resume" => Command::Steer(Steering::Resume, argument.to_string()),
-        "sessions" | "topics" => Command::Sessions,
+        "sessions" => Command::Sessions,
         "session" if argument == "edit" => {
             let mut words = rest.split_whitespace().skip(2);
             let id = words
@@ -1199,31 +1347,56 @@ fn parse_command(input: &str) -> Command {
 
             match id {
                 Some(id) if !text.is_empty() => Command::SessionEdit(id, text),
-                _ => Command::Unknown("session edit needs an id and the new summary".to_string()),
+                _ => usage(),
             }
         }
         "session" => match argument.trim_start_matches('#').parse() {
             Ok(id) => Command::Session(id),
-            Err(_) => Command::Unknown("session needs a number: /sessions lists them".to_string()),
+            Err(_) => usage(),
         },
         "mode" if argument.is_empty() => Command::Work(None),
         "mode" => match core::work_mode::WorkMode::parse(argument) {
             Some(mode) => Command::Work(Some(mode)),
-            None => Command::Unknown(format!(
-                "mode {} (the modes are {})",
+            None => Command::Refused(format!(
+                "'{}' is not a work mode: the modes are {} (/mode explains them)",
                 argument,
                 core::work_mode::WorkMode::names()
             )),
         },
         "interface" => match Mode::parse(argument) {
             Some(mode) => Command::Switch(mode),
-            None => Command::Unknown(format!("interface {}", argument)),
+            None => usage(),
         },
-        "cli" | "voice" => match Mode::parse(&name) {
+        "cli" | "voice" => match Mode::parse(cmd.name) {
             Some(mode) => Command::Switch(mode),
-            None => Command::Unknown(name),
+            None => usage(),
         },
-        other => Command::Unknown(other.to_string()),
+        "help" if argument.is_empty() => Command::Help(None),
+        "help" => Command::Help(Some(argument.to_string())),
+        "skills" => Command::Skills,
+        "doctor" => Command::Doctor,
+        "backups" => Command::Backups,
+        "restore" if argument.is_empty() => usage(),
+        "restore" => Command::Restore(argument.to_string()),
+        "memory" => {
+            let query = rest
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if query.is_empty() {
+                usage()
+            } else {
+                Command::Memory(query)
+            }
+        }
+        "mic" => Command::Mic,
+        "update" => match argument {
+            "" => Command::Update { check: false },
+            "check" => Command::Update { check: true },
+            _ => usage(),
+        },
+        _ => Command::Refused(commands::unknown(&typed, Surface::Console)),
     }
 }
 
@@ -1324,7 +1497,7 @@ mod tests {
 
     #[test]
     fn slash_mode_no_longer_means_the_interface() {
-        assert!(matches!(parse_command("/mode voice"), Command::Unknown(_)));
+        assert!(matches!(parse_command("/mode voice"), Command::Refused(_)));
     }
 
     #[test]
@@ -1351,8 +1524,8 @@ mod tests {
 
     #[test]
     fn steering_an_agent_without_saying_which_is_reported_not_guessed() {
-        assert!(matches!(parse_command("/stop"), Command::Unknown(_)));
-        assert!(matches!(parse_command("/attach"), Command::Unknown(_)));
+        assert!(matches!(parse_command("/stop"), Command::Refused(_)));
+        assert!(matches!(parse_command("/attach"), Command::Refused(_)));
     }
 
     #[test]
@@ -1367,14 +1540,14 @@ mod tests {
 
     #[test]
     fn a_session_command_without_what_it_needs_is_refused() {
-        assert!(matches!(parse_command("/session"), Command::Unknown(_)));
+        assert!(matches!(parse_command("/session"), Command::Refused(_)));
         assert!(matches!(
             parse_command("/session edit 7"),
-            Command::Unknown(_)
+            Command::Refused(_)
         ));
         assert!(matches!(
             parse_command("/session edit"),
-            Command::Unknown(_)
+            Command::Refused(_)
         ));
     }
 
@@ -1386,15 +1559,96 @@ mod tests {
 
     #[test]
     fn unknown_slash_commands_are_reported() {
-        assert!(matches!(parse_command("/telepathy"), Command::Unknown(_)));
+        assert!(matches!(parse_command("/telepathy"), Command::Refused(_)));
         assert!(matches!(
             parse_command("/mode telepathy"),
-            Command::Unknown(_)
+            Command::Refused(_)
         ));
         assert!(matches!(
             parse_command("/interface telepathy"),
-            Command::Unknown(_)
+            Command::Refused(_)
         ));
+    }
+
+    #[test]
+    fn an_unknown_command_is_not_sent_to_the_agent_and_suggests_the_closest() {
+        match parse_command("/atach ab12") {
+            Command::Refused(said) => {
+                assert!(said.contains("unknown command /atach"), "{said}");
+                assert!(said.contains("did you mean /attach"), "{said}");
+                assert!(said.contains("/help lists all"), "{said}");
+            }
+            _ => panic!("a word that is no command was run"),
+        }
+    }
+
+    #[test]
+    fn a_command_missing_its_argument_shows_its_usage_and_where_to_find_the_value() {
+        for (line, usage, lists) in [
+            ("/attach", "/attach <agent>", "/agents lists them"),
+            ("/restore", "/restore <backup>", "/backups lists them"),
+            ("/set", "/set <path> <value>", "/config lists the paths"),
+            ("/memory", "/memory <words>", "something to look for"),
+        ] {
+            match parse_command(line) {
+                Command::Refused(said) => {
+                    assert!(said.contains(usage), "{said}");
+                    assert!(said.contains(lists), "{said}");
+                }
+                _ => panic!("{line} was run without its argument"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cockpit_screen_asked_for_in_the_terminal_says_where_it_lives() {
+        for line in ["/tree", "/activity", "/status"] {
+            match parse_command(line) {
+                Command::Refused(said) => assert!(said.contains("cockpit"), "{said}"),
+                _ => panic!("{line} did something in the terminal"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_the_cockpit_shares_with_the_terminal_is_read_here() {
+        for cmd in commands::COMMANDS
+            .iter()
+            .filter(|c| c.scope.covers(Surface::Console))
+        {
+            // With a plausible argument, so that only an unhandled name fails.
+            let line = format!("/{} 1 x", cmd.name);
+            if let Command::Refused(said) = parse_command(&line) {
+                assert!(
+                    !said.contains("unknown command"),
+                    "/{} is registered for the terminal but not read: {said}",
+                    cmd.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_commands_are_read() {
+        assert!(matches!(parse_command("/help"), Command::Help(None)));
+        assert!(matches!(
+            parse_command("/help attach"),
+            Command::Help(Some(word)) if word == "attach"
+        ));
+        assert!(matches!(
+            parse_command("/update check"),
+            Command::Update { check: true }
+        ));
+        assert!(matches!(
+            parse_command("/update"),
+            Command::Update { check: false }
+        ));
+        assert!(matches!(
+            parse_command("/restore 2026-01-01"),
+            Command::Restore(id) if id == "2026-01-01"
+        ));
+        assert!(matches!(parse_command("/doctor"), Command::Doctor));
+        assert!(matches!(parse_command("/mic"), Command::Mic));
     }
 
     #[test]

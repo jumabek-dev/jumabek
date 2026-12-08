@@ -1610,6 +1610,7 @@ dependencies = [
 name = "juma-tui"
 version = "3.0.0"
 dependencies = [
+ "chrono",
  "ratatui",
  "unicode-width 0.2.0",
 ]

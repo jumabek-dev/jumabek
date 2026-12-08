@@ -21,9 +21,36 @@
 
 ### Added
 
+- Commands you can find without reading anything. Typing `/` lists the matching commands with
+  their arguments and what they do; `Tab` completes the selected one, and then the values: agent
+  ids (with role and state), session numbers (with titles), snapshot ids (with dates), waiting
+  request ids, modes, secret names and setting paths. A dim hint after a command name shows what is
+  still to come; `Esc` closes the list. The plain terminal completes and hints the same way, and
+  the `ctrl-k` palette lists the same table. One registry holds every command (name, aliases,
+  arguments, plain-language summary, long help), so the cockpit and the terminal support the same
+  commands; the ones that only fit one of them (`/tree`, `/activity`, `/status`, `/watch`) say so.
+- `/help` in both interfaces, grouped by topic and explaining the words it uses (role, snapshot,
+  grant, preflight, skill); `/help <command>` gives the long text. `/mode` alone says what each mode
+  allows. A word that is no command is never sent to the agent as a task: you get "unknown command
+  /xyz — did you mean /abc? (/help lists all)". A command missing its argument prints its usage and
+  where to find the value. `/doctor`, `/skills`, `/backups`, `/restore`, `/memory`, `/mic` and
+  `/update` now work in the plain terminal too. The banner and the empty cockpit mention `/help`
+  and Tab.
+- `jumabek update` and `/update`: look up the latest GitHub release, show the changelog between
+  your version and it, ask `[y/N]`, then install the way the installer does (release archive,
+  checksum, snapshot first, program and `shell_executor` replaced by renaming the old one aside,
+  which also works on Windows). `--check` only reports, `--yes` skips the question, `--rollback`
+  goes back to the version before. From a source checkout it tells you to `git pull && cargo build
+  --release`. Once a day at the start of an interactive session JumaBek prints `JumaBek X available
+  — /update` when there is a newer release; a failed check is silent. The model has no action to
+  update JumaBek.
+- The activity log reads like a log: local time of day instead of seconds since start, plain words
+  (`orchestrator: task failed (0.7 s): <reason>`) with the agent id dim, colours for done, failed,
+  waiting and running, and the whole text of a selected line below the list. A run that failed, or
+  gave up, now records why, so `/watch` and the agent stream show the reason too.
 - No more hand-editing `config.toml` or `secrets.toml`. Keys are typed hidden (`/secret set <name>`,
   `jumabek secret set|list|remove`, or asked for by the agent through `RequestSecret`) and never
-  pass through the model, events, memory or logs. Ordinary settings change through `SetSetting`
+  shown in the chat, events, memory or logs. Ordinary settings change through `SetSetting`
   or `/set`, `/config`: in `auto` the model applies them and says so, in `manual` it asks you.
   Skills declare the settings they need; a missing one yields a setup request instead of a crash.
   A snapshot of `config.toml` is taken before every change (`/backups`, `/restore`). Changing
