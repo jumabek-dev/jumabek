@@ -33,13 +33,10 @@ pub struct Config {
     pub api_key: String,
     #[serde(skip)]
     pub level_api_keys: std::collections::BTreeMap<String, String>,
-    /// The files this was read from, when it was read from files. What changes
-    /// a setting or stores a secret writes to these and nowhere else.
     #[serde(skip)]
     pub files: Option<ConfigFiles>,
 }
 
-/// Where config.toml and secrets.toml are. The secrets file may not exist yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigFiles {
     pub config: PathBuf,
@@ -47,9 +44,6 @@ pub struct ConfigFiles {
 }
 
 impl ConfigFiles {
-    /// Where they are, the same way startup finds them: the working directory,
-    /// then ~/.jumabek. The secrets file sits beside the config file unless
-    /// there is one elsewhere already.
     pub fn locate() -> JumabekResult<ConfigFiles> {
         let config = find_file("config.toml")?;
         let secrets =
@@ -66,11 +60,8 @@ pub struct RoleSection {
     pub skills: Vec<String>,
     #[serde(default)]
     pub new_skills: bool,
-    /// Which of `[llm.intelligence]` answers for this role. Unset: the role's
-    /// own default (built-in roles have one; a role of your own gets medium).
     #[serde(default)]
     pub level: Option<Level>,
-    /// A model name that replaces the one the level would pick.
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -121,8 +112,6 @@ pub struct LlmSection {
     pub system_prompt_path: String,
     #[serde(default = "default_context_limit")]
     pub context_token_limit: u32,
-    /// Once the conversation fills this much of the context budget, its oldest
-    /// part is summarised rather than dropped. 0 turns summarising off.
     #[serde(default = "default_compress_at_percent")]
     pub compress_at_percent: u32,
     #[serde(default = "default_retry_max_retries")]
@@ -149,8 +138,6 @@ pub struct IntelligenceSection {
     pub medium: String,
     #[serde(default)]
     pub high: String,
-    /// Read and ignored. Older files name the level a task starts at; now every
-    /// agent's level comes from its role, and the orchestrator's from `high`.
     #[serde(default)]
     pub default: String,
     #[serde(default)]
@@ -220,9 +207,6 @@ impl IntelligenceSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSection {
-    /// How much the agent may do on its own. Older files may still carry
-    /// `max_iterations`, `group_iteration_budget` and `discussion_turns`; those
-    /// limits are gone, and the keys are ignored rather than refused.
     #[serde(default)]
     pub mode: crate::core::work_mode::WorkMode,
     #[serde(default = "default_max_fix_iterations")]
@@ -235,16 +219,8 @@ pub struct AgentSection {
     pub voice_name: Option<String>,
     #[serde(default = "default_language")]
     pub language: String,
-    /// Read and ignored. A new session used to start with the tail of the last
-    /// one; now it starts with `recent_sessions` titles and one-line summaries.
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    pub carry_over_messages: u32,
-    /// How many earlier topics a new session is told about, by title.
     #[serde(default = "default_recent_sessions")]
     pub recent_sessions: u32,
-    /// How long the record of an agent that has ended is kept: its row, its
-    /// events and the mail it read.
     #[serde(default = "default_history_days")]
     pub history_days: u32,
 }

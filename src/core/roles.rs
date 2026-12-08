@@ -1,13 +1,3 @@
-//! Roles: what an agent is for, which model level answers for it, and what it
-//! is allowed to do. The root agent is the orchestrator; everything it spawns
-//! has one of the other roles (or one the user defined under `[roles.<name>]`).
-//!
-//! A role's limits are enforced here, in code, whatever the model decides. They
-//! combine with the work mode and with grants: the stricter of them wins.
-//!
-//! Background jobs and inbox runs have nobody to orchestrate, so they act as a
-//! `doer`, or as a `builder` when their grant says they may write skills.
-
 use crate::configs::Config;
 use crate::core::intelligence::Level;
 use crate::core::task::{ActionType, Grant};
@@ -18,7 +8,6 @@ pub const THINKER: &str = "thinker";
 pub const DOER: &str = "doer";
 pub const BUILDER: &str = "builder";
 
-/// Which skill methods a role may call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Calls {
     None,
@@ -33,7 +22,6 @@ pub struct Powers {
 }
 
 impl Powers {
-    /// What a role of the user's own, and the doer, may do.
     pub const DOER: Powers = Powers {
         calls: Calls::Any,
         may_build: false,
@@ -41,7 +29,6 @@ impl Powers {
 }
 
 impl Powers {
-    /// Whether everything `self` may do, `other` may do too.
     pub fn within(self, other: Powers) -> bool {
         let rank = |calls: Calls| match calls {
             Calls::None => 0,
@@ -114,7 +101,6 @@ fn built_in(name: &str) -> Option<&'static BuiltIn> {
     BUILT_INS.iter().find(|role| role.name == name)
 }
 
-/// A role as it stands once the config has had its say.
 #[derive(Debug, Clone)]
 pub struct Role {
     pub name: String,
@@ -122,12 +108,9 @@ pub struct Role {
     pub model: Option<String>,
     pub prompt: String,
     pub powers: Powers,
-    /// Skills this role narrows its parent down to; `None` keeps the parent's.
     pub grant: Option<Grant>,
 }
 
-/// The role called `name`: a built-in, with whatever `[roles.<name>]` changes,
-/// or a role of the user's own. `None` for a name that is neither.
 pub fn resolve(config: &Config, name: &str) -> Option<Role> {
     let name = name.trim();
     let section = config.roles.get(name);
@@ -144,8 +127,6 @@ pub fn resolve(config: &Config, name: &str) -> Option<Role> {
         own_prompt.to_string()
     };
 
-    // A built-in that the config only touches for its level or model keeps the
-    // parent's skills; naming any skill right is what narrows it.
     let grant = section
         .filter(|s| base.is_none() || !s.skills.is_empty() || s.new_skills)
         .map(|s| s.grant());
@@ -167,7 +148,6 @@ pub fn resolve(config: &Config, name: &str) -> Option<Role> {
     })
 }
 
-/// Every role a task may be given, built-ins first.
 pub fn names(config: &Config) -> Vec<String> {
     let mut all: Vec<String> = BUILT_INS.iter().map(|r| r.name.to_string()).collect();
     for name in config.roles.keys() {
@@ -178,14 +158,10 @@ pub fn names(config: &Config) -> Vec<String> {
     all
 }
 
-/// The role a background job or an inbox run acts as.
 pub fn for_unattended(grant: &Grant) -> &'static str {
     if grant.new_skills { BUILDER } else { DOER }
 }
 
-/// Why `role` may not take `action`, as the text the model reads back, or
-/// `None` when it may. `method_read_only` is what the skill declared about the
-/// method being called, `None` when there is no such skill.
 pub fn refusal(role: &Role, action: &ActionType, method_read_only: Option<bool>) -> Option<String> {
     let name = &role.name;
 

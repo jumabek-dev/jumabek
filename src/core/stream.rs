@@ -49,8 +49,6 @@ impl Assembler {
         self.done
     }
 
-    /// Whether anything at all arrived as a server-sent event. False means the
-    /// endpoint ignored the request to stream and sent a plain body instead.
     pub fn saw_any_events(&self) -> bool {
         self.events > 0
     }

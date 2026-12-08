@@ -34,60 +34,40 @@ use voice::Voice;
 enum Command {
     Task(String),
     Switch(Mode),
-    /// `/mode <x>` sets how much the agent may do on its own; bare `/mode` says
-    /// what it is now.
     Work(Option<core::work_mode::WorkMode>),
     Decide {
         id: String,
         reply: core::asking::Reply,
     },
     Waiting,
-    /// `/agents`: who is there, each under the one that started it.
     Agents,
-    /// `/attach <id>`: watch one agent, and send it what is typed.
     Attach(String),
     Detach,
-    /// `/watch`: everybody's events, as they happen.
     Watch,
-    /// `/stop`, `/pause`, `/resume` an agent by id.
     Steer(Steering, String),
-    /// `/sessions`: the topics so far, newest first.
     Sessions,
-    /// `/session <id>`: what is written down about one.
     Session(i64),
-    /// `/session edit <id> <text>`: replace its summary.
     SessionEdit(i64, String),
-    /// `/secret set <name>`: asks for the value hidden and stores it.
     SecretSet(String),
-    /// `/secret list`: names and whether each is set, never values.
     SecretList,
     SecretRemove(String),
-    /// `/secret answer <id>`: the hidden answer to a secret somebody asked for.
     SecretAnswer(String),
-    /// `/set <path> <value>`: one allowed setting.
     SetSetting {
         path: String,
         value: String,
     },
-    /// `/config`: what can be changed, and what it is now.
     ShowConfig,
-    /// `/help` and `/help <command>`.
     Help(Option<String>),
     Skills,
     Doctor,
     Backups,
-    /// `/restore <backup>`: after a yes.
     Restore(String),
-    /// `/memory <words>`: look through what is remembered.
     Memory(String),
     Mic,
-    /// `/update`, or `/update check` to only look.
     Update {
         check: bool,
     },
     Quit,
-    /// Not run: the text is what to answer with. A word that is no command, a
-    /// command of the other interface, or one used without what it needs.
     Refused(String),
 }
 
@@ -107,7 +87,6 @@ async fn main() -> JumabekResult<()> {
     }
 
     if args.demo {
-        // No config, no agent: the scripted cockpit, every figure on it demo data.
         return Ok(juma_tui::term::run_demo(
             env!("CARGO_PKG_VERSION"),
             juma_tui::theme::from_env(),
@@ -262,8 +241,6 @@ async fn main() -> JumabekResult<()> {
         .await?;
     }
 
-    // One quiet lookup a day, beside everything else; it says something only
-    // when there is a newer release.
     if is_terminal {
         let notice = Arc::clone(&notifier);
         tokio::spawn(async move {
@@ -326,8 +303,6 @@ async fn main() -> JumabekResult<()> {
         }
     }
 
-    // The cockpit takes the terminal now, so what was said while starting up is
-    // already waiting in it, and a question can be answered while a turn runs.
     let mut running: Option<tui::Running> = cockpit.take().map(|pending| {
         let factory_config = config.clone();
         pending.start(
@@ -342,7 +317,6 @@ async fn main() -> JumabekResult<()> {
     });
 
     loop {
-        // The values Tab can complete are read fresh before each prompt.
         if mode == Mode::Cli {
             ui.offer_hints(interfaces::hints::gather(&agent).await);
         }
@@ -359,8 +333,6 @@ async fn main() -> JumabekResult<()> {
 
             Command::Switch(next) => match build_ui(next, &config) {
                 Ok((replacement, printer)) => {
-                    // Leaving the cockpit: the terminal goes back before the
-                    // other interface starts writing to it.
                     if let Some(screen) = running.take() {
                         let _ = screen.shutdown().await;
                         cockpit_shared = None;
@@ -764,10 +736,6 @@ async fn main() -> JumabekResult<()> {
             }
 
             Command::Task(task) => {
-                // Nothing from a job, an agent working on its own or the inbox
-                // may land in the middle of the answer being written. It waits
-                // and comes out afterwards, in the order it was said.
-                // The cockpit shows them as they happen, beside the answer.
                 let holding = cockpit_shared.is_none();
                 if holding {
                     notifier.hold();
@@ -798,7 +766,6 @@ async fn main() -> JumabekResult<()> {
         }
     }
 
-    // The terminal comes back before anything more is printed.
     if let Some(screen) = running.take()
         && let Err(e) = screen.shutdown().await
     {
@@ -1176,9 +1143,6 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
     Ok(())
 }
 
-/// `jumabek secret set|list|remove`: works on the secrets file directly, with
-/// no agent running. The value is read hidden from the terminal, or as one line
-/// from stdin when it is piped, and is never printed.
 fn secret_command(action: &SecretAction) -> JumabekResult<()> {
     use configs::secrets::{self, Target};
 
@@ -1239,7 +1203,6 @@ fn secret_command(action: &SecretAction) -> JumabekResult<()> {
     Ok(())
 }
 
-/// Lines that must come out as they are, whatever markdown would make of them.
 fn fenced(lines: &[String]) -> String {
     format!("```\n{}\n```", lines.join("\n"))
 }
@@ -1255,8 +1218,6 @@ fn parse_command(input: &str) -> Command {
     let typed = parts.next().unwrap_or("").to_lowercase();
     let argument = parts.next().unwrap_or("");
 
-    // Nothing that starts with a slash is ever taken for a task: a word that is
-    // no command is answered with the nearest one that is.
     let Some(cmd) = commands::find(&typed) else {
         return Command::Refused(commands::unknown(&typed, Surface::Console));
     };
@@ -1294,8 +1255,6 @@ fn parse_command(input: &str) -> Command {
         }
         "waiting" => Command::Waiting,
         "secret" => {
-            // Nothing typed after the name is ever repeated back: a value put on
-            // the command line by mistake must not be echoed in an error.
             let words: Vec<&str> = rest.split_whitespace().skip(1).collect();
             match words.as_slice() {
                 ["set", target] => Command::SecretSet(target.to_string()),
@@ -1400,9 +1359,6 @@ fn parse_command(input: &str) -> Command {
     }
 }
 
-/// Ends when the turn that is running should stop: ctrl-c in the cockpit, which
-/// holds the terminal in raw mode and so never raises a signal, or the signal in
-/// every other interface.
 async fn interrupted(cockpit: Option<&tui::Shared>) {
     match cockpit {
         Some(shared) => shared.interrupt.notified().await,
@@ -1435,8 +1391,6 @@ fn build_ui(
 }
 
 fn build_voice(config: &Config, echo: voice::Echo) -> JumabekResult<Voice> {
-    // The key and the voice are read again every time voice starts, so one set
-    // with /secret set voice or /set agent.voice_name works at once.
     let key = configs::secrets::groq_api_key()?.ok_or_else(|| {
         JumabekError::ConfigError(
             "voice mode needs a Groq key: run /secret set voice (or: jumabek secret set voice), \
@@ -1616,7 +1570,6 @@ mod tests {
             .iter()
             .filter(|c| c.scope.covers(Surface::Console))
         {
-            // With a plausible argument, so that only an unhandled name fails.
             let line = format!("/{} 1 x", cmd.name);
             if let Command::Refused(said) = parse_command(&line) {
                 assert!(

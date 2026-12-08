@@ -1,7 +1,3 @@
-//! Sessions as topics: each has a title, a summary and keywords the model (or the
-//! user) can read, search and correct, and the running summaries that stand in
-//! for the oldest part of a context that outgrew its window.
-
 use std::sync::atomic::Ordering;
 
 use chrono::Utc;
@@ -46,7 +42,6 @@ pub struct SummaryVersion {
 #[derive(Debug, Clone)]
 pub struct RunningSummary {
     pub text: String,
-    /// The last message the summary covers; everything after it is still raw.
     pub upto_id: i64,
 }
 
@@ -131,7 +126,6 @@ pub(super) fn reindex(conn: &Connection) -> JumabekResult<()> {
     Ok(())
 }
 
-/// Keeps what is about to be overwritten, so a correction can be audited.
 fn keep_version(conn: &Connection, id: i64, by: &str) -> JumabekResult<()> {
     conn.execute(
         "INSERT INTO session_summary_versions
@@ -144,7 +138,6 @@ fn keep_version(conn: &Connection, id: i64, by: &str) -> JumabekResult<()> {
 }
 
 impl Memory {
-    /// Starts a new session and makes it the one messages are written to.
     pub async fn open_session(&self, interface: &str, title: Option<&str>) -> JumabekResult<i64> {
         let conn = self.conn.lock().await;
         conn.execute(
@@ -156,7 +149,6 @@ impl Memory {
         Ok(id)
     }
 
-    /// Makes an old session the live one again.
     pub async fn reopen_session(&self, id: i64) -> JumabekResult<()> {
         let conn = self.conn.lock().await;
         conn.execute(
@@ -178,8 +170,6 @@ impl Memory {
             .optional()?)
     }
 
-    /// Newest first, the live one included; a session nobody titled is named by
-    /// the first thing said in it. Sessions with nothing in them are left out.
     pub async fn sessions(&self, limit: u32) -> JumabekResult<Vec<SessionRow>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(&format!(
@@ -203,7 +193,6 @@ impl Memory {
         Ok(rows)
     }
 
-    /// The last few topics other than this one, one line each.
     pub async fn recent_topics(&self, limit: u32) -> JumabekResult<Vec<TopicLine>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -224,7 +213,6 @@ impl Memory {
             .collect())
     }
 
-    /// Writes down what a finished topic was about, and ends the session.
     pub async fn finish_session(
         &self,
         id: i64,
@@ -244,8 +232,6 @@ impl Memory {
         index_session(&conn, id)
     }
 
-    /// Replaces the title and/or the summary of a session. `false` when there is
-    /// no such session. What was there goes to the version table first.
     pub async fn edit_session_summary(
         &self,
         id: i64,
@@ -284,7 +270,6 @@ impl Memory {
         Ok(true)
     }
 
-    /// Oldest first.
     pub async fn summary_versions(&self, id: i64) -> JumabekResult<Vec<SummaryVersion>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
@@ -306,7 +291,6 @@ impl Memory {
         Ok(rows)
     }
 
-    /// Full-text search over titles, summaries and keywords.
     pub async fn search_sessions(
         &self,
         raw_query: &str,
@@ -380,10 +364,6 @@ impl Memory {
         Ok(())
     }
 
-    /// Before the rows that say who an agent was are forgotten (`cutoff` is what
-    /// they are forgotten by): mark that agent's messages as not the root's, and
-    /// let go of the running summaries of work that is over — an agent's, or an
-    /// inbox thread that has been quiet since. A session's summary is never let go.
     pub async fn retire_old_agents(&self, cutoff: &str) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
 
@@ -416,8 +396,6 @@ impl Memory {
         Ok(marked + tasks + threads)
     }
 
-    /// What the root agent itself said and heard in one session, as it would
-    /// read it back: nothing an agent working on its own wrote.
     pub async fn root_messages_of(&self, session: i64) -> JumabekResult<Vec<StoredMessage>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(

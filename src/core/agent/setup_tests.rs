@@ -1,6 +1,3 @@
-//! Secrets typed by the user and settings changed from inside, run for real
-//! against files in a temporary home and a stand-in for the model.
-
 use super::mode_tests::{model_that_says_noting, response, unattended};
 use super::*;
 use crate::configs::ConfigFiles;
@@ -116,8 +113,6 @@ impl Home {
     }
 }
 
-/// A home of its own: config.toml with comments in it, a prompt, and a secrets
-/// file only when `secrets` says what is in it.
 fn home(base_uri: &str, mode: &str, secrets: Option<&str>) -> Home {
     let dir = std::env::temp_dir().join(format!("jumabek-setup-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -324,7 +319,6 @@ async fn model_crud_on_secrets_in_auto() {
     let told = said(&agent, &mut ui, &task, vec![secret_op("get", TOKEN, "")]).await;
     assert!(told.contains("[SECRET NOT SET]"), "{told}");
 
-    // A value given with no op is a write too.
     let told = said(&agent, &mut ui, &task, vec![secret_op("", TOKEN, SECRET)]).await;
     assert!(told.contains("[SECRET SET]"), "{told}");
     assert_eq!(ui.secrets_asked, 0);
@@ -352,7 +346,6 @@ async fn model_secret_get_is_refused_in_manual() {
         before
     );
 
-    // Names may be listed, never values.
     let told = said(&agent, &mut ui, &task, vec![secret_op("list", "", "")]).await;
     assert!(
         told.contains("[SECRETS]") && !told.contains(SECRET),
@@ -385,7 +378,6 @@ async fn secret_values_stay_out_of_events_and_memory_search() {
     let ended = agent.run(&mut ui, task).await.expect("the run failed");
     assert!(ended.finished, "{}", ended.text);
 
-    // The model did get it back.
     let requests = seen.lock().unwrap().clone();
     assert!(requests.iter().any(|(_, body)| body.contains(SECRET)));
 
@@ -455,7 +447,6 @@ async fn request_secret_value_never_reaches_the_model_events_or_memory() {
         "the model was never told it was set"
     );
 
-    // Events, messages and everything else live in this one database.
     let mut stored = std::fs::read(&home.db).unwrap();
     for extra in ["-wal", "-shm", "-journal"] {
         let mut name = home.db.clone().into_os_string();
@@ -473,7 +464,6 @@ async fn request_secret_value_never_reaches_the_model_events_or_memory() {
         assert!(!line.contains(SECRET), "the secret was shown: {line}");
     }
 
-    // It is where it belongs.
     let on_disk = std::fs::read_to_string(&home.files.secrets).unwrap();
     assert!(on_disk.contains(SECRET));
 }
@@ -505,7 +495,6 @@ async fn a_set_secret_is_written_to_secrets_toml_and_the_skill_restarts_with_it(
         "the secret next to it was lost"
     );
 
-    // What the reload read, and the restart with it.
     let (fresh, _) = Config::load_from(&home.files).unwrap();
     assert_eq!(
         fresh
@@ -535,7 +524,6 @@ async fn a_set_secret_is_written_to_secrets_toml_and_the_skill_restarts_with_it(
         "the skill was not started with the secret"
     );
 
-    // And the skill is no longer short of anything.
     let task = task_in(&agent, WorkMode::Auto).await;
     let told = said(&agent, &mut Ui::typing(None), &task, vec![open_vault()]).await;
     assert!(!told.contains("[SETUP NEEDED]"), "{told}");
@@ -741,7 +729,6 @@ async fn a_secret_key_is_refused_however_it_is_spelled() {
     assert!(!home.config_text().contains("hunter2"));
 }
 
-/// A sub-agent below a job: nothing in `task.grant` says so, the lineage does.
 #[tokio::test]
 async fn settings_and_secrets_are_refused_to_a_sub_agent_below_a_job() {
     for origin in ["job:7", "inbox:7"] {
@@ -815,7 +802,6 @@ async fn a_change_that_cannot_be_put_to_use_is_taken_back() {
     let home = home("http://127.0.0.1:1", "auto", None);
     let (agent, _) = agent_in(&home, Vec::new()).await;
     let task = task_in(&agent, WorkMode::Auto).await;
-    // Whatever is read next fails to load.
     std::fs::write(&home.files.secrets, "this is [not toml").unwrap();
 
     let mut ui = Ui::typing(None);

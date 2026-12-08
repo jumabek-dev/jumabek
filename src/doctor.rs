@@ -119,8 +119,6 @@ pub fn print(checks: &[Check]) {
     println!();
 }
 
-/// The same report as `print`, as plain lines for a screen that is not a
-/// terminal's scrollback: no colour codes, no direct writes to stdout.
 pub fn lines(checks: &[Check]) -> Vec<String> {
     let mut out = Vec::new();
     for check in checks {

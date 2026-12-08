@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-#
-# Installs JumaBek on Linux and macOS.
-#
-#   curl -fsSL https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.sh | bash
-#   ./install.sh --version v1.0.0 --yes
-#
 set -euo pipefail
 
 REPO="${JUMABEK_REPO:-jumabek-dev/jumabek}"
@@ -40,7 +34,9 @@ while [ $# -gt 0 ]; do
         --repo)    REPO="$2"; shift 2 ;;
         --yes|-y)  ASSUME_YES=1; shift ;;
         -h|--help)
-            sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'
+            printf 'Installs JumaBek on Linux and macOS.\n\n'
+            printf '  curl -fsSL https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.sh | bash\n'
+            printf '  ./install.sh --version v1.0.0 --yes\n'
             exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -48,7 +44,6 @@ done
 
 printf '\n  \033[36mJumaBek installer\033[0m\n\n'
 
-# --- which build do we need --------------------------------------------------
 case "$(uname -s)" in
     Linux)  os="unknown-linux-gnu" ;;
     Darwin) os="apple-darwin" ;;
@@ -96,7 +91,6 @@ ASSET="jumabek-$TARGET.tar.gz"
 URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
 say "version $VERSION"
 
-# --- download and verify -----------------------------------------------------
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -121,14 +115,12 @@ step "unpacking"
 tar xzf "$WORK/$ASSET" -C "$WORK"
 PAYLOAD="$WORK/jumabek-$TARGET"
 
-# --- install -----------------------------------------------------------------
 mkdir -p "$BIN_DIR" "$SKILLS_DIR"
 
 install -m 755 "$PAYLOAD/jumabek" "$BIN_DIR/jumabek"
 install -m 755 "$PAYLOAD/shell_executor" "$SKILLS_DIR/shell_executor"
 step "installed to $BIN_DIR"
 
-# Config and prompt belong to the user once they exist — never clobber them.
 for file in config.toml prompt.md secrets.toml.example; do
     [ -f "$PAYLOAD/$file" ] || continue
     if [ -f "$JB_HOME/$file" ]; then
@@ -139,7 +131,6 @@ for file in config.toml prompt.md secrets.toml.example; do
     fi
 done
 
-# --- PATH --------------------------------------------------------------------
 case ":$PATH:" in
     *":$BIN_DIR:"*) say "PATH already contains $BIN_DIR" ;;
     *)
@@ -163,7 +154,6 @@ case ":$PATH:" in
 esac
 export PATH="$PATH:$BIN_DIR"
 
-# --- the LLM endpoint --------------------------------------------------------
 printf '\n  \033[36mJumaBek needs an OpenAI-compatible endpoint to talk to.\033[0m\n'
 say "Pick whichever you use:"
 say "  a local runner   Ollama, LM Studio, llama.cpp  (these want no API key)"
@@ -172,7 +162,6 @@ say "  a provider       directly, with its own key"
 say "Tell JumaBek where it is from inside it:  /set llm.base_uri <url>  and  /set llm.model <name>"
 printf '\n'
 
-# The key is typed hidden and goes straight into secrets.toml; nothing else sees it.
 if [ -z "${JUMABEK_API_KEY:-}" ] && [ -r /dev/tty ] && [ -t 1 ]; then
     printf '  Does your endpoint want an API key? [y/N] '
     read -r reply < /dev/tty || reply=n
@@ -181,7 +170,6 @@ if [ -z "${JUMABEK_API_KEY:-}" ] && [ -r /dev/tty ] && [ -t 1 ]; then
     esac
 fi
 
-# --- report ------------------------------------------------------------------
 printf '\n'
 step "checking the setup"
 "$BIN_DIR/jumabek" doctor || true

@@ -1,6 +1,3 @@
-//! The cockpit driven the way the program drives it, with no terminal and no
-//! agent: events in, keys in, effects out, and a mock standing in for the agent.
-
 use juma_tui::app::{
     ActivityLine, AgentRow, FeedKind, FeedLine, Request, RoleLine, SessionRow, Tone,
 };
@@ -10,7 +7,6 @@ use juma_tui::{theme, view};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
-/// What the agent would have been told.
 #[derive(Default)]
 struct MockAgent {
     decided: Vec<(String, Answer)>,
@@ -18,12 +14,10 @@ struct MockAgent {
     modes: Vec<Option<String>>,
     interrupts: usize,
     quits: usize,
-    /// Every other thing the agent side was asked to do, in order.
     asked: Vec<Effect>,
 }
 
 impl MockAgent {
-    /// Carries out effects the way the real program does.
     fn run(&mut self, app: &mut App, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
@@ -110,7 +104,6 @@ fn a_user_only_request_appears_as_a_modal_and_answering_it_calls_decide() {
     let mut mock = MockAgent::default();
     assert!(app.modal().is_none());
 
-    // The core lists a request only the user may settle.
     app.apply(Event::Outstanding(vec![request("ab12", "medium", true)]));
     assert_eq!(app.modal().map(|r| r.id.as_str()), Some("ab12"));
     let shown = text(&app, 100, 30);
@@ -138,7 +131,6 @@ fn a_user_only_request_appears_as_a_modal_and_answering_it_calls_decide() {
         "the question stayed after it was answered"
     );
 
-    // The next poll still lists it for a moment: it must not come back.
     app.apply(Event::Outstanding(vec![request("ab12", "medium", true)]));
     assert!(app.modal().is_none());
 }
@@ -403,8 +395,6 @@ fn the_palette_lists_only_commands_that_exist() {
     }
 }
 
-/// Every name the palette lists does something when run: it is never
-/// answered as a task for the model.
 #[test]
 fn every_palette_command_is_handled_by_the_cockpit_itself() {
     for command in commands::COMMANDS
@@ -507,7 +497,6 @@ fn attaching_shows_only_that_agents_events_and_never_puts_its_reasoning_in_the_c
     assert!(shown.contains("second table"), "{shown}");
     assert!(!shown.contains("secret reasoning"), "{shown}");
 
-    // Back in the conversation the reasoning is not there either.
     press(&mut app, &mut mock, KeyCode::Esc);
     assert_eq!(app.view, View::Main);
     assert!(
@@ -542,7 +531,6 @@ fn text_typed_while_attached_goes_to_that_agent_and_not_to_the_main_one() {
     );
     assert!(mock.lines.is_empty(), "it was also sent as a task");
 
-    // Detached, the same words are a task again.
     press(&mut app, &mut mock, KeyCode::Esc);
     assert!(app.attached.is_none());
     assert_eq!(mock.asked.last(), Some(&Effect::Detach));
@@ -584,7 +572,6 @@ fn stop_asks_first_and_only_a_yes_stops_the_agent() {
         "the question is not on screen"
     );
 
-    // Enter takes the default, which is no.
     press(&mut app, &mut mock, KeyCode::Enter);
     assert!(app.confirm.is_none() && mock.asked.is_empty());
 
@@ -612,7 +599,6 @@ fn pause_and_resume_act_on_the_agent_selected_without_asking() {
             Effect::Resume("ab12cd34".into())
         ]
     );
-    // The stop key asks, it does not stop.
     ctrl(&mut app, &mut mock, 'x');
     assert!(app.confirm.is_some() && mock.asked.len() == 2);
 }
@@ -690,7 +676,6 @@ fn the_sessions_view_loads_the_recent_ones_and_a_typed_line_is_a_search() {
     );
     assert!(mock.lines.is_empty(), "the search was sent to the model");
 
-    // The answer replaces the list with what matched.
     app.apply(Event::Sessions(some_sessions()[..1].to_vec()));
     let shown = text(&app, 100, 30);
     assert!(shown.contains("printer setup") && !shown.contains("tax papers"));
@@ -739,7 +724,6 @@ fn resuming_while_busy_produces_no_resume_effect() {
     );
     assert!(matches!(app.msgs.last(), Some(Msg::Error(_))));
 
-    // Once the turn is over it goes through.
     app.apply(Event::Busy(false));
     ctrl(&mut app, &mut mock, 'r');
     assert_eq!(mock.asked.last(), Some(&Effect::ResumeSession(7)));
@@ -861,7 +845,6 @@ fn memory_needs_something_to_look_for_and_skills_lists_what_is_installed() {
 fn the_help_view_explains_every_command_the_palette_lists() {
     let mut app = App::new("3.0.0");
     app.open(View::Help);
-    // Tall enough that nothing needs scrolling.
     let shown = text(&app, 120, 120);
     for command in commands::COMMANDS
         .iter()
@@ -888,7 +871,6 @@ fn a_palette_command_that_needs_an_argument_leaves_the_cursor_ready_for_it() {
 
 #[test]
 fn allow_with_an_id_settles_a_request_that_is_not_on_screen() {
-    // A request others may settle stays off the screen, but /allow <id> still settles it.
     let mut app = App::new("3.0.0");
     let mut mock = MockAgent::default();
     app.apply(Event::Outstanding(vec![request("cd34", "high", false)]));
@@ -971,7 +953,6 @@ fn an_answer_of_the_wrong_kind_leaves_the_request_open_and_on_screen() {
         request("p1", "high", false),
     ]));
 
-    // /allow on a question in words, /answer on a permission: nothing is sent.
     type_text(&mut app, &mut mock, "/allow w1");
     press(&mut app, &mut mock, KeyCode::Enter);
     type_text(&mut app, &mut mock, "/answer p1 sure");
@@ -993,7 +974,6 @@ fn a_request_the_core_refused_to_settle_comes_back_instead_of_hanging_the_turn()
     press(&mut app, &mut mock, KeyCode::Char('y'));
     assert!(app.modal().is_none());
 
-    // The core said no (for whatever reason) and the request is still open there.
     app.apply(Event::Refused {
         id: "ab12".into(),
         why: "'ab12' could not be settled".into(),
@@ -1067,7 +1047,6 @@ fn secret_modal_masks_input_and_never_renders_the_value() {
         vec![("s1".to_string(), Answer::Secret("sk-TOPSECRET".into()))]
     );
 
-    // Not in the conversation, and not in how the answer reads when debugged.
     let after = text(&app, 100, 30);
     assert!(!after.contains("TOPSECRET"), "{after}");
     assert!(!format!("{:?}", mock.decided).contains("TOPSECRET"));
@@ -1127,8 +1106,6 @@ fn the_secret_command_without_a_value_goes_on_to_the_core() {
     );
 }
 
-// ------------------------------------------------------------ suggestions
-
 fn names(app: &App) -> Vec<String> {
     app.suggestions()
         .map(|c| c.options.into_iter().map(|o| o.value).collect())
@@ -1145,7 +1122,6 @@ fn typing_a_slash_shows_matching_commands_with_arguments() {
     assert!(shown.contains("/attach <agent>"), "{shown}");
     assert!(shown.contains("watch one agent live"), "{shown}");
 
-    // Narrow terminals cut the rows rather than breaking the screen.
     let narrow = text(&app, 40, 20);
     assert!(narrow.contains("/attach"), "{narrow}");
 }
@@ -1207,7 +1183,6 @@ fn esc_closes_the_suggestions_without_leaving_the_view() {
     assert_eq!(app.view, View::Status, "esc left the view");
     assert_eq!(app.typing, "/st");
 
-    // Typing again brings them back; a second Esc then leaves the view.
     type_text(&mut app, &mut mock, "a");
     assert!(app.suggestions().is_some());
     press(&mut app, &mut mock, KeyCode::Esc);
@@ -1316,14 +1291,11 @@ fn secret_modal_and_palette_still_work_with_suggestions() {
     type_text(&mut app, &mut mock, "/se");
     assert!(app.suggestions().is_some());
 
-    // The palette takes the keys, and the suggestions stay out of its way.
     app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
     assert!(app.suggestions().is_none());
     press(&mut app, &mut mock, KeyCode::Esc);
     assert!(app.suggestions().is_some());
 
-    // A secret asked for holds the screen; what is typed goes into the hidden
-    // field, never into the input line, and no suggestion is drawn.
     app.apply(Event::Ask(Request {
         id: "s1".into(),
         who: "juma".into(),
@@ -1348,8 +1320,6 @@ fn secret_modal_and_palette_still_work_with_suggestions() {
     ));
 }
 
-// ---------------------------------------------------------------- activity
-
 #[test]
 fn activity_shows_wall_clock_time_and_the_failure_reason() {
     let mut app = App::new("3.0.0");
@@ -1372,7 +1342,6 @@ fn activity_shows_wall_clock_time_and_the_failure_reason() {
     );
     assert!(shown.contains("connection refused"), "{shown}");
     assert!(shown.contains("5e25"), "{shown}");
-    // The whole reason is readable when the line is selected.
     assert!(
         shown.contains("reaching http://localhost:1234/v1"),
         "{shown}"

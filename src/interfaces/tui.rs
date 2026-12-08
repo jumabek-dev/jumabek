@@ -1,14 +1,3 @@
-//! The full-screen cockpit as an interface.
-//!
-//! Two halves share a pair of channels. `TuiUi` is what the agent loop holds:
-//! it speaks `UserInterface`, so a streamed answer, a status line or a
-//! permission question becomes an event for the screen, and what the person
-//! types comes back from `read_request`. The runtime is a task of its own that
-//! owns the terminal. It reads keys while a turn is running, so a question can
-//! be answered, the turn interrupted and a command typed at any moment, and it
-//! watches the agent (events of every agent, requests waiting on the user,
-//! counts) to keep the panels true.
-
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,21 +25,14 @@ use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
 use crate::voice::{Echo, Note, Voice};
 
-/// How often the agent is asked what is waiting on the user. A question shows
-/// up on screen within about this long.
 const WAITING_POLL: Duration = Duration::from_millis(250);
-/// Every this many polls the panels are read again.
 const PANELS_EVERY: u32 = 12;
 
-/// Made by a voice that is not running yet; given the sink for what it does.
 pub type VoiceFactory = Arc<dyn Fn(Echo) -> JumabekResult<Voice> + Send + Sync>;
 
-/// What the agent loop and the screen both need to see.
 pub struct Shared {
-    /// Wakes whatever turn is running; ctrl-c in the cockpit lands here.
     pub interrupt: Notify,
     quit: AtomicBool,
-    /// Tells the thread reading the keyboard to stop.
     stop_reader: Arc<AtomicBool>,
 }
 
@@ -66,16 +48,12 @@ impl Shared {
     }
 }
 
-/// Puts everything the screen took over back: the terminal, the place side
-/// remarks went to, the panic routing.
 fn give_back_the_terminal() {
     crate::diag::clear();
     term::clear_background_panic();
     term::restore();
 }
 
-/// Held by the screen task, so that however it ends (an error, a panic, being
-/// aborted) the terminal is restored and the agent loop is told.
 struct ScreenGuard(Arc<Shared>);
 
 impl Drop for ScreenGuard {
@@ -96,7 +74,6 @@ enum Incoming {
 
 type Speaker = Arc<Mutex<Option<UnboundedSender<String>>>>;
 
-/// The agent loop's end of the cockpit.
 pub struct TuiUi {
     screen: UnboundedSender<Incoming>,
     lines: UnboundedReceiver<String>,
@@ -105,7 +82,6 @@ pub struct TuiUi {
     asked: u32,
 }
 
-/// The screen's end, kept until the agent exists.
 pub struct Pending {
     incoming: UnboundedReceiver<Incoming>,
     screen: UnboundedSender<Incoming>,
@@ -236,7 +212,6 @@ impl UserInterface for TuiUi {
         if self.screen.send(Incoming::Ask { request, reply }).is_err() {
             return Ok(false);
         }
-        // Closed without an answer is a no: silence is never consent.
         Ok(matches!(answer.await, Ok(Answer::Allow(true))))
     }
 
@@ -294,7 +269,6 @@ impl UserInterface for TuiUi {
     }
 }
 
-/// Lines from jobs, agents and the inbox, which have no turn to speak in.
 struct CockpitNotifier {
     screen: UnboundedSender<Incoming>,
 }
@@ -315,12 +289,9 @@ pub struct Options {
     pub version: String,
     pub voice: VoiceFactory,
     pub voice_on_start: bool,
-    /// When this run began, as the usage rows are stamped.
     pub since: String,
 }
 
-/// The screen while it is up. Dropping it without `shutdown` (an early error
-/// return from the agent loop, a panic unwinding it) still gives the terminal back.
 pub struct Running {
     task: Option<JoinHandle<io::Result<()>>>,
     shared: Arc<Shared>,
@@ -333,12 +304,9 @@ impl Pending {
         })
     }
 
-    /// Takes over the terminal and starts watching the agent.
     pub fn start(self, agent: Arc<Agent>, options: Options) -> Running {
         let shared = Arc::clone(&self.shared);
 
-        // Side remarks and panics of background work are shown in the activity
-        // log, not written over the screen.
         let remarks = self.screen.clone();
         crate::diag::install(Arc::new(move |line| {
             let _ = remarks.send(Incoming::Event(Event::Activity(ActivityLine::note(&line))));
@@ -360,7 +328,6 @@ impl Pending {
 }
 
 impl Running {
-    /// Gives the terminal back. Reports why the screen stopped, if it broke.
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.shared.quit_now();
         let Some(task) = self.task.take() else {
@@ -381,7 +348,6 @@ impl Running {
         }
     }
 
-    /// Stops the screen at once and calls `restore`, if it is still up.
     fn abandon(&mut self, restore: impl FnOnce()) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -416,18 +382,12 @@ struct Screen {
     voice: Option<VoiceRun>,
     factory: VoiceFactory,
     since: String,
-    /// Carries the attached agent's events to the screen.
     feeder: Option<JoinHandle<()>>,
-    /// What the sessions list was last asked for, so a change can reload it.
     sessions_query: Option<String>,
-    /// Tells what the agents did in words, with how long each run took.
     narrator: Narrator,
 }
 
-/// How many recent sessions the list holds.
 const SESSIONS_SHOWN: u32 = 40;
-/// Every this many polls the agents view's rows are read again, while it is
-/// the thing being looked at.
 const AGENTS_EVERY: u32 = 4;
 
 async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Result<()> {
@@ -480,7 +440,6 @@ async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Resul
         .event_loop(&mut term, &theme, &mut incoming, &mut raw, &mut feed)
         .await;
 
-    // Whatever ended the screen, the agent loop must not wait on it any more.
     shared.quit_now();
     screen.stop_voice();
     screen.stop_feed();
@@ -530,7 +489,6 @@ impl Screen {
                     if polls.is_multiple_of(PANELS_EVERY) {
                         self.refresh().await;
                     }
-                    // The list is read often while it is the thing being looked at.
                     let watching = self.app.view == juma_tui::app::View::Agents
                         || self.app.attached.is_some();
                     if polls.is_multiple_of(PANELS_EVERY)
@@ -544,7 +502,6 @@ impl Screen {
         Ok(())
     }
 
-    /// For events that never ask for anything back.
     fn note(&mut self, event: Event) {
         let _ = self.app.apply(event);
     }
@@ -734,8 +691,6 @@ impl Screen {
                         report(&to_screen, "update", lines);
                     });
                 }
-                // The agent loop carries these out: it owns the files, and the
-                // hidden field for a secret is asked from there.
                 Effect::Core(line) => {
                     let _ = self.lines.send(line);
                 }
@@ -743,15 +698,12 @@ impl Screen {
         }
     }
 
-    // ---------------------------------------------------------------- agents
-
     fn stop_feed(&mut self) {
         if let Some(feeder) = self.feeder.take() {
             feeder.abort();
         }
     }
 
-    /// Streams one agent to the screen: what it did so far, then what it does.
     async fn attach(&mut self, id: &str) {
         self.stop_feed();
         let mut watching = match self.agent.subscribe(id).await {
@@ -811,8 +763,6 @@ impl Screen {
         self.note(Event::Agents(rows));
     }
 
-    // -------------------------------------------------------------- sessions
-
     async fn load_sessions(&mut self, query: Option<String>) {
         let query = query.filter(|q| !q.trim().is_empty());
         self.sessions_query = query.clone();
@@ -865,10 +815,6 @@ impl Screen {
         self.note(Event::SessionDetail { id, text });
     }
 
-    // ---------------------------------------------------------------- reports
-
-    /// The microphone level check, written into the report instead of over
-    /// the screen. It needs the device, so it waits for voice to let go.
     fn mic_check(&mut self) {
         if self.voice.is_some() {
             self.note(Event::Report {
@@ -927,8 +873,6 @@ impl Screen {
             .collect();
         self.note(Event::Outstanding(waiting));
 
-        // A question asked through this screen whose asker went away (the turn
-        // was interrupted) must not stay on it.
         let gone: Vec<String> = self
             .local
             .iter()
@@ -1084,7 +1028,6 @@ fn feed_line(event: &crate::core::events::Event) -> FeedLine {
     }
 }
 
-/// Facts and past messages that mention the query. Reads only.
 pub async fn memory_lines(agent: &Agent, query: &str) -> Vec<String> {
     let needle = query.to_lowercase();
     let mut lines = Vec::new();
@@ -1134,7 +1077,6 @@ pub async fn memory_lines(agent: &Agent, query: &str) -> Vec<String> {
     lines
 }
 
-/// A finished report for the screen, from a task that is not the screen's.
 fn report(to_screen: &UnboundedSender<Incoming>, title: &str, lines: Vec<String>) {
     let _ = to_screen.send(Incoming::Event(Event::Report {
         title: title.to_string(),
@@ -1164,8 +1106,6 @@ pub fn backup_lines() -> Vec<String> {
     }
 }
 
-/// A request from the core's waiting list, as the screen shows it. Only one the
-/// user alone may settle takes over the screen.
 fn to_request(wanted: &Wanted) -> Request {
     let who = match &wanted.role {
         Some(role) => format!(
@@ -1229,7 +1169,6 @@ fn panels(glance: Glance, usage: Option<(u32, u32, u32)>, snapshots: Option<usiz
                 model: r.model,
             })
             .collect(),
-        // Only what the provider counted. There is no cache figure to show.
         usage: usage.map(|(turns, input, output)| UsageView {
             turns,
             input,
@@ -1384,7 +1323,6 @@ mod tests {
         let (ui, _pending) = channel();
         let shared = ui.shared();
 
-        // Nobody waiting: nothing is stored.
         shared.interrupt.notify_waiters();
 
         let waiting = shared.interrupt.notified();
@@ -1406,8 +1344,6 @@ mod tests {
         let (ui, _pending) = channel();
         let shared = ui.shared();
 
-        // Stands in for the screen task: it holds a sender, which closes when
-        // the task is stopped.
         let (alive, gone) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _alive = alive;
@@ -1439,7 +1375,6 @@ mod tests {
             "the screen task kept running"
         );
 
-        // Nothing left to do the second time (the real drop follows this).
         running.abandon(|| {
             restored.fetch_add(1, Ordering::SeqCst);
         });

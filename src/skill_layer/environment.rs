@@ -37,8 +37,6 @@ pub fn apply(command: &mut Command, settings: &BTreeMap<String, String>) {
         }
     }
 
-    // A Python skill's stderr is read by the core as UTF-8; on Windows it would
-    // otherwise follow the console code page.
     command.env("PYTHONIOENCODING", "utf-8:replace");
 
     for (key, value) in settings {

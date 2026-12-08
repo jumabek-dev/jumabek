@@ -21,16 +21,12 @@ fn parse_work_mode(raw: &str) -> Result<WorkMode, String> {
     version
 )]
 pub struct Args {
-    /// How the agent is shown: tui (the default), cli or voice.
     #[arg(short, long, value_delimiter = ',', value_name = "INTERFACE")]
     pub interface: Vec<Mode>,
 
-    /// Play the cockpit's scripted demo. Everything on screen is demo data and
-    /// no agent is started.
     #[arg(long)]
     pub demo: bool,
 
-    /// How much the agent may do on its own: plan, auto, manual or watch.
     #[arg(
         short = 'm',
         long = "mode",
@@ -69,17 +65,14 @@ pub enum Manage {
     JobStop {
         id: i64,
     },
-    /// Moved into the cockpit; kept only to say where it went.
     #[command(hide = true)]
     Agents,
     Rights,
     Tokens,
-    /// Shows the inbox, or switches it `on` or `off` (a restart applies it).
     Inbox {
         #[arg(value_parser = ["on", "off"])]
         switch: Option<String>,
     },
-    /// Keys and tokens, typed hidden (or piped on stdin) and never echoed.
     Secret {
         #[command(subcommand)]
         action: SecretAction,
@@ -94,16 +87,11 @@ pub enum Manage {
     },
     Doctor,
     Where,
-    /// Looks up the latest release, shows what changed and installs it after a
-    /// yes. `--check` only looks; `--rollback` goes back to the version before.
     Update {
-        /// Only report whether a newer version exists.
         #[arg(long, conflicts_with_all = ["yes", "rollback"])]
         check: bool,
-        /// Install without asking.
         #[arg(short, long)]
         yes: bool,
-        /// Go back to the version that was running before the last update.
         #[arg(long)]
         rollback: bool,
     },
@@ -111,16 +99,9 @@ pub enum Manage {
 
 #[derive(Subcommand, Debug)]
 pub enum SecretAction {
-    /// Ask for the value without showing it. `llm`, `llm.<level>`, `voice` or
-    /// `skills.<skill>.<key>`.
-    Set {
-        target: String,
-    },
-    /// Which secrets are set, by name. Never a value.
+    Set { target: String },
     List,
-    Remove {
-        target: String,
-    },
+    Remove { target: String },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -165,9 +146,6 @@ impl Mode {
     }
 }
 
-/// Which interface starts. An explicit flag wins over the config, and the
-/// config over the default (the cockpit). The cockpit needs a real terminal and
-/// somebody to talk to, so a one-shot task or piped input gets the plain CLI.
 pub fn choose_interface(
     requested: Option<Mode>,
     configured: InterfaceMode,
@@ -209,8 +187,6 @@ impl Args {
         None
     }
 
-    /// `--interface tui --voice`: the cockpit, with the microphone already on.
-    /// `--voice` alone is the voice loop, as it always was.
     pub fn voice_in_the_cockpit(&self) -> bool {
         self.voice && self.interface.first() == Some(&Mode::Tui)
     }

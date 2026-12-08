@@ -58,15 +58,10 @@ impl ContextBuilder {
         self.build_with_blocks(history, current, profile, &[])
     }
 
-    /// What the whole request may come to, in tokens.
     pub fn budget(&self) -> usize {
         self.budget
     }
 
-    /// The oldest whole turns to summarise, when what is carried besides the
-    /// anchors (`blocks` and the history) has grown past `percent` of the
-    /// budget. The newest turns that fit in half of that stay as they are, and
-    /// the newest of all always does. `None` when there is nothing to do.
     pub fn fold_candidate(
         &self,
         history: &[StoredMessage],
@@ -145,8 +140,6 @@ impl ContextBuilder {
             )));
         }
 
-        // Summaries and topic lists ride after the anchors. If they would not
-        // fit beside them, they go: the plain trim below is the last resort.
         let block_tokens: usize = blocks
             .iter()
             .map(|b| token_counter::count_message("user", b))
@@ -215,17 +208,13 @@ fn llm_role(stored: &StoredMessage) -> Option<&'static str> {
     }
 }
 
-/// The oldest part of a history, as the summariser should read it.
 #[derive(Debug, Clone)]
 pub struct Folding {
-    /// The last stored message the summary will cover.
     pub upto_id: i64,
     pub messages: usize,
-    /// Role and text of each message, oldest first.
     pub transcript: Vec<(String, String)>,
 }
 
-/// One task's turns, side by side.
 struct Group<'a> {
     rows: Vec<&'a StoredMessage>,
     messages: Vec<LlmMessage>,
@@ -245,10 +234,6 @@ fn group_by_task(history: &[StoredMessage]) -> Vec<Group<'_>> {
     group_rows(history, false)
 }
 
-/// Finer than a task: an agent that works on one task for a hundred turns has
-/// only one task group, and nothing in it could ever be summarised. The cuts
-/// fall between a result and the next call (`u0 a0 u1 | a1 u2 | a2 u3`), never
-/// between a call and its result.
 fn group_by_turn(history: &[StoredMessage]) -> Vec<Group<'_>> {
     group_rows(history, true)
 }
@@ -269,9 +254,6 @@ fn group_rows(history: &[StoredMessage], by_turn: bool) -> Vec<Group<'_>> {
 
         let message = LlmMessage::new(role, stored.llm_content());
 
-        // An answer that already has its call in the group opens the next one:
-        // a call and what came back from it stay together, so what is kept
-        // never starts with a result whose call was folded away.
         let next_call = by_turn
             && role == "assistant"
             && groups
@@ -534,8 +516,6 @@ mod tests {
 
     #[test]
     fn a_fold_never_separates_a_call_from_its_result() {
-        // One task, many turns: the user row after each answer carries the
-        // result of what that answer asked for.
         let big = "x ".repeat(300);
         let history: Vec<StoredMessage> = (1..=16)
             .map(|i| {

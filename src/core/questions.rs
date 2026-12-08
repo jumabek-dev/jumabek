@@ -1,7 +1,3 @@
-//! Questions one agent puts to another. Each has an id, so the answer finds
-//! its way back to whoever asked, and a state, so the asker can tell an
-//! unanswered question from one that can never be answered.
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex as StdMutex;
@@ -18,7 +14,6 @@ const BUSY_TIMEOUT_MS: u64 = 5_000;
 pub enum QuestionState {
     Pending,
     Answered,
-    /// The one asked ended without answering.
     Undeliverable,
 }
 
@@ -101,8 +96,6 @@ impl Questions {
             .ok())
     }
 
-    /// Settles a pending question as answered. None if there is no such
-    /// question, it was not put to `by`, or it is not pending any more.
     pub async fn answer(&self, id: &str, by: &str, text: &str) -> JumabekResult<Option<Question>> {
         let settled = {
             let conn = self.conn.lock().await;
@@ -120,7 +113,6 @@ impl Questions {
         self.get(id).await
     }
 
-    /// Marks one pending question undeliverable.
     pub async fn give_up(&self, id: &str) -> JumabekResult<()> {
         {
             let conn = self.conn.lock().await;
@@ -134,7 +126,6 @@ impl Questions {
         Ok(())
     }
 
-    /// Everything still unanswered that was put to an agent that is now gone.
     pub async fn abandon(&self, to: &str) -> JumabekResult<Vec<Question>> {
         let lost = {
             let conn = self.conn.lock().await;
@@ -158,7 +149,6 @@ impl Questions {
         Ok(lost)
     }
 
-    /// Questions this agent asked or was asked, oldest first.
     pub async fn involving(&self, agent: &str) -> JumabekResult<Vec<Question>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(&format!(
@@ -171,8 +161,6 @@ impl Questions {
         Ok(rows)
     }
 
-    /// Whether the asker is standing by for this answer right now, in which
-    /// case it is handed over directly and not mailed as well.
     pub fn is_awaited(&self, id: &str) -> bool {
         self.awaited
             .lock()
@@ -180,8 +168,6 @@ impl Questions {
             .unwrap_or(false)
     }
 
-    /// Waits up to `patience` for the question to be settled one way or the
-    /// other, returning it as it stands then.
     pub async fn wait_for(&self, id: &str, patience: std::time::Duration) -> Option<Question> {
         if let Ok(mut set) = self.awaited.lock() {
             set.insert(id.to_string());
@@ -213,16 +199,12 @@ impl Questions {
             return found;
         }
 
-        // An answer may have been committed after the last look but before
-        // the flag came down; the answerer then skipped the mail on the
-        // strength of the flag, so this look is the only place it is found.
         match self.get(id).await {
             Ok(Some(q)) if q.state != QuestionState::Pending => Some(q),
             _ => None,
         }
     }
 
-    /// Forgets settled questions from before `cutoff`.
     pub async fn prune(&self, cutoff: &str) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
         Ok(conn.execute(

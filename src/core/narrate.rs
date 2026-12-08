@@ -1,9 +1,3 @@
-//! What the agents did, told the way a person reads it.
-//!
-//! The record says `status · failed`; the log a person looks at says
-//! "orchestrator: task failed (0.7 s): the model did not answer", with the time
-//! of day, and the whole reason behind it a keystroke away.
-
 use std::collections::HashMap;
 
 use chrono::{DateTime, Local, Utc};
@@ -12,7 +6,6 @@ use juma_tui::app::{ActivityLine, Tone};
 use crate::core::agent::Seen;
 use crate::core::events::EventKind;
 
-/// Remembers when each agent started, so that its end can say how long it took.
 #[derive(Default)]
 pub struct Narrator {
     started: HashMap<String, DateTime<Utc>>,

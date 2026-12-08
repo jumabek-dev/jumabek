@@ -1,6 +1,3 @@
-//! One mailbox per agent, kept in the database. Nothing here drops a message:
-//! the box grows until its owner reads it, and a restart finds it as it was.
-
 use std::path::Path;
 
 use chrono::Utc;
@@ -13,23 +10,16 @@ use crate::error::JumabekResult;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// Who the mail is from when no agent sent it: the core itself.
 pub const SYSTEM: &str = "system";
 
-/// Who the mail is from when the person at the keyboard wrote it.
 pub const USER: &str = "user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailKind {
-    /// More to do, from whoever started this agent or from the user.
     Instruction,
-    /// Something to know, added to the agent's own context.
     Context,
-    /// Somebody wants to know how far this agent has got.
     StatusRequest,
-    /// What a sub-agent ended with.
     ChildReport,
-    /// A note from a child (or the core), normal or urgent.
     Notify,
     Stop,
     Pause,
@@ -96,14 +86,9 @@ pub struct Mail {
     pub kind: MailKind,
     pub priority: Priority,
     pub text: String,
-    /// Rights the reader is cut down to while it answers this.
     pub narrow: Option<Grant>,
-    /// Rights the reader is given by this.
     pub widen: Option<Grant>,
-    /// The sender is unconfined, so an idle reader may start a turn for it.
     pub may_wake: bool,
-    /// The sender acts under a grant, so what it wrote is no reason for the
-    /// root to start a turn of its own.
     pub confined: bool,
 }
 
@@ -245,8 +230,6 @@ impl Mailbox {
         Ok(conn.last_insert_rowid())
     }
 
-    /// What is waiting, urgent first and oldest first within that. Nothing is
-    /// marked read.
     pub async fn pending(&self, to: &str) -> JumabekResult<Vec<Mail>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(&format!(
@@ -260,13 +243,11 @@ impl Mailbox {
         Ok(rows)
     }
 
-    /// Everything waiting, marked read.
     #[cfg(test)]
     pub async fn take(&self, to: &str) -> JumabekResult<Vec<Mail>> {
         self.take_where(to, None).await
     }
 
-    /// Only mail of these kinds, marked read; the rest stays where it is.
     pub async fn take_kinds(&self, to: &str, kinds: &[MailKind]) -> JumabekResult<Vec<Mail>> {
         self.take_where(to, Some(kinds)).await
     }
@@ -309,9 +290,6 @@ impl Mailbox {
         Ok(count as usize)
     }
 
-    /// Mail still unread for an agent that will never read it, handed to
-    /// someone else — used when children of a dead root are adopted by the new
-    /// one.
     pub async fn redirect(&self, from_agent: &str, to_agent: &str) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
         Ok(conn.execute(
@@ -320,7 +298,6 @@ impl Mailbox {
         )?)
     }
 
-    /// A note left for a job or an inbox thread, read by every run after it.
     pub async fn leave_note(&self, target: &str, text: &str) -> JumabekResult<()> {
         let conn = self.conn.lock().await;
         conn.execute(
@@ -330,7 +307,6 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Forgets mail that was read before `cutoff`. Unread mail is never touched.
     pub async fn prune(&self, cutoff: &str) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
         Ok(conn.execute(
@@ -339,7 +315,6 @@ impl Mailbox {
         )?)
     }
 
-    /// Takes back every note left for a job or an inbox thread.
     pub async fn clear_notes(&self, target: &str) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
         Ok(conn.execute("DELETE FROM agent_notes WHERE target = ?1", params![target])?)

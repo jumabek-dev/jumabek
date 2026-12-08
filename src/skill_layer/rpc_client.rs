@@ -65,8 +65,6 @@ impl SkillRpcClient {
         let mut group = ProcessGroup::new();
         group.prepare(&mut command);
 
-        // stderr is the skill's own notebook. It must never reach the terminal
-        // the interface is drawing on, so it is read here and kept in a log.
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -219,9 +217,6 @@ impl SkillRpcClient {
             }
         }
 
-        // The agent that made this call can be stopped while it waits. When it
-        // is, the skill's whole process tree goes with it: a stopped agent
-        // leaves nothing running behind it.
         let answered = {
             let exchange =
                 tokio::time::timeout(self.timeout, Self::exchange(&mut pipes, method, params));

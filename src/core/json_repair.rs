@@ -17,10 +17,6 @@ pub fn extract_json_payload(content: &str) -> String {
     escape_raw_control_chars_in_strings(&candidate)
 }
 
-/// Markdown is full of backslashes — `\|` inside a table, `\*` before a
-/// literal asterisk — and a model writing markdown into a JSON string routinely
-/// emits them unescaped, which makes the whole answer unreadable. Escape the
-/// ones JSON does not recognise and leave every real escape alone.
 pub fn repair_escapes(payload: &str) -> String {
     let mut out = String::with_capacity(payload.len());
     let mut chars = payload.chars().peekable();
@@ -48,7 +44,6 @@ pub fn repair_escapes(payload: &str) -> String {
                 }
             }
 
-            // A backslash that ends the payload cannot be a real escape.
             None => out.push_str("\\\\"),
 
             Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => out.push('\\'),

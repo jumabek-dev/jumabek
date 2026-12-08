@@ -1,7 +1,3 @@
-//! Keeping each agent's context inside its window without forgetting what fell
-//! out of it, and treating a session as one topic: summarised when it is left,
-//! found again by what it was about, corrected when the user changes their mind.
-
 use super::*;
 use crate::core::context::{BuiltContext, Folding, Profile};
 use crate::memory::StoredMessage;
@@ -26,13 +22,11 @@ const MESSAGE_CHARS: usize = 1_500;
 const RESUME_TAIL_MESSAGES: usize = 10;
 const SESSION_HITS: u32 = 5;
 
-/// Where an agent's running summary is kept, which is also what it covers.
 struct Scope {
     kind: &'static str,
     key: String,
 }
 
-/// Only the main agent, answering the user itself, owns the topic.
 pub(super) fn owns_topics(task: &TaskObject) -> bool {
     task.depth == 0 && task.origin.is_none() && reads_the_whole_session(task)
 }
@@ -122,9 +116,6 @@ impl Agent {
         }
     }
 
-    /// What this agent will be sent: its own history after whatever is already
-    /// summarised, the summary and the list of earlier topics ahead of it, and
-    /// a fresh summary first if the history has outgrown its share of the window.
     pub(super) async fn build_context(
         &self,
         ui: &mut dyn UserInterface,
@@ -190,8 +181,6 @@ impl Agent {
         context.build_with_blocks(&history, task, profile, &blocks)
     }
 
-    /// The new running summary: the old one and the messages being let go of,
-    /// written down again by the cheapest model. `None` if that failed.
     async fn fold(
         &self,
         context: &ContextBuilder,
@@ -217,8 +206,6 @@ impl Agent {
         render(transcript, cap)
     }
 
-    /// One plain-text answer from the cheapest model, `None` if it failed or
-    /// said nothing. Never an error: whoever asked has a fallback.
     async fn cheap_answer(&self, system: &str, user: &str) -> Option<String> {
         let llm = self.llm.read().await.clone();
         let mut target = target_for(&*self.config.read().await, Level::Low, None);
@@ -254,15 +241,12 @@ impl Agent {
         Some(block)
     }
 
-    /// The root has been told the user changed the subject: what has been said
-    /// so far is written up and set aside, and a new session takes the turn.
     pub(super) async fn change_topic(&self, title: &str) -> JumabekResult<()> {
         let old = self.memory.session_id();
         let rows = self.memory.root_messages_of(old).await?;
         let title = title.trim();
 
         if visible(&rows).is_empty() {
-            // Nothing has been said yet, so there is nothing to set aside.
             if !title.is_empty() {
                 self.memory
                     .edit_session_summary(old, Some(title), None, "model")
@@ -271,10 +255,6 @@ impl Agent {
             return Ok(());
         }
 
-        // The new session goes live first. Summarising takes a model call, and
-        // whatever is logged meanwhile (a sub-agent's report, say) must land in
-        // the session that carries on, not in one whose record is already
-        // being written.
         let interface = self.config.read().await.agent.interface.clone();
         self.memory
             .open_session(&interface, (!title.is_empty()).then_some(title))
@@ -282,8 +262,6 @@ impl Agent {
         self.end_session(old).await
     }
 
-    /// Writes down what a session was about, and ends it. A failed summariser
-    /// leaves a plain record of the first and last things said instead.
     async fn end_session(&self, id: i64) -> JumabekResult<()> {
         let known = self.memory.session(id).await?.unwrap_or(SessionRow {
             id,
@@ -388,8 +366,6 @@ impl Agent {
             .await
     }
 
-    /// An old session's summary stands in for everything but its last few
-    /// messages when it is picked up again.
     async fn seed_resumed(&self, row: &SessionRow) {
         if row.summary.trim().is_empty() {
             return;
@@ -450,9 +426,6 @@ impl Agent {
         self.switch_topic(id).await
     }
 
-    /// The user's own way back to an earlier topic (the cockpit's sessions
-    /// view): exactly what the model's `ResumeSession` does, minus the check
-    /// that a model is the one asking.
     pub async fn resume_session_as_user(&self, id: i64) -> String {
         self.switch_topic(id).await
     }
@@ -473,8 +446,6 @@ impl Agent {
             Err(e) => return format!("[SESSION ERROR] {}", e),
         };
 
-        // The old session goes live first, for the same reason as in
-        // `change_topic`: nothing logged while this one is summarised may be lost.
         if let Err(e) = self.memory.reopen_session(id).await {
             return format!("[SESSION ERROR] {}", e);
         }
@@ -533,8 +504,6 @@ impl Agent {
         }
     }
 
-    /// Replaces a summary and/or title; `id` 0 is the current session. Returns
-    /// the session it landed on.
     async fn edit_summary(
         &self,
         id: i64,
@@ -559,8 +528,6 @@ impl Agent {
             return Err(format!("there is no session #{}.", target));
         }
 
-        // The live session's summary is the running one, so a correction has to
-        // reach the context it reads from, not only the record.
         if target == current && !summary.is_empty() {
             let key = target.to_string();
             let upto = self
@@ -579,13 +546,10 @@ impl Agent {
         Ok(target)
     }
 
-    // What the user's own commands reach.
-
     pub async fn list_sessions(&self, limit: u32) -> JumabekResult<Vec<SessionRow>> {
         self.memory.sessions(limit).await
     }
 
-    /// What `SearchSessions` finds, as rows rather than text.
     pub async fn find_sessions(
         &self,
         query: &str,

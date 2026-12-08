@@ -1,8 +1,3 @@
-//! Context compression and topic sessions, run against the stand-in model: what
-//! the model is sent once the conversation outgrows its window, what happens to
-//! a session when the subject changes, and how an old one is found, reopened and
-//! corrected.
-
 use super::mode_tests::{
     THREE_MODELS, Ui, finished, model_serving, models_that_say, task_as, told,
 };
@@ -14,7 +9,6 @@ type Seen = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 const OLD_SUMMARY_JSON: &str =
     r#"{"title":"Принтер","summary":"Настраивали принтеры по сети","keywords":["принтер","сеть"]}"#;
 
-/// The bodies of every request a model was sent, oldest first.
 fn asked(seen: &Seen, model: &str) -> Vec<String> {
     seen.lock()
         .unwrap()
@@ -24,7 +18,6 @@ fn asked(seen: &Seen, model: &str) -> Vec<String> {
         .collect()
 }
 
-/// `low_uri` replaces where the cheap model lives, for a summariser that is down.
 async fn agent_over(db: &std::path::Path, base_uri: &str, low_uri: Option<&str>) -> Arc<Agent> {
     let low = low_uri
         .map(|uri| format!("base_uri = '{uri}'\n"))
@@ -59,11 +52,9 @@ async fn agent_with(scripts: Vec<(&'static str, Vec<String>)>) -> (Arc<Agent>, S
     (agent_over(&temp_db(), &uri, None).await, seen)
 }
 
-/// Text that costs about `tokens` tokens, starting with a tag to find it by.
 fn padded(tag: &str, tokens: usize) -> String {
     let chunk = "lorem ipsum dolor sit amet consectetur ";
     let per = crate::token_counter::count(chunk).max(1);
-    // The counter reads a repeated phrase as a little cheaper than it looks.
     format!("{tag} {}", chunk.repeat(tokens * 3 / 2 / per + 1))
 }
 
@@ -230,7 +221,6 @@ async fn a_sub_agents_context_is_compressed_on_its_own_and_not_the_roots() {
 
     let parent = agent.new_task("parent", "x".to_string()).await;
     let child = agent.new_child_task(&parent, "go on", "doer", None).await;
-    // One task, many turns: all of them share the child's task id.
     for n in 1..=6 {
         for (role, tag) in [(Role::User, "ASKED"), (Role::Assistant, "DID")] {
             agent
@@ -760,8 +750,6 @@ fn session_actions_arrive_with_their_ids_as_numbers_or_as_text() {
 
 #[tokio::test]
 async fn a_report_logged_during_a_topic_switch_reaches_the_new_session() {
-    // The model that writes the old topic's summary is the moment, mid-switch,
-    // when a sub-agent's report lands.
     let slot: Arc<std::sync::OnceLock<Arc<Agent>>> = Arc::default();
     let hook = Arc::clone(&slot);
     let (uri, _seen) = model_serving(move |model| {
@@ -994,7 +982,6 @@ async fn restore_is_refused_while_a_run_holds_the_gate() {
 async fn a_run_started_during_restore_waits_and_then_sees_reloaded_skills() {
     let (agent, seen) = agent_with(vec![("high-m", vec![finished()])]).await;
 
-    // Stands in for a restore in progress: it holds the gate.
     let restoring = agent.restoring.clone().write_owned().await;
     let started = Arc::clone(&agent);
     let run = tokio::spawn(async move {
@@ -1009,7 +996,6 @@ async fn a_run_started_during_restore_waits_and_then_sees_reloaded_skills() {
         "the model was asked during the restore"
     );
 
-    // The restore loads the skills again, then lets go.
     let mut fresh = SkillRegistry::new();
     fresh.register(Box::new(Fresh {
         metadata: jumabek_sdk::ModuleMetadata {

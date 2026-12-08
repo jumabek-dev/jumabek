@@ -13,7 +13,8 @@ pub struct ExecuteParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillRequest {
     pub id: u64,
-    pub method: String, // execute | get_metadata | health_check | available_methods
+    /// execute | get_metadata | health_check | available_methods
+    pub method: String,
     pub params: Option<String>,
 }
 

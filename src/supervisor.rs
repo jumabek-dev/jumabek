@@ -17,19 +17,15 @@ pub struct Snapshot {
     pub files: Vec<String>,
 }
 
-/// How often a file that cannot be replaced yet is tried, and how long between.
 const RESTORE_TRIES: u32 = 4;
 const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// A restore that did not finish: which files are already back, which one
-/// stopped it and which were never tried.
 #[derive(Debug, Clone)]
 pub struct RestoreFailure {
     pub snapshot: String,
     pub put_back: Vec<String>,
     pub failed: Option<String>,
     pub not_done: Vec<String>,
-    /// The snapshot of the state from just before, if it got that far.
     pub saved_before: Option<String>,
     pub cause: String,
 }
@@ -103,8 +99,6 @@ impl Supervisor {
         }
     }
 
-    /// An id no earlier snapshot has: two taken in the same second for the same
-    /// reason must not overwrite each other.
     fn fresh_id(&self, reason: &str) -> String {
         let base = format!(
             "{}_{}",
@@ -168,8 +162,6 @@ impl Supervisor {
         Ok(snapshot)
     }
 
-    /// A snapshot of one config file wherever it lives, kept with the others so
-    /// `/backups` lists it and `/restore` brings it back as config.toml.
     pub fn snapshot_config(&self, reason: &str, config: &Path) -> JumabekResult<Snapshot> {
         let id = self.fresh_id(reason);
         let target = self.backups_dir().join(&id);
@@ -223,10 +215,6 @@ impl Supervisor {
             .map_err(|failure| JumabekError::InternalError(failure.to_string()))
     }
 
-    /// Like `restore`, but a failure says exactly what was already put back and
-    /// what was not, so a half-done restore is never reported as "nothing
-    /// happened". A file that cannot be replaced (a skill still running on
-    /// Windows) is retried a few times before giving up.
     pub fn restore_steps(&self, id: &str) -> Result<Snapshot, Box<RestoreFailure>> {
         self.restore_with(id, &|from, to| std::fs::copy(from, to).map(|_| ()))
     }
@@ -337,8 +325,6 @@ impl Supervisor {
         Ok(snapshot)
     }
 
-    /// Skills that are not in the snapshot are taken away. On failure: the
-    /// names that could not be removed, and why.
     fn remove_skills_absent_from(
         &self,
         snapshot: &Snapshot,
@@ -584,7 +570,6 @@ mod tests {
         let supervisor = Supervisor::at(&dir).unwrap();
         let good = supervisor.snapshot("good-state").unwrap();
 
-        // A running skill cannot be replaced: stands in for the locked .exe.
         let locked = |from: &Path, to: &Path| {
             if to.ends_with("alpha.exe") {
                 Err(std::io::Error::other("file is in use"))

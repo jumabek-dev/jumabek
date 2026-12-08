@@ -54,7 +54,6 @@ pub fn load() -> JumabekResult<Option<Secrets>> {
     load_from(&path)
 }
 
-/// The secrets file at an exact path; `None` when there is no file there yet.
 pub fn load_from(path: &std::path::Path) -> JumabekResult<Option<Secrets>> {
     if !path.is_file() {
         return Ok(None);
@@ -72,21 +71,15 @@ pub fn load_from(path: &std::path::Path) -> JumabekResult<Option<Secrets>> {
     Ok(Some(secrets))
 }
 
-/// A secret the user can type: which one, never its value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// `[llm] api_key`
     Llm,
-    /// `[llm.levels] <level>`
     LlmLevel(Level),
-    /// `[voice] groq_api_key`
     Voice,
-    /// `[skills.<name>] <key>`
     Skill { name: String, key: String },
 }
 
 impl Target {
-    /// `llm`, `llm.<level>`, `voice` or `skills.<name>.<key>`.
     pub fn parse(text: &str) -> Result<Target, String> {
         let text = text.trim();
         let parts: Vec<&str> = text.split('.').collect();
@@ -132,7 +125,6 @@ impl Target {
         }
     }
 
-    /// What it is, in a sentence the person typing it can use.
     pub fn describe(&self) -> String {
         match self {
             Target::Llm => "the API key for the language model".to_string(),
@@ -144,7 +136,6 @@ impl Target {
         }
     }
 
-    /// The `[table]` and key it lives under in secrets.toml.
     fn place(&self) -> (String, String) {
         match self {
             Target::Llm => ("llm".to_string(), "api_key".to_string()),
@@ -158,8 +149,6 @@ impl Target {
         self.value_in(secrets).is_some_and(|v| !v.trim().is_empty())
     }
 
-    /// What the file holds for this target. Only ever handed to the one who
-    /// is allowed to read it.
     pub fn value_in<'a>(&self, secrets: &'a Secrets) -> Option<&'a str> {
         match self {
             Target::Llm => secrets.llm.api_key.as_deref(),
@@ -182,7 +171,6 @@ fn is_key_name(key: &str) -> bool {
         && !key.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Every secret that is set, by name. Never a value.
 pub fn names_set(secrets: &Secrets) -> Vec<String> {
     let mut names = Vec::new();
     if Target::Llm.is_set_in(secrets) {
@@ -206,8 +194,6 @@ pub fn names_set(secrets: &Secrets) -> Vec<String> {
     names
 }
 
-/// One line per secret worth showing: its name and whether it is set. Never a
-/// value. `declared` is the (skill, key) pairs skills say they need as secrets.
 pub fn list_lines(stored: Option<&Secrets>, declared: &[(String, String)]) -> Vec<String> {
     let empty = Secrets {
         llm: LlmSecrets::default(),
@@ -249,9 +235,6 @@ fn env_is_set(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
 }
 
-/// Writes one secret into the file at `path`, creating it (readable by its
-/// owner only, where the platform has such a thing) if it is not there yet.
-/// Everything else in the file stays as it was.
 pub fn write(path: &std::path::Path, target: &Target, value: &str) -> JumabekResult<()> {
     let value = value.trim();
     if value.is_empty() {
@@ -269,7 +252,6 @@ pub fn write(path: &std::path::Path, target: &Target, value: &str) -> JumabekRes
     })
 }
 
-/// Takes one secret out of the file. Not being there is not an error.
 pub fn remove(path: &std::path::Path, target: &Target) -> JumabekResult<()> {
     if !path.is_file() {
         return Ok(());
@@ -281,8 +263,6 @@ pub fn remove(path: &std::path::Path, target: &Target) -> JumabekResult<()> {
 }
 
 fn edit(path: &std::path::Path, change: impl FnOnce(&str) -> String) -> JumabekResult<()> {
-    // A file that is there but cannot be read is not an empty one: writing
-    // over it would destroy what it holds.
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -296,7 +276,6 @@ fn edit(path: &std::path::Path, change: impl FnOnce(&str) -> String) -> JumabekR
     };
     let updated = change(&existing);
 
-    // Never leave a file the next load could not read.
     toml::from_str::<Secrets>(&updated).map_err(|e| {
         JumabekError::ConfigError(format!(
             "secrets.toml would no longer parse after this change ({}); nothing was written",

@@ -1,15 +1,8 @@
-//! What the arguments of commands can be right now, read from the core's own
-//! queries, for the Tab key and the hint after a command name. Each read is
-//! small (a table, a folder listing, a cache file), so the lists are made fresh
-//! before each prompt.
-
 use juma_tui::commands::{Candidate, Hints};
 
 use crate::core::agent::Agent;
 use crate::skill_layer::{loader, metadata_cache};
 
-/// Snapshots, newest first, each with when it was taken and why. `None` when
-/// they cannot be read.
 pub fn backups() -> Option<Vec<Candidate>> {
     let all = crate::supervisor::Supervisor::open()
         .and_then(|s| s.list())
@@ -24,7 +17,6 @@ pub fn backups() -> Option<Vec<Candidate>> {
     )
 }
 
-/// The settings `/set` can change, by path.
 pub fn settings() -> Vec<Candidate> {
     crate::configs::settings::SHOWN
         .iter()
@@ -32,8 +24,6 @@ pub fn settings() -> Vec<Candidate> {
         .collect()
 }
 
-/// The secrets that can be typed: the fixed ones, and the keys installed skills
-/// declare secret.
 pub fn secrets() -> Vec<Candidate> {
     let mut out = vec![
         Candidate::new("llm", "the language model's API key"),
@@ -57,7 +47,6 @@ pub fn secrets() -> Vec<Candidate> {
     out
 }
 
-/// Everything, for the plain terminal's prompt.
 pub async fn gather(agent: &Agent) -> Hints {
     let agents = agent
         .agent_tree()

@@ -1,7 +1,3 @@
-//! What a full-screen interface shows about the agent at a glance, read in one
-//! go: skills, who is working below the root, scheduled jobs, how many facts
-//! are remembered, and which model each role answers with.
-
 use super::*;
 use crate::core::agents::Kind;
 
@@ -31,17 +27,7 @@ pub struct Glance {
 }
 
 impl Agent {
-    /// Goes back to a snapshot of the install: config, prompt and skills.
-    ///
-    /// Refused while anything is working (the root's turn, a sub-agent, a job,
-    /// an inbox run): they use skills, and a skill that is running cannot be
-    /// replaced. Otherwise every skill process is stopped first, the files are
-    /// put back, and the config and the skills are loaded again, as at
-    /// startup. Returns what was done, line by line; on failure the message
-    /// says what was already put back and what was not.
     pub async fn restore_snapshot(&self, id: &str) -> Result<Vec<String>, String> {
-        // Taken without queueing: a run that holds the gate (and may be about
-        // to start another inside itself) is never waited on, only refused.
         let Ok(_gate) = Arc::clone(&self.restoring).try_write_owned() else {
             return Err(
                 "not restored: a turn, job, inbox request or agent is still working. \
@@ -50,8 +36,6 @@ impl Agent {
             );
         };
 
-        // Held from here until after the skills are loaded again: whatever
-        // starts meanwhile waits for it and then sees the restored install.
         let busy = self.agents.running().await;
         if !busy.is_empty() {
             return Err(format!(
@@ -65,7 +49,6 @@ impl Agent {
             ));
         }
 
-        // Dropping the skills stops their processes and everything they started.
         let old = std::mem::replace(
             &mut *self.registry.write().await,
             crate::skill_layer::SkillRegistry::new(),
@@ -85,8 +68,6 @@ impl Agent {
             .map_err(|e| format!("the restore did not run: {}", e))
             .and_then(|outcome| outcome);
 
-        // Whatever happened to the files, the agent must not be left without
-        // the skills that are on disk now.
         let reloaded = self.reload().await;
         let loaded = self.load_installed_skills().await;
 

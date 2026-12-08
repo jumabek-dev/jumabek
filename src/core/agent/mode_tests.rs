@@ -1,7 +1,3 @@
-//! The agent loop and the work modes, run for real against a stand-in for the
-//! model: a small local server that answers every request with the next line of
-//! a script.
-
 use super::*;
 use jumabek_sdk::{MethodInfo, ModuleMetadata};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,8 +40,6 @@ impl SkillModule for Tool {
     }
 }
 
-/// A user interface that records what it was asked and answers every
-/// permission request the same way.
 pub(super) struct Ui {
     says_yes: bool,
     permissions: Vec<String>,
@@ -107,9 +101,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Answers each request with whatever `choose` says for the model it names,
-/// and keeps a note of every request: the model, and the whole body. Returns the
-/// address to put in `[llm] base_uri`.
 pub(super) async fn model_serving(
     choose: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
@@ -189,8 +180,6 @@ pub(super) async fn model_serving(
     (format!("http://127.0.0.1:{port}"), seen)
 }
 
-/// Answers each request with the next script line, and the last one for ever
-/// after. Returns the address to put in `[llm] base_uri`.
 async fn model_that_says(script: Vec<String>) -> String {
     model_that_says_noting(script).await.0
 }
@@ -205,8 +194,6 @@ pub(super) async fn model_that_says_noting(
     .await
 }
 
-/// Each model name has a script of its own, so agents running side by side
-/// are not answered out of turn. A model with no script says it is finished.
 pub(super) async fn models_that_say(
     scripts: Vec<(&'static str, Vec<String>)>,
 ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
@@ -249,7 +236,6 @@ async fn agent_in(mode: WorkMode, base_uri: &str) -> (Arc<Agent>, Arc<AtomicUsiz
     agent_with(mode, base_uri, "").await
 }
 
-/// `extra` is more config.toml, appended after the sections the test needs.
 async fn agent_with(mode: WorkMode, base_uri: &str, extra: &str) -> (Arc<Agent>, Arc<AtomicUsize>) {
     let db = std::env::temp_dir().join(format!("jumabek-modes-{}.db", uuid::Uuid::new_v4()));
     let text = format!(
@@ -325,7 +311,6 @@ pub(super) fn unattended() -> Grant {
     }
 }
 
-/// What the model is told after one turn's actions.
 pub(super) async fn told(
     agent: &Agent,
     ui: &mut Ui,
@@ -1056,15 +1041,11 @@ async fn a_doer_may_spawn_a_reader() {
     assert!(!said.contains("[ROLE"), "{said}");
 }
 
-// ---- what a delegated agent needs confirmed goes to the user
-
-/// A sub-agent of the user's own root, working in the mode the agent is in.
 async fn delegate(agent: &Agent, role: &str) -> TaskObject {
     let root = task_as(agent, roles::ORCHESTRATOR).await;
     agent.new_child_task(&root, "do it", role, None).await
 }
 
-/// What the model was told, and what the interface was asked directly.
 type Outcome = (String, Vec<String>);
 
 fn run_meanwhile(

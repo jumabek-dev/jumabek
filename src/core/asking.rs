@@ -2,11 +2,6 @@ use std::collections::HashMap;
 
 use tokio::sync::{Mutex, oneshot};
 
-/// A permission a detached agent needs and cannot grant itself. It waits on the
-/// answer, so every one of these must end in a verdict — an allow, a refusal, or
-/// the clock running out. None of them may simply be dropped.
-/// What is being asked. A permission needs a yes or a no; a question needs an
-/// answer in words, and there is no sensible default for either.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
     Permission {
@@ -18,17 +13,16 @@ pub enum Ask {
         message: String,
         options: Vec<String>,
     },
-    /// A secret only the person at the keyboard can type, asked for by name
-    /// (`skills.telegram_bot.bot_token`, `llm`). The answer is `Reply::Secret`.
-    Secret { target: String, why: String },
+    Secret {
+        target: String,
+        why: String,
+    },
 }
 
 #[derive(Clone, PartialEq)]
 pub enum Reply {
     Allowed(bool),
     Said(String),
-    /// What was typed into a masked field. Never printed: `Debug` hides it, and
-    /// nothing builds one from words typed on a command line.
     Secret(String),
 }
 
@@ -48,8 +42,6 @@ pub struct Wanted {
     pub asked_by: String,
     pub role: Option<String>,
     pub ask: Ask,
-    /// Meant for the person at the keyboard and nobody else: no agent, however
-    /// senior, may settle it with `Decide`.
     pub user_only: bool,
 }
 
@@ -126,8 +118,6 @@ fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// Only an explicit yes is permission. A refusal, an answer in the wrong shape,
-/// and nobody answering at all are each a no — silence must never be consent.
 pub fn granted(reply: Option<&Reply>) -> bool {
     matches!(reply, Some(Reply::Allowed(true)))
 }
@@ -142,7 +132,6 @@ impl Waiting {
         Waiting::default()
     }
 
-    /// Register a request and hand back the end to wait on.
     pub async fn open(&self, wanted: Wanted) -> oneshot::Receiver<Reply> {
         let (tx, rx) = oneshot::channel();
         self.open
@@ -152,14 +141,9 @@ impl Waiting {
         rx
     }
 
-    /// Answer one. False means there was no such request — already answered,
-    /// already timed out, or an id that never existed.
     pub async fn answer(&self, id: &str, reply: Reply) -> Option<Wanted> {
         let waiting = self.open.lock().await.get(id).map(|(w, _)| w.clone())?;
 
-        // A question needs words and a permission needs a verdict. Answering one
-        // in the shape of the other would leave the asker stuck, so refuse it and
-        // leave the request open for a proper answer.
         let fits = matches!(
             (&waiting.ask, &reply),
             (Ask::Permission { .. }, Reply::Allowed(_))
@@ -176,13 +160,10 @@ impl Waiting {
         Some(wanted)
     }
 
-    /// One request, still open, without settling it.
     pub async fn peek(&self, id: &str) -> Option<Wanted> {
         self.open.lock().await.get(id).map(|(w, _)| w.clone())
     }
 
-    /// Give up on one without answering it, so a request whose asker has gone
-    /// does not sit in the list forever.
     pub async fn close(&self, id: &str) {
         self.open.lock().await.remove(id);
     }

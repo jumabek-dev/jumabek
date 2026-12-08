@@ -1,4 +1,3 @@
-// Renders the demo session into frames for the HTML preview. Demo data only.
 use juma_tui::{
     app::{App, View},
     theme, view,

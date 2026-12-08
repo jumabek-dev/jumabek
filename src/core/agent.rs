@@ -38,9 +38,6 @@ const SKILL_METHOD_BUDGET: usize = 2_000;
 
 const THREAD_MESSAGES: u32 = 60;
 
-/// Rings the terminal, which badges the tab for somebody who is not looking.
-/// How much of a board entry a notification carries.
-/// The most board entries one read returns.
 const BOARD_PAGE_MAX: usize = 50;
 
 const BOARD_EXCERPT_CHARS: usize = 120;
@@ -237,20 +234,12 @@ pub struct Agent {
     events: EventLog,
     urgent: tokio::sync::Notify,
     root_turn: tokio::sync::Mutex<()>,
-    /// Every top-level run (a turn, a job, an inbox request, a sub-agent, a
-    /// resumed agent) holds a read guard for as long as it lasts. A restore of
-    /// a snapshot takes the write side with `try_write` only (never queued, so
-    /// a run that starts another inside itself cannot deadlock on it), and so
-    /// nothing runs while skills are stopped, replaced and loaded again.
     restoring: Arc<tokio::sync::RwLock<()>>,
     board: crate::core::board::Board,
     questions: crate::core::questions::Questions,
     memberships: RwLock<std::collections::HashMap<String, String>>,
     project: RwLock<Option<String>>,
     waiting: crate::core::asking::Waiting,
-    /// What each installed skill was last started with, so a changed setting or
-    /// secret is noticed (the secrets file is read fresh every time, so it
-    /// cannot be compared with itself).
     applied: RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>,
 }
 
@@ -352,7 +341,6 @@ impl Agent {
         self.apply_config(fresh).await
     }
 
-    /// Takes `fresh` into use: what changed is returned, one line each.
     async fn apply_config(&self, fresh: Config) -> JumabekResult<Vec<String>> {
         let mut changed: Vec<String> = Vec::new();
 
@@ -435,8 +423,6 @@ impl Agent {
             .await
     }
 
-    /// Starts again every skill whose settings are not the ones it was started
-    /// with. `binary_of` says where a skill's binary is.
     async fn respawn_skills(
         &self,
         fresh: &Config,
@@ -461,8 +447,6 @@ impl Agent {
 
             match current {
                 Some(current) if current == wanted => continue,
-                // Registered after startup by a path that did not note its
-                // settings: take these as the baseline rather than guess.
                 None => {
                     self.applied.write().await.insert(name, wanted);
                     continue;
@@ -486,7 +470,6 @@ impl Agent {
         restarted
     }
 
-    /// The role `task` works as. A task nobody gave a role acts as a doer.
     async fn role_of(&self, task: &TaskObject) -> roles::Role {
         let config = self.config.read().await;
         task.role
@@ -567,10 +550,7 @@ impl Agent {
     }
 
     pub async fn handle(&self, ui: &mut dyn UserInterface, request: String) -> JumabekResult<()> {
-        // The root does one thing at a time: a turn the user starts and a turn
-        // an urgent note starts wait for each other rather than running together.
         let _turn = self.root_turn.lock().await;
-        // Before the task is built: it describes the skills that are installed.
         let _gate = self.restoring.read().await;
         let task_id = uuid::Uuid::new_v4().to_string();
         let task = self.new_task(&task_id, request).await;
@@ -586,8 +566,6 @@ impl Agent {
         self.run_as(ui, task, AgentState::Running)
     }
 
-    /// `starting` is `Paused` for an agent that was held when the program last
-    /// stopped: it picks up held.
     fn run_as<'a>(
         &'a self,
         ui: &'a mut dyn UserInterface,
@@ -598,16 +576,12 @@ impl Agent {
         let caller = task.agent_id.clone();
         let parent = crate::skill_layer::current_caller();
         Box::pin(crate::skill_layer::CALLER.scope(caller, async move {
-            // Waits while a snapshot is being restored, then runs with the
-            // skills that were loaded again.
             let _gate = self.restoring.read().await;
             let handle = self.register_task(&task, parent, starting).await;
             self.watched(ui, task, handle).await
         }))
     }
 
-    /// For an agent that was written down before it started running, so that
-    /// whoever started it can address it from the moment it exists.
     fn run_registered<'a>(
         &'a self,
         ui: &'a mut dyn UserInterface,
@@ -627,8 +601,6 @@ impl Agent {
     ) -> crate::core::agents::Handle {
         let kind = kind_of(task);
 
-        // A job or an inbox run belongs to the process rather than to whoever
-        // happened to be talking when it started, and reports to the root.
         let parent = match kind {
             AgentKind::Main => None,
             AgentKind::Job | AgentKind::Inbox => Some(self.session_id.clone()),
@@ -771,9 +743,6 @@ impl Agent {
                     }
                 } => return Ok(Ended::stopped(STOPPED.to_string())),
             };
-            // The user moved to another subject: the topic so far is written up
-            // and closed before this turn is logged, so that what they just said
-            // belongs to the new session. Nobody is asked and nothing is shown.
             if let Some(change) = &reply.response.topic_changed
                 && sessions::owns_topics(&task)
                 && let Err(e) = self.change_topic(&change.title).await
@@ -850,8 +819,6 @@ impl Agent {
                         }
                         if is_circling(&recent_calls) {
                             recent_calls.clear();
-                            // With no iteration budget to run out, the only thing
-                            // that can break a loop is the model being told it is in one.
                             system_response.push_str(CIRCLING_NOTE);
                         }
                     } else {
@@ -918,9 +885,6 @@ impl Agent {
         }
     }
 
-    /// Runs one request, painting the answer as it arrives when the interface
-    /// draws that way. The request future and the screen writes take turns on
-    /// this task, so no part of the interface has to be shared across threads.
     async fn ask_once(
         &self,
         ui: &mut dyn UserInterface,
@@ -953,8 +917,6 @@ impl Agent {
             }
         };
 
-        // The same rule the loop uses to decide whether an answer is worth
-        // showing, applied here so a stall is wiped rather than left on screen.
         match &outcome {
             Ok(reply)
                 if !reply.response.message.trim().is_empty() && !is_stall(&reply.response) =>
@@ -1069,8 +1031,6 @@ impl Agent {
         child
     }
 
-    /// Counts a turn against the group, for the panel. A group is never stopped
-    /// for taking too many of them.
     async fn count_group_iteration(&self, task: &TaskObject) {
         let Some(group) = &task.group else {
             return;
@@ -1163,9 +1123,6 @@ impl Agent {
         }
     }
 
-    /// Reads the board: by default only what is new since this agent last
-    /// looked, a few entries at a time; `history` (or `history 2` for the page
-    /// before) pages through everything.
     async fn read_board(
         &self,
         task: &TaskObject,
@@ -1246,8 +1203,6 @@ impl Agent {
         }
     }
 
-    /// Tells the members a board entry is for that it is there, with a short
-    /// excerpt rather than the body. Returns how many were told.
     async fn tell_board_members(
         &self,
         task: &TaskObject,
@@ -1407,8 +1362,6 @@ impl Agent {
         )
     }
 
-    /// The target of a question answers it: the answer goes to the asker's
-    /// mailbox without the asker having to ask again.
     async fn answer_agent(&self, task: &TaskObject, question_id: &str, text: &str) -> String {
         let id = question_id.trim().trim_start_matches('#');
         if text.trim().is_empty() {
@@ -1486,8 +1439,6 @@ impl Agent {
         }
     }
 
-    /// An agent that has ended will never answer what it was asked, so whoever
-    /// asked is told so.
     async fn report_unanswered(&self, agent_id: &str) {
         let Ok(lost) = self.questions.abandon(agent_id).await else {
             return;
@@ -1508,10 +1459,6 @@ impl Agent {
         }
     }
 
-    /// A detached agent cannot reach a keyboard, but it is not on its own. The
-    /// request goes to whoever spawned it and to the person at the terminal, and
-    /// the agent waits for one of them. Nobody answering settles nothing: a
-    /// permission is refused and a question comes back unanswered.
     async fn ask_upward(
         &self,
         task: &TaskObject,
@@ -1537,8 +1484,6 @@ impl Agent {
         };
         let answer = self.waiting.open(wanted).await;
 
-        // The bell is what reaches somebody who has walked away: terminals
-        // badge the tab or flash for it, and nothing else here can.
         self.tell(format!("{}  ? {} · {}", BELL, said, how));
 
         if let Some(parent) = self.parent_of(&task.agent_id).await {
@@ -1562,8 +1507,6 @@ impl Agent {
             .await
     }
 
-    /// Waits, reminding once before giving up. A question that dies quietly is
-    /// worse than one that was refused: the person never learns it was asked.
     async fn wait_for_an_answer(
         &self,
         answer: tokio::sync::oneshot::Receiver<crate::core::asking::Reply>,
@@ -1614,12 +1557,7 @@ impl Agent {
         self.waiting.outstanding().await
     }
 
-    /// Whether `task` may settle a request: the agent that spawned the asker
-    /// may, and the root may while somebody is at the keyboard. Nothing in a
-    /// turn nobody is watching may, since it would be answering for the user.
     async fn may_settle(&self, task: &TaskObject, wanted: &crate::core::asking::Wanted) -> bool {
-        // A request meant for the user is the user's to settle, whoever is asking
-        // on their behalf.
         if wanted.user_only {
             return false;
         }
@@ -1632,10 +1570,6 @@ impl Agent {
         kind_of(task) == AgentKind::Main
     }
 
-    /// Whether the user is behind this agent: it descends from a turn they
-    /// started, and nothing in the line is a job, an inbox run or an unattended
-    /// turn. A job or inbox run began on its own, so neither it nor anything it
-    /// spawned has the user behind it.
     async fn user_is_behind(&self, task: &TaskObject) -> bool {
         if control::unattended() || task.unattended {
             return false;
@@ -1657,16 +1591,10 @@ impl Agent {
         true
     }
 
-    /// Manual mode, an agent the user's own root delegated to: what it needs
-    /// confirmed goes to the user, not to the model above it and not to a
-    /// detached interface that would refuse for want of anybody to ask.
     async fn asks_the_user(&self, task: &TaskObject) -> bool {
         task.depth > 0 && task.mode == WorkMode::Manual && self.user_is_behind(task).await
     }
 
-    /// Puts a request to the person at the keyboard and waits as long as it
-    /// takes: there is no clock on it. Stopping the agent is the only other way
-    /// out, and it leaves the request refused. No agent may settle it for them.
     async fn ask_the_user(
         &self,
         task: &TaskObject,
@@ -1700,12 +1628,10 @@ impl Agent {
             _ = crate::core::control::cancelled_here() => None,
         };
 
-        // Answered, this is already gone. Stopped, it must not linger in the list.
         self.waiting.close(&id).await;
         reply
     }
 
-    /// What is waiting that this agent is allowed to settle.
     async fn outstanding_for(&self, task: &TaskObject) -> Vec<crate::core::asking::Wanted> {
         let mut mine = Vec::new();
         for wanted in self.waiting.outstanding().await {
@@ -1982,7 +1908,6 @@ impl Agent {
         response: &AgentResponse,
         raw_content: &str,
     ) -> JumabekResult<()> {
-        // What a secret read returned reached the model; the record never has it.
         let mut recorded_task = task.clone();
         if let Some(text) = &mut recorded_task.system_response {
             *text = setup::withhold_secret_values(text);
@@ -2036,9 +1961,6 @@ impl Agent {
         let mut recorded = 0;
 
         for stage in &plan.stages {
-            // The step before this one has finished: whatever it produced is
-            // written down, and this is a place where the agent can be stopped,
-            // held, or asked how it is doing.
             for result in &results[recorded..] {
                 let result = setup::withhold_secret_values(result);
                 self.note(&task.agent_id, EventKind::Result, &result).await;
@@ -2049,9 +1971,6 @@ impl Agent {
                 return Ok(StepOutcome::Aborted(STOPPED.to_string()));
             }
 
-            // A refusal is a result, not the end of the task. An agent told it
-            // may not do something can finish with what it has and say so; one
-            // whose task is killed loses everything it did up to that point.
             let mut refused = false;
             for action in stage_actions(stage) {
                 if let Some(refusal) = refuse_outside_grant(task, action) {
@@ -2080,9 +1999,6 @@ impl Agent {
 
                 let flagged = safety::classify(args);
 
-                // Only manual mode ever puts a safety match to somebody. Every other
-                // mode has decided ahead of time that nobody is asked, and a match
-                // is not something to talk past.
                 if task.mode.refuses_safety_matches() {
                     if let Some(verdict) = flagged {
                         results.push(format!(
@@ -2166,8 +2082,6 @@ impl Agent {
                         continue;
                     };
 
-                    // A skill that cannot work without a key is not called: the
-                    // model is told what is missing and how to get it supplied.
                     if let Some(needed) = self.setup_needed(skill.get_metadata()).await {
                         drop(registry);
                         if !self.user_is_behind(task).await {
@@ -2270,8 +2184,6 @@ impl Agent {
                 ActionType::PromptToUser { message, options } => {
                     self.agents.waiting(&task.agent_id, true).await;
 
-                    // A copy working on its own has no keyboard, but the question
-                    // is still worth putting to somebody. It goes up and waits.
                     if nobody_to_ask(task) {
                         use crate::core::asking::{Ask, Reply};
 
@@ -2606,8 +2518,6 @@ impl Agent {
                         continue;
                     }
 
-                    // Only the orchestrator hands out work wider than its own
-                    // limits; anybody else would be escaping them by proxy.
                     let mine = self.role_of(task).await;
                     if mine.name != roles::ORCHESTRATOR {
                         let asked = if wanted.is_empty() {
@@ -2771,9 +2681,6 @@ impl Agent {
                         crate::core::asking::Reply::Said(answer.trim().to_string())
                     };
 
-                    // A parent settling this for the user must have actually asked
-                    // them. It has a keyboard; a detached one does not, and passing
-                    // the question further up is what Decide is for.
                     let text = match self.decide(named, reply).await {
                         Some(said) => format!(
                             "[DECIDED] #{} — {} {}. The agent was waiting on this and is moving \
@@ -2869,8 +2776,6 @@ impl Agent {
                         let allowed = if auto {
                             true
                         } else if self.asks_the_user(task).await {
-                            // The builder is always a sub-agent; its detached
-                            // interface cannot ask, so the user is asked directly.
                             self.agents.waiting(&task.agent_id, true).await;
                             let reply = self
                                 .ask_the_user(
@@ -3087,8 +2992,6 @@ impl Agent {
         ))
     }
 
-    /// Whether `module` may knock on the inbox: asked of the user, except in
-    /// auto mode, where nobody is asked.
     async fn approve_inbox_key(
         &self,
         ui: &mut dyn UserInterface,
@@ -3199,7 +3102,6 @@ impl Agent {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_job(
         &self,
         ui: &mut dyn UserInterface,
@@ -3364,7 +3266,6 @@ impl Agent {
         }
     }
 
-    /// Why the work mode forbids `action`, in words the model can act on.
     async fn refuse_by_mode(&self, task: &TaskObject, action: &ActionType) -> Option<String> {
         let declared = match action {
             ActionType::ExecuteModule { module, method, .. } => {
@@ -3380,8 +3281,6 @@ impl Agent {
         roles::refusal(&self.role_of(task).await, action, declared)
     }
 
-    /// What a skill said about a method: `Some(true)` only when it declared the
-    /// method read-only. `None` when there is no such skill.
     async fn method_is_read_only(&self, module: &str, method: &str) -> Option<bool> {
         let registry = self.registry.read().await;
         let skill = registry.get(module)?;
@@ -3394,7 +3293,6 @@ impl Agent {
         )
     }
 
-    /// Manual mode: the person at the keyboard says yes to this one command.
     async fn confirm_command(
         &self,
         ui: &mut dyn UserInterface,
@@ -3461,7 +3359,6 @@ Blocked by a safety rule: {}.",
         );
         let asks_the_user = self.asks_the_user(task).await;
 
-        // Nobody is behind a job or an inbox run to override a safety rule.
         if task.grant.is_some() && !asks_the_user {
             return Ok(Some(StepOutcome::Aborted(format!(
                 "[NOT GRANTED] a safety rule stops this ({}), and nobody is there to \
@@ -3819,17 +3716,11 @@ fn stage_actions(stage: &planner::Stage) -> Vec<&ActionType> {
     }
 }
 
-/// Whether there is anybody who could answer a question from this task. A
-/// background job runs when nobody is at the keyboard; a spawned copy runs
-/// detached, on an interface with nobody behind it.
 fn nobody_to_ask(task: &TaskObject) -> bool {
     task.grant.is_some() || task.depth > 0
 }
 
 fn refuse_outside_grant(task: &TaskObject, action: &ActionType) -> Option<String> {
-    // Questions and requests for permission are not refused here. They go up to
-    // whoever started this and to the person at the terminal, and the agent waits
-    // — see `ask_upward`. What is refused here is reaching past a grant.
     let grant = task.grant.as_ref()?;
 
     match action {
@@ -3909,8 +3800,6 @@ fn child_report(errand: &str, took: std::time::Duration, outcome: &JumabekResult
             ended.text.trim()
         ),
 
-        // It ran, it stopped early, and it said why. That is not a crash and the
-        // parent should read the reason rather than assume the work is done.
         Ok(ended) => format!(
             "the agent you spawned for '{}' gave up after {:.0}s and did NOT finish. It said: \
              {}. Decide whether to do the rest yourself, spawn another one with what it was \
@@ -3981,8 +3870,6 @@ fn decide_grant(
     }
 }
 
-/// How a run ended, so whoever spawned it can tell an answer from a surrender.
-/// Both come back as text; only one of them means the work was done.
 #[derive(Debug, Clone)]
 pub struct Ended {
     pub text: String,
@@ -4021,8 +3908,6 @@ fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// What the record says when an agent's run is over. A run that did not end
-/// well says why: "failed" alone leaves whoever reads it nothing to act on.
 fn closing_note(outcome: &JumabekResult<Ended>, stopped: bool) -> String {
     match (outcome, stopped) {
         (_, true) => "stopped".to_string(),
@@ -4467,8 +4352,6 @@ mod subagent_tests {
             risk_level: "medium".to_string(),
         };
 
-        // Not a refusal: it goes up to whoever spawned it and to the person at
-        // the terminal, and the copy waits for one of them.
         for task in [detached(1, None), detached(0, Some(Grant::default()))] {
             assert!(
                 refuse_outside_grant(&task, &asking).is_none(),

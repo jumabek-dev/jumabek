@@ -2,7 +2,6 @@ use std::path::Path;
 
 use crate::error::{JumabekError, JumabekResult};
 
-/// `value` as a TOML string, quoted and escaped.
 pub fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
 }
@@ -11,8 +10,6 @@ pub fn put_entry(text: &str, table: &str, key: &str, value: &str) -> String {
     put_raw(text, table, key, &toml_string(value))
 }
 
-/// Takes `key` out of `[table]`, leaving everything else as it was. The table
-/// header stays even if it ends up empty.
 pub fn remove_entry(text: &str, table: &str, key: &str) -> String {
     let header = format!("[{}]", table);
     let Some(start) = find_header(text, &header) else {
@@ -31,8 +28,6 @@ pub fn remove_entry(text: &str, table: &str, key: &str) -> String {
     format!("{}{}{}", &text[..body_start], kept, &text[body_end..])
 }
 
-/// Sets `key` in `[table]` to `raw`, which is already TOML (`"text"`, `5`,
-/// `true`). Comments, ordering and every other line stay as they were.
 pub fn put_raw(text: &str, table: &str, key: &str, raw: &str) -> String {
     let line = format!("{} = {}", key, raw);
     let header = format!("[{}]", table);

@@ -1,6 +1,3 @@
-//! The one switch every running agent carries. Stopping an agent flips it, and
-//! everything underneath — the model request, a skill call, a wait — watches it.
-
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -37,7 +34,6 @@ impl Cancel {
         *self.flag.borrow()
     }
 
-    /// Resolves once, and for ever after, when the switch is flipped.
     pub async fn cancelled(&self) {
         let mut watching = self.flag.subscribe();
         loop {
@@ -52,8 +48,6 @@ impl Cancel {
 }
 
 tokio::task_local! {
-    /// The switch of the agent whose task this is. A skill call reads it to
-    /// know it should kill its process and give up.
     pub static CANCEL: Cancel;
 }
 
@@ -61,8 +55,6 @@ pub fn current_cancel() -> Option<Cancel> {
     CANCEL.try_with(Cancel::clone).ok()
 }
 
-/// Like `cancelled`, but for code that may run outside any agent: with no
-/// switch in scope it never resolves.
 pub async fn cancelled_here() {
     match current_cancel() {
         Some(switch) => switch.cancelled().await,

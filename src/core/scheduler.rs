@@ -24,11 +24,6 @@ impl Notifier for PlainNotifier {
     }
 }
 
-/// Everything that speaks from a background task — a job, an agent working on
-/// its own, the inbox — goes through here, and none of it is allowed to land in
-/// the middle of an answer being written to the screen. While the gate is held
-/// the lines queue up in the order they were said, and they are let out in that
-/// order once the screen is free.
 pub struct SharedNotifier {
     inner: std::sync::RwLock<Arc<dyn Notifier>>,
     held: std::sync::atomic::AtomicUsize,
@@ -54,8 +49,6 @@ impl SharedNotifier {
         }
     }
 
-    /// Nothing reaches the screen until the matching `release`. Holds nest, so a
-    /// turn inside a turn does not open the gate early.
     pub fn hold(&self) {
         self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -109,9 +102,6 @@ impl Notifier for SharedNotifier {
             return;
         };
 
-        // Something shouting must not grow the queue without end. Keep the
-        // newest, drop the oldest, and say once that some were dropped — the
-        // one thing worse than late news is news that vanished quietly.
         while queued.len() >= QUEUE_LIMIT {
             queued.remove(0);
             self.dropped
@@ -143,8 +133,6 @@ pub fn subagent_ui(notifier: Arc<dyn Notifier>, agent_id: &str) -> impl UserInte
     }
 }
 
-/// For a turn the root takes on its own, with nobody typing: what it says goes
-/// out as lines, and what it would ask is refused like anywhere else detached.
 pub fn root_ui(notifier: Arc<dyn Notifier>) -> impl UserInterface {
     DetachedUi {
         notifier,

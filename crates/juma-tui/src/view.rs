@@ -13,8 +13,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// Wraps text to `width` columns. Line breaks in the text stay, long words are
-/// cut rather than lost, and the indent of a line is kept.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = vec![];
@@ -48,7 +46,6 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
                     fresh = true;
                     continue;
                 }
-                // A word wider than the line: cut it where the line ends.
                 let room = width.saturating_sub(have).max(1);
                 let mut head = String::new();
                 let mut used = 0;
@@ -103,7 +100,6 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// A short bar that rises with the level, 0.0 to 1.0.
 pub fn meter(level: f32, cells: usize) -> String {
     (0..cells)
         .map(|k| {
@@ -134,8 +130,6 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-/// What fits at this size. Everything that does not fit stays reachable
-/// through a view (F1..F4, the palette, or the matching slash command).
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     pub w: u16,
@@ -144,8 +138,8 @@ pub struct Plan {
     pub side: bool,
     pub tree: bool,
     pub activity: bool,
-    pub header_full: bool,  // roles, tokens, "demo data"
-    pub header_level: bool, // work mode in full
+    pub header_full: bool,
+    pub header_level: bool,
     pub tiny: bool,
 }
 
@@ -270,7 +264,6 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme) {
     }
 }
 
-/// "model x" when every role answers with one model, else how many roles sit at each level.
 fn roles_summary(c: &Cockpit) -> Option<String> {
     let first = c.roles.first()?;
     if c.roles.iter().all(|r| r.model == first.model) && !first.model.is_empty() {
@@ -465,7 +458,7 @@ fn pipeline_card(app: &App, w: usize, th: &Theme, out: &mut Vec<Line<'static>>) 
     };
     let running = steps.iter().any(|s| s.st == St::Running);
     let bc = if running { th.brand } else { th.border };
-    let cw = w.saturating_sub(4); // content width between "│ " and " │"
+    let cw = w.saturating_sub(4);
     let done = steps.iter().filter(|s| s.st == St::Done).count();
     let title = " building rss_parser (demo data) ";
     let count = format!(" {}/{} ", done, steps.len());
@@ -596,7 +589,6 @@ fn tree(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
     let d = &app.data;
     let name_room = w.saturating_sub(14).max(8);
 
-    // Skills: what is installed now, and what is being built.
     let cap = 8usize;
     let shown: Vec<&String> = d.skills.iter().take(cap).collect();
     let more = d.skills.len().saturating_sub(shown.len());
@@ -650,7 +642,6 @@ fn tree(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
         ]));
     }
 
-    // Team: agents working below the root.
     lines.push(head("TEAM", th.plum, &d.team.len().to_string()));
     if d.team.is_empty() {
         lines.push(leaf(
@@ -679,7 +670,6 @@ fn tree(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
         ));
     }
 
-    // Always on: jobs the scheduler keeps.
     lines.push(head("ALWAYS ON", th.info, &d.schedules.len().to_string()));
     if d.schedules.is_empty() {
         lines.push(leaf(
@@ -734,8 +724,6 @@ fn tone_color(th: &Theme, tone: Tone) -> ratatui::style::Color {
     }
 }
 
-/// One row of the log: when, who, what happened (coloured by how it went) and,
-/// dim, which agent.
 fn activity_row(line: &ActivityLine, room: usize, th: &Theme, picked: bool) -> Line<'static> {
     let mut spans = vec![Span::styled(format!("{} ", line.time), th.c(th.dim))];
     let id = if line.id.is_empty() {
@@ -776,8 +764,6 @@ fn activity(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
         return;
     }
     let sel = app.log_sel.min(n - 1);
-    // The whole text of the selected line goes under the list, so that nothing
-    // is only ever half readable.
     let detail_h = if full && inner.height >= 9 { 5 } else { 0 };
     let list_h = (inner.height as usize).saturating_sub(detail_h).max(1);
     let end = if sel < list_h {
@@ -809,7 +795,6 @@ fn activity(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
 
-/// The text the cursor sits in, cut to `room` columns around the cursor.
 fn input_window(text: &str, cursor: usize, room: usize) -> (String, String, String) {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
@@ -826,7 +811,6 @@ fn input_window(text: &str, cursor: usize, room: usize) -> (String, String, Stri
     (before, under, after)
 }
 
-/// "abcd1234 the researcher" for the agent attached to.
 fn attached_name(app: &App) -> Option<String> {
     let id = app.attached.as_ref()?;
     Some(match app.agents.iter().find(|r| &r.id == id) {
@@ -835,7 +819,6 @@ fn attached_name(app: &App) -> Option<String> {
     })
 }
 
-/// What the empty input says it is for, when that is not the conversation.
 fn placeholder(app: &App) -> Option<String> {
     if app.view == View::Sessions {
         return Some(if app.sessions.editing.is_some() {
@@ -923,8 +906,6 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     }
 }
 
-/// Footer: keys on the left, hints for panels that are hidden at this size,
-/// state on the right. Items are added by priority until the row is full.
 fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     let narrow = (pl.w as usize) < 50;
     let (txt, col) = if app.waiting() {
@@ -968,7 +949,6 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     let right_w: usize = right.iter().map(|s| s.width()).sum();
     let budget = (r.width as usize).saturating_sub(right_w + 1);
 
-    // (key, label, badge)
     type Badge = Option<(String, ratatui::style::Color)>;
     let mut items: Vec<(String, String, Badge)> = vec![];
     if app.view != View::Main {
@@ -1169,8 +1149,6 @@ fn hidden_list(pl: &Plan) -> String {
     }
 }
 
-/// Lines read from the top, `app.pane_scroll` of them skipped. Writes how far
-/// it can go, so that the keys never scroll past the end.
 fn top_window(lines: Vec<Line<'static>>, h: usize, app: &App) -> Vec<Line<'static>> {
     let max = lines.len().saturating_sub(h);
     app.pane_max.set(max);
@@ -1240,8 +1218,6 @@ fn help(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
 }
 
-// ------------------------------------------------------------------- agents
-
 fn age(secs: i64) -> String {
     match secs {
         s if s < 60 => format!("{s}s"),
@@ -1263,7 +1239,6 @@ fn state_color(th: &Theme, row: &AgentRow) -> ratatui::style::Color {
     }
 }
 
-/// The agents, each under the one that started it.
 fn agent_list(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
     let block = panel(th, title, app.attached.is_none());
     let inner = block.inner(r);
@@ -1297,7 +1272,6 @@ fn agent_list(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
         };
         let status = row.status().to_string();
         let when = age(row.secs);
-        // Name and status always; what it is doing only if there is room.
         let fixed = 2 + indent.chars().count() + status.chars().count() + when.chars().count() + 4;
         let name_room = w.saturating_sub(fixed).clamp(6, 26);
         let name = clip(&name, name_room);
@@ -1341,7 +1315,6 @@ fn agent_list(f: &mut Frame, r: Rect, app: &App, th: &Theme, title: &str) {
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
 
-/// What the attached agent says and does, as it happens.
 fn agent_stream(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
     let name = clip(&attached_name(app).unwrap_or_default(), 28);
     let state = app
@@ -1425,8 +1398,6 @@ fn agents(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
         (Some(_), false) => agent_stream(f, r, app, th),
     }
 }
-
-// ----------------------------------------------------------------- sessions
 
 fn sessions(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
     let s = &app.sessions;
@@ -1530,8 +1501,6 @@ fn sessions(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
 
-// ------------------------------------------------------------------- report
-
 fn report(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
     let empty = crate::app::Report::default();
     let rep = app.report.as_ref().unwrap_or(&empty);
@@ -1558,7 +1527,6 @@ fn report(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
     f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
 }
 
-/// The question before something that cannot be taken back. It starts on "no".
 fn confirm(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
     let Some(c) = &app.confirm else { return };
     let w = 56u16
@@ -1611,7 +1579,6 @@ fn risk_color(th: &Theme, risk: &str) -> ratatui::style::Color {
     }
 }
 
-/// The question that holds the screen: who is asking, what, how risky, and how to answer.
 fn modal(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
     let Some(req) = app.modal() else { return };
     let w = 60u16
@@ -1730,7 +1697,6 @@ fn modal(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
                 "it stays on this machine and is never shown in the chat".into(),
             ));
             tail.push(Line::from(""));
-            // Dots, never the characters: what is typed is not drawn anywhere.
             let dots = app.answer_text.chars().count().min(tw.saturating_sub(4));
             tail.push(Line::from(vec![
                 Span::styled(" › ", th.bold(th.brand)),
@@ -1842,7 +1808,6 @@ fn palette(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
 }
 
-/// The commands (or values) that fit what is typed, in a box above the input.
 fn suggestions(f: &mut Frame, area: Rect, input: Rect, app: &App, th: &Theme) {
     let Some(shown) = app.suggestions() else {
         return;

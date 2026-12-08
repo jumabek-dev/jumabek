@@ -14,22 +14,15 @@ const KEPT_AFTER_END_SEC: i64 = 60;
 const TASK_SHOWN: usize = 90;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// How far back the record reaches for anything that steers agents.
 const RECENT_DAYS: i64 = 7;
 
-/// What sort of agent this is, which decides who it reports to and how it is
-/// resumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// The root, the one the user talks to.
     Main,
-    /// Something an agent spawned.
     #[default]
     Sub,
-    /// One run of a scheduled job.
     Job,
-    /// One run of something that came in through the inbox.
     Inbox,
 }
 
@@ -52,8 +45,6 @@ impl Kind {
         }
     }
 
-    /// Jobs and inbox runs belong to the process, not to one turn of the
-    /// conversation: interrupting a turn does not end them.
     pub fn outlives_a_turn(self) -> bool {
         matches!(self, Kind::Job | Kind::Inbox)
     }
@@ -63,15 +54,11 @@ impl Kind {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Running,
-    /// Stopped on a question for the user or for the agent that spawned it.
     AwaitingPermission,
-    /// Held at a checkpoint until somebody resumes it.
     Paused,
-    /// Idle, ready to be given something: the root between two requests.
     Waiting,
     Finished,
     Failed,
-    /// Ended because somebody said stop.
     Stopped,
 }
 
@@ -131,7 +118,6 @@ pub struct AgentEntry {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task_id: String,
-    /// The task as it was when the agent started: what a restart rebuilds it from.
     #[serde(skip)]
     pub task_json: Option<String>,
     #[serde(skip)]
@@ -236,8 +222,6 @@ fn shorten(text: &str, limit: usize) -> String {
     }
 }
 
-/// What an agent can be told to do from outside while it runs: stop, hold,
-/// carry on, or look at its mailbox.
 #[derive(Debug, Clone)]
 pub struct Handle {
     pub cancel: Cancel,
@@ -263,8 +247,6 @@ impl Handle {
         self.wake.notify_one();
     }
 
-    /// Wakes the agent if it is waiting at a checkpoint. A wake that arrives
-    /// before the agent starts waiting is kept for it.
     pub fn wake(&self) {
         self.wake.notify_one();
     }
@@ -320,14 +302,11 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentEntry> {
 }
 
 impl AgentRegistry {
-    /// A registry that forgets everything when the process ends.
     #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A registry that writes every change down, so a restart finds who was
-    /// running and what they were doing.
     pub fn persistent(path: &Path) -> JumabekResult<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
@@ -440,7 +419,6 @@ impl AgentRegistry {
         .await;
     }
 
-    /// Holds or releases an agent. Only one that is still going can be held.
     pub async fn hold(&self, agent_id: &str, held: bool) {
         self.amend(agent_id, |entry| {
             if held && matches!(entry.state, State::Running | State::AwaitingPermission) {
@@ -464,7 +442,6 @@ impl AgentRegistry {
         all
     }
 
-    /// Working or held, not idle and not over.
     pub async fn running(&self) -> Vec<AgentEntry> {
         self.snapshot()
             .await
@@ -481,8 +458,6 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// One agent, living or long gone: this process's memory first, the
-    /// database after.
     pub async fn get(&self, agent_id: &str) -> Option<AgentEntry> {
         if let Some(entry) = self.entries.read().await.get(agent_id) {
             return Some(entry.aged(Utc::now()));
@@ -497,10 +472,6 @@ impl AgentRegistry {
         .ok()
     }
 
-    /// Every agent that is still going or ended in the last few days, oldest
-    /// first — those of earlier runs included when the registry is persistent.
-    /// Older records stay in the database until they are pruned, but nothing
-    /// that steers agents looks at them.
     pub async fn all(&self) -> Vec<AgentEntry> {
         if self.store.is_none() {
             return self.snapshot().await;
@@ -532,8 +503,6 @@ impl AgentRegistry {
             .unwrap_or_default()
     }
 
-    /// Forgets agents that ended more than `days` ago. Returns the cutoff used,
-    /// so what hangs off them can be forgotten with them.
     pub async fn prune(&self, days: u32) -> Option<String> {
         let store = self.store.as_ref()?;
         let cutoff = (Utc::now() - chrono::Duration::days(i64::from(days))).to_rfc3339();
@@ -544,7 +513,6 @@ impl AgentRegistry {
         Some(cutoff)
     }
 
-    /// Everything below an agent, however deep.
     pub async fn descendants(&self, agent_id: &str) -> Vec<AgentEntry> {
         let all = self.all().await;
         let mut found: Vec<AgentEntry> = Vec::new();
@@ -566,7 +534,6 @@ impl AgentRegistry {
         found
     }
 
-    /// Whether `below` sits anywhere under `above`.
     pub async fn is_below(&self, below: &str, above: &str) -> bool {
         self.descendants(above)
             .await
@@ -574,7 +541,6 @@ impl AgentRegistry {
             .any(|entry| entry.agent_id == below)
     }
 
-    /// A full id, or the start of one that only one agent has.
     pub async fn resolve(&self, wanted: &str) -> Option<String> {
         let wanted = wanted.trim();
         if wanted.is_empty() {
@@ -628,8 +594,6 @@ impl AgentRegistry {
         .await;
     }
 
-    /// The agents a restart should pick up again, with what they were given.
-    /// The root is never one of them: its conversation is over.
     pub async fn left_running(&self) -> Vec<(AgentEntry, Option<String>)> {
         let Some(store) = &self.store else {
             return Vec::new();
@@ -652,8 +616,6 @@ impl AgentRegistry {
         .unwrap_or_default()
     }
 
-    /// Roots of earlier runs that were still marked as going: they are not,
-    /// whatever the record says.
     pub async fn close_old_roots(&self) {
         if let Some(store) = &self.store {
             let _ = store.lock().await.execute(
@@ -683,8 +645,6 @@ impl AgentRegistry {
             return;
         };
 
-        // An agent this process never registered — one a restart could not pick
-        // up again — is only in the database, and changes to it go there.
         let entry = match changed {
             Some(entry) => entry,
             None => {

@@ -1,10 +1,3 @@
-//! Where the program's own side remarks go: "restarted skill x", "could not
-//! write y down", and everything a skill process writes to its stderr.
-//!
-//! Plain interfaces print them to stderr as they always did. A full-screen one
-//! that owns the terminal installs a sink instead, so nothing lands in the
-//! middle of its screen. Skill stderr is also kept in a log file per skill.
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -15,7 +8,6 @@ type Sink = Arc<dyn Fn(String) + Send + Sync>;
 
 static SINK: RwLock<Option<Sink>> = RwLock::new(None);
 
-/// A skill's log stops growing here; the old half moves to `<name>.log.1`.
 const LOG_LIMIT: u64 = 256 * 1024;
 
 pub fn install(sink: Sink) {
@@ -30,7 +22,6 @@ pub fn clear() {
     }
 }
 
-/// One line for whoever is watching: the sink if there is one, else stderr.
 pub fn report(line: String) {
     let sink = SINK.read().ok().and_then(|slot| slot.clone());
     match sink {
@@ -112,8 +103,6 @@ impl SkillLog {
     }
 }
 
-/// Reads a skill process's stderr until it closes. Every line goes into the
-/// skill's log file and is reported with the skill's name in front.
 pub fn drain_stderr(label: &str, stderr: tokio::process::ChildStderr) {
     let name = std::path::Path::new(label)
         .file_stem()
@@ -131,13 +120,8 @@ pub fn drain_stderr(label: &str, stderr: tokio::process::ChildStderr) {
     });
 }
 
-/// The longest line that is kept; the rest of a longer one is thrown away.
 const LINE_LIMIT: usize = 64 * 1024;
 
-/// Reads until the writer closes, handing each line to `each`. It never stops
-/// early and never drops the read end while the writer lives: the skill must be
-/// able to keep writing. Bytes that are not UTF-8 are replaced, a line with no
-/// end is cut at `LINE_LIMIT`, and a read error turns into plain draining.
 async fn drain_lines<R>(reader: R, mut each: impl FnMut(String))
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -162,8 +146,6 @@ where
         let chunk = match reader.fill_buf().await {
             Ok(chunk) => chunk,
             Err(_) => {
-                // Not the end of the stream, but nothing more can be made of it.
-                // Keep the pipe emptied so the writer is never blocked or broken.
                 let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
                 break;
             }
@@ -223,7 +205,6 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let seen = drained(|mut w| {
             tokio::spawn(async move {
-                // cp1251 "ошибка" is not valid UTF-8; a lone 0xFF as well.
                 w.write_all(b"first\n").await.unwrap();
                 w.write_all(&[0xEE, 0xF8, 0xE8, 0xE1, 0xEA, 0xE0, b'\n'])
                     .await

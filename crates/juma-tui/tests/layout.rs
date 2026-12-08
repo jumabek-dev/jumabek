@@ -2,7 +2,6 @@ use juma_tui::app::{AgentRow, App, Ask, Event, FeedKind, FeedLine, Request, Sess
 use juma_tui::{theme, view};
 use ratatui::{Terminal, backend::TestBackend};
 
-/// The whole frame as text, one line per row.
 fn frame(app: &App, w: u16, h: u16) -> Vec<String> {
     let th = theme::DARK;
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -70,7 +69,7 @@ fn hidden_panel_changes_are_counted_until_opened() {
     app.open(View::Tree);
     app.sync(false, false);
     assert!(!app.unread_tree());
-    app.open(View::Tree); // toggles back
+    app.open(View::Tree);
     assert_eq!(app.view, View::Main);
 }
 
@@ -95,8 +94,6 @@ fn every_size_draws_without_panic() {
     }
 }
 
-/// An app with everything the new views can show, so that the drawing has
-/// long names, long text and a full list to cope with.
 fn busy_app() -> App {
     let mut app = App::new("3.0.0");
     let rows: Vec<AgentRow> = (0..14)
@@ -161,7 +158,6 @@ fn every_new_view_draws_at_every_size_without_panic() {
                 app.view = v;
                 let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
                 t.draw(|f| view::draw(f, &app, &th)).unwrap();
-                // Detached, a session open and a summary being rewritten.
                 app.attached = None;
                 app.sessions.detail = Some((3, "line\n".repeat(80)));
                 app.sessions.editing = Some(3);
@@ -176,16 +172,13 @@ fn the_new_views_show_what_their_tier_promises() {
     let mut app = busy_app();
     app.view = View::Agents;
 
-    // Wide enough for the list and the stream side by side.
     let wide = text(&app, 130, 36);
     assert!(wide.contains("agents") && wide.contains("step 6"), "{wide}");
     assert!(wide.contains("awaiting user"), "{wide}");
 
-    // Narrow: the stream of the one attached to, full width.
     let narrow = text(&app, 70, 28);
     assert!(narrow.contains("step 7") && narrow.contains("esc detaches"));
 
-    // Compact and at the smallest size that is not "too small".
     assert!(text(&app, 100, 16).contains("more words"));
     assert!(!text(&app, 30, 8).is_empty());
 

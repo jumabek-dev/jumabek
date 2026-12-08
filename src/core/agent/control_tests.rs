@@ -1,13 +1,8 @@
-//! Steering agents while they run, against a stand-in model and a stand-in
-//! skill that waits at a gate: what reaches an agent, when, and what a stop
-//! leaves behind.
-
 use super::mode_tests::{THREE_MODELS, Ui, finished, models_that_say, task_as, told, unattended};
 use super::*;
 use jumabek_sdk::{MethodInfo, ModuleMetadata};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// What the stand-in skill reports about itself, and the gate it waits at.
 #[derive(Clone)]
 struct Gate {
     started: Arc<AtomicUsize>,
@@ -37,9 +32,6 @@ impl Gate {
     }
 }
 
-/// A skill whose one method does not answer until the gate is opened — or
-/// until the agent that called it is stopped, which is what the real skill
-/// layer does by killing the process.
 struct Slow {
     metadata: ModuleMetadata,
     gate: Gate,
@@ -89,7 +81,6 @@ struct Rig {
 }
 
 impl Rig {
-    /// The bodies of every request the named model was sent, oldest first.
     fn asked(&self, model: &str) -> Vec<String> {
         self.seen
             .lock()
@@ -219,8 +210,6 @@ fn child_id_in(said: &str) -> String {
         .to_string()
 }
 
-/// The orchestrator spawns one doer. Returns the orchestrator's task and the
-/// doer's id.
 async fn spawn_doer(rig: &Rig, errand: &str) -> (TaskObject, String) {
     let root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
     let said = told(
@@ -253,8 +242,6 @@ fn status_of(id: &str) -> ActionType {
         agent_id: id.to_string(),
     }
 }
-
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn an_instruction_for_a_running_child_waits_for_its_next_checkpoint_instead_of_cutting_in() {
@@ -1075,8 +1062,6 @@ async fn the_tree_lists_each_agent_under_the_one_that_started_it() {
     assert!(root < kid && kid < grandkid, "{tree:?}");
 }
 
-// ------------------------------------------------------- fix round: confinement
-
 fn inbox_run(
     agent: &Agent,
     who: &str,
@@ -1387,7 +1372,6 @@ async fn history_older_than_the_limit_is_pruned_and_the_recent_is_kept() {
 
     assert!(agent.prune_history().await > 0);
 
-    // A fresh start, which has none of it in memory.
     let agent = agent_over(&db, "http://127.0.0.1:1", None).await;
     assert!(
         agent.agents.get("old").await.is_none(),
@@ -1749,10 +1733,6 @@ async fn decide_is_refused_in_a_turn_nobody_is_watching() {
     assert!(said.contains("[DECIDE REFUSED]"), "{said}");
 }
 
-// ---------------------------------------------------------------------------
-// Agents talking to each other: questions, the board, and who may Decide.
-
-/// Registers one more agent under `parent`, in the parent's group.
 async fn add_agent(rig: &Rig, parent: &TaskObject) -> TaskObject {
     let gid = rig.agent.group_of(&parent.agent_id).await;
     let child = rig.agent.new_child_task(parent, "x", "doer", gid).await;
@@ -1762,7 +1742,6 @@ async fn add_agent(rig: &Rig, parent: &TaskObject) -> TaskObject {
     child
 }
 
-/// The orchestrator with a group of its own, and one doer in it.
 async fn root_and_one_doer(rig: &Rig) -> (TaskObject, TaskObject) {
     let mut root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
     let gid = rig.agent.group_for(&root).await.expect("a group");
@@ -2206,8 +2185,6 @@ async fn a_jobs_sub_reparented_to_the_root_after_restart_still_cannot_decide() {
         .register_task(&sub, Some(job.agent_id.clone()), AgentState::Running)
         .await;
 
-    // What a restart does: the task comes back from its stored JSON, and the
-    // registry now says the root is its parent.
     let id = sub.agent_id.clone();
     let mut sub: TaskObject = serde_json::from_str(&serde_json::to_string(&sub).unwrap()).unwrap();
     sub.agent_id = id;

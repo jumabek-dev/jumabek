@@ -1,31 +1,15 @@
-//! Every slash command, written down once.
-//!
-//! The cockpit and the plain terminal both read this table: it is what `/help`
-//! prints, what the suggestions and the Tab key complete from, what the hint
-//! after a command name says, what an unknown or incomplete command is answered
-//! with. A command that only makes sense on one of the two surfaces (a screen
-//! of the cockpit, following every agent in a terminal) says so here, and the
-//! other surface says so back instead of guessing.
-
-/// Seconds the microphone check listens, in the cockpit and in the terminal.
 pub const MIC_SECONDS: u64 = 10;
 
-/// Where a command can be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
-    /// The full-screen cockpit.
     Cockpit,
-    /// The plain terminal (and voice), which has no screens.
     Console,
 }
 
-/// Which surfaces carry a command out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Both,
-    /// A screen, or something drawn only there.
     CockpitOnly,
-    /// Something a plain terminal does and a screen has no use for.
     ConsoleOnly,
 }
 
@@ -40,7 +24,6 @@ impl Scope {
     }
 }
 
-/// The headings `/help` groups the commands under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Chat,
@@ -73,20 +56,16 @@ impl Group {
     }
 }
 
-/// Where the values of an argument come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Agents,
     Sessions,
     Backups,
-    /// Requests waiting for an answer.
     Waiting,
     Skills,
     Modes,
     Interfaces,
-    /// Setting paths from the allow-list.
     Settings,
-    /// Names of secrets that can be typed.
     Secrets,
     Commands,
     Words(&'static [&'static str]),
@@ -95,23 +74,16 @@ pub enum Source {
 pub struct Command {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
-    /// Argument syntax: `<agent>`, `[plan|auto|manual|watch]`.
     pub args: &'static str,
-    /// One line, plain words.
     pub summary: &'static str,
-    /// What `/help <command>` says.
     pub help: &'static str,
-    /// What a missing or wrong argument should have been, and how to list the
-    /// valid values. Empty when the command takes none.
     pub needs: &'static str,
     pub group: Group,
     pub scope: Scope,
-    /// Values of the first argument.
     pub source: &'static [Source],
 }
 
 impl Command {
-    /// `/attach <agent>`
     pub fn usage(&self) -> String {
         if self.args.is_empty() {
             format!("/{}", self.name)
@@ -143,7 +115,6 @@ macro_rules! command {
     };
 }
 
-/// How much Juma may do on its own, one line each.
 pub const MODES: [(&str, &str); 4] = [
     (
         "plan",
@@ -163,7 +134,6 @@ pub const MODES: [(&str, &str); 4] = [
     ),
 ];
 
-/// Words the help uses, explained once.
 pub const GLOSSARY: [(&str, &str); 5] = [
     (
         "role",
@@ -190,7 +160,6 @@ pub const GLOSSARY: [(&str, &str); 5] = [
 const AGENT: &[Source] = &[Source::Agents];
 const WAITING: &[Source] = &[Source::Waiting];
 
-/// The commands, in the order `/help` and the suggestions list them.
 pub const COMMANDS: &[Command] = &[
     command!(
         "help",
@@ -575,17 +544,14 @@ pub const COMMANDS: &[Command] = &[
     ),
 ];
 
-/// A word that names a command or one of its aliases.
 pub fn find(word: &str) -> Option<&'static Command> {
     let word = word.trim_start_matches('/').to_lowercase();
     COMMANDS.iter().find(|c| c.matches(&word))
 }
 
-/// One thing a completion can put in the line.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Candidate {
     pub value: String,
-    /// Argument syntax, for a command.
     pub args: String,
     pub note: String,
 }
@@ -600,8 +566,6 @@ impl Candidate {
     }
 }
 
-/// What the arguments can be right now. Whoever embeds the commands fills it
-/// from what it knows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hints {
     pub agents: Vec<Candidate>,
@@ -642,7 +606,6 @@ impl Hints {
     }
 }
 
-/// What the next argument of `cmd` can be, given the arguments already typed.
 fn sources_after(cmd: &Command, done: &[&str]) -> Vec<Source> {
     match (cmd.name, done) {
         (_, []) => cmd.source.to_vec(),
@@ -653,8 +616,6 @@ fn sources_after(cmd: &Command, done: &[&str]) -> Vec<Source> {
     }
 }
 
-/// How well `query` fits `name`: the start, anywhere in it, or its letters in
-/// order. `None` when it does not fit at all.
 fn rank(query: &str, name: &str) -> Option<u8> {
     if query.is_empty() || name.starts_with(query) {
         Some(0)
@@ -668,23 +629,18 @@ fn rank(query: &str, name: &str) -> Option<u8> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// The command name is being typed.
     Command,
-    /// An argument is being typed.
     Argument,
 }
 
-/// What could be typed where the cursor is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Completion {
     pub stage: Stage,
-    /// Characters of the line before the word being completed.
     pub start: usize,
     pub options: Vec<Candidate>,
 }
 
 impl Completion {
-    /// The line with option `at` put in place of the word being completed.
     pub fn apply(&self, line: &str, at: usize) -> Option<String> {
         let option = self.options.get(at)?;
         let kept: String = line.chars().take(self.start).collect();
@@ -699,8 +655,6 @@ impl Completion {
         ))
     }
 
-    /// Whether Enter should complete option `at` instead of running the line:
-    /// the word typed is the start of the command, not all of it.
     pub fn completes_on_enter(&self, line: &str, at: usize) -> bool {
         let Some(option) = self.options.get(at) else {
             return false;
@@ -711,8 +665,6 @@ impl Completion {
     }
 }
 
-/// Completions for the line as typed so far (the cursor is at its end).
-/// `None` unless it is a slash command.
 pub fn complete(line: &str, hints: &Hints, surface: Surface) -> Option<Completion> {
     let body = line.strip_prefix('/')?;
     let trailing = body.ends_with(char::is_whitespace);
@@ -786,8 +738,6 @@ pub fn complete(line: &str, hints: &Hints, surface: Surface) -> Option<Completio
     })
 }
 
-/// The dim text after what is typed: what is still to come, and what the
-/// command does. Only once the command name is complete.
 pub fn hint(line: &str, surface: Surface) -> Option<String> {
     let body = line.strip_prefix('/')?;
     let trailing = body.ends_with(char::is_whitespace);
@@ -799,7 +749,6 @@ pub fn hint(line: &str, surface: Surface) -> Option<String> {
     let typed = words.len() - 1;
     let tokens: Vec<&str> = cmd.args.split_whitespace().collect();
     let rest = tokens.get(typed.min(tokens.len())..).unwrap_or(&[]);
-    // "/attach" is shown as "/attach <agent>": the space is part of the hint.
     let lead = if trailing { "" } else { " " };
     if typed > 0 && rest.is_empty() {
         return None;
@@ -830,7 +779,6 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// The command that is nearest to a word that is none.
 pub fn closest(word: &str, surface: Surface) -> Option<&'static str> {
     let word = word.trim_start_matches('/').to_lowercase();
     if word.is_empty() {
@@ -855,7 +803,6 @@ pub fn closest(word: &str, surface: Surface) -> Option<&'static str> {
         .map(|(_, name)| name)
 }
 
-/// What a name that is no command is answered with. Never sent to the agent.
 pub fn unknown(word: &str, surface: Surface) -> String {
     let word = word.trim_start_matches('/');
     match closest(word, surface) {
@@ -864,7 +811,6 @@ pub fn unknown(word: &str, surface: Surface) -> String {
     }
 }
 
-/// What a command that belongs to the other surface is answered with.
 pub fn elsewhere(cmd: &Command, surface: Surface) -> String {
     match surface {
         Surface::Cockpit => format!("/{} is for the plain terminal: {}", cmd.name, cmd.help),
@@ -876,7 +822,6 @@ pub fn elsewhere(cmd: &Command, surface: Surface) -> String {
     }
 }
 
-/// A command used without what it needs: its usage and the values that fit.
 pub fn usage_error(cmd: &Command) -> String {
     if cmd.needs.is_empty() {
         format!("usage: {}", cmd.usage())
@@ -885,7 +830,6 @@ pub fn usage_error(cmd: &Command) -> String {
     }
 }
 
-/// `/mode` without an argument: where things stand and what each mode means.
 pub fn mode_lines(current: &str) -> Vec<String> {
     let mut lines = vec![format!("work mode: {current}")];
     for (name, what) in MODES {
@@ -901,7 +845,6 @@ fn list_row(cmd: &Command) -> String {
     format!("  {usage:<34} {}", cmd.summary)
 }
 
-/// `/help`: every command on this surface, by topic.
 pub fn overview(surface: Surface) -> Vec<String> {
     let mut lines = vec![
         "Type / to see the commands; Tab completes the one selected, /help <command> explains it."
@@ -937,7 +880,6 @@ pub fn overview(surface: Surface) -> Vec<String> {
     lines
 }
 
-/// `/help <command>`: one command in full.
 pub fn detail(word: &str, surface: Surface) -> Vec<String> {
     let Some(cmd) = find(word) else {
         return vec![unknown(word, surface)];

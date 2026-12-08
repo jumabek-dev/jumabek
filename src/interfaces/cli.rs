@@ -24,8 +24,6 @@ const FALLBACK_WIDTH: usize = 80;
 const CHIP_BG: (u8, u8, u8) = (31, 42, 55);
 const BAR: (u8, u8, u8) = (66, 132, 152);
 
-/// The line editor's helper: completes and hints from the shared command
-/// table, with the values the core last offered.
 struct Prompt {
     hints: Arc<Mutex<Hints>>,
 }
@@ -111,10 +109,6 @@ pub struct Cli {
     hints: Arc<Mutex<Hints>>,
 }
 
-/// The tail of an answer being repainted while it arrives. It never grows past
-/// what fits on screen: there is nothing to move the cursor back up to above the
-/// top of the terminal, so the live region stays bounded and the finished answer
-/// is printed in full afterwards.
 #[derive(Default)]
 struct Live {
     on_screen: Vec<String>,
@@ -147,9 +141,6 @@ impl Live {
         }
     }
 
-    /// Redraw from the first line that differs. For text that grows at the end
-    /// that is the last line or two; when the window has scrolled it is all of
-    /// them, which is still at most one screen.
     fn paint(&mut self, text: &str, force: bool) {
         if !force
             && let Some(last) = self.last_paint
@@ -335,7 +326,6 @@ impl UserInterface for Cli {
                     if matches!(trimmed, "exit" | "quit" | ":q") {
                         return Ok(None);
                     }
-                    // A key typed after /secret set is not kept in the line history.
                     let inline_secret = {
                         let mut words = trimmed.split_whitespace();
                         words
@@ -378,9 +368,6 @@ impl UserInterface for Cli {
     }
 
     async fn stream_end(&mut self, keep: Option<&str>) -> JumabekResult<()> {
-        // Whatever was live is only ever the tail. Clear it and print the whole
-        // answer, so what is left on screen is the same as one that was never
-        // streamed at all.
         self.live.wipe();
         self.live.reset();
 
@@ -595,11 +582,9 @@ mod tests {
         let (_, found) = complete(&prompt, "/mode ");
         assert!(found.contains(&"manual ".to_string()));
 
-        // The cockpit's screens are not offered in a plain terminal.
         let (_, found) = complete(&prompt, "/tre");
         assert!(!found.contains(&"tree".to_string()));
 
-        // Plain text is not completed.
         assert!(complete(&prompt, "open the logs").1.is_empty());
     }
 

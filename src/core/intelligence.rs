@@ -29,8 +29,6 @@ impl std::fmt::Display for Level {
     }
 }
 
-/// Which level and model are answering a task. It is fixed by the agent's role
-/// when the task starts and never moves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Standing {
     pub level: Level,

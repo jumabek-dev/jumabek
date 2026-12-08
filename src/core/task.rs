@@ -31,9 +31,6 @@ where
     })
 }
 
-/// A secret value the model wrote into an action. It prints as nothing
-/// (Debug) and serialises as nothing, so no log, event or copy of the action can
-/// carry it; only `reveal` hands it out, to the one place that stores it.
 #[derive(Clone, PartialEq, Default)]
 pub struct Hidden(String);
 
@@ -74,8 +71,6 @@ where
     })
 }
 
-/// A topic change may arrive as `{"title": ...}`, as a bare title, or as
-/// `null`/`false` for none. All but a blank title are taken at their word.
 fn flexible_topic<'de, D>(deserializer: D) -> Result<Option<TopicChange>, D::Error>
 where
     D: Deserializer<'de>,
@@ -310,9 +305,6 @@ pub struct TaskObject {
     pub interface_mode: InterfaceMode,
     #[serde(default)]
     pub mode: crate::core::work_mode::WorkMode,
-    /// This agent is, or descends from, a job or inbox run: nobody was at the
-    /// keyboard when it began, so it never decides anything for the user. Kept
-    /// with the task so it survives a restart; shown to the model only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
 }
@@ -399,10 +391,6 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "flexible_string_vec")]
         skills: Vec<String>,
     },
-    /// Everything about secrets, in one action. `op` is `request` (the default:
-    /// the user types it into a hidden field), `list` (names only), and, in
-    /// auto mode only, `get`, `set` (with `value`) and `remove`. `target` is
-    /// `skills.<name>.<key>`, `llm`, `llm.<level>` or `voice`.
     #[serde(alias = "AskForSecret", alias = "RequestKey", alias = "RequestApiKey")]
     RequestSecret {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -414,7 +402,6 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "hidden_string")]
         value: Hidden,
     },
-    /// Changes one allowed setting in config.toml.
     #[serde(alias = "ChangeSetting", alias = "UpdateSetting", alias = "SetConfig")]
     SetSetting {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -496,11 +483,9 @@ pub enum ActionType {
         to: String,
         #[serde(default, deserialize_with = "flexible_string")]
         message: String,
-        /// Wait up to this many seconds for the answer; 0 carries on at once.
         #[serde(default)]
         wait_sec: u64,
     },
-    /// The answer to a question another agent put with AskAgent.
     #[serde(alias = "ReplyToAgent", alias = "AnswerQuestion")]
     AnswerAgent {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -534,7 +519,6 @@ pub enum ActionType {
         #[serde(default)]
         critical: bool,
     },
-    /// More instructions for an agent that is already running.
     #[serde(alias = "SendInstruction", alias = "TellAgent")]
     MessageAgent {
         #[serde(
@@ -547,7 +531,6 @@ pub enum ActionType {
         #[serde(default, alias = "message", deserialize_with = "flexible_string")]
         text: String,
     },
-    /// How far an agent has got.
     #[serde(alias = "AgentProgress", alias = "CheckAgent")]
     AgentStatus {
         #[serde(
@@ -587,7 +570,6 @@ pub enum ActionType {
         )]
         agent_id: String,
     },
-    /// Something an agent, a job or an inbox thread should know from now on.
     #[serde(alias = "AddContext")]
     AttachContext {
         #[serde(default, alias = "to", deserialize_with = "flexible_string")]
@@ -595,8 +577,6 @@ pub enum ActionType {
         #[serde(default, alias = "message", deserialize_with = "flexible_string")]
         text: String,
     },
-    /// Something the agent that started this one should hear without waiting
-    /// for the end.
     #[serde(alias = "TellParent", alias = "ReportToParent")]
     NotifyParent {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -615,22 +595,18 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "flexible_string")]
         language: String,
     },
-    /// Full-text search over the titles, summaries and keywords of past topics.
     #[serde(alias = "FindSession", alias = "FindTopic")]
     SearchSessions {
         #[serde(default, deserialize_with = "flexible_string")]
         query: String,
     },
-    /// Goes back to an earlier topic: this one is summarised and set aside.
     #[serde(alias = "ReturnToSession", alias = "OpenSession")]
     ResumeSession {
         #[serde(default, deserialize_with = "flexible_i64")]
         session_id: i64,
     },
-    /// Corrects what is written down about a topic.
     #[serde(alias = "EditSessionSummary", alias = "CorrectSession")]
     UpdateSessionSummary {
-        /// 0: the current session.
         #[serde(default, deserialize_with = "flexible_i64")]
         session_id: i64,
         #[serde(default, deserialize_with = "flexible_string")]
@@ -640,7 +616,6 @@ pub enum ActionType {
     },
 }
 
-/// The model's own note that the user has moved to a different subject.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopicChange {
     #[serde(default, deserialize_with = "flexible_string")]
@@ -662,12 +637,9 @@ impl ActionType {
                 format!("{} · {}", source, query)
             }
             ActionType::RequestInboxKey { module, .. } => format!("inbox key · {}", module),
-            // Target only: the label goes to the activity log and the event stream.
             ActionType::RequestSecret { target, op, .. } => {
                 format!("secret {} · {}", op.trim().to_lowercase(), target)
             }
-            // The label goes to the activity log and the event stream, so it
-            // names the setting and never the value.
             ActionType::SetSetting { path, .. } => format!("setting · {}", path),
             ActionType::Remember { subject, key, .. } => {
                 format!("remember · {} {}", subject, key)
@@ -757,7 +729,6 @@ pub struct AgentResponse {
     pub is_done: bool,
     #[serde(default)]
     pub actions: Vec<ActionType>,
-    /// Set by the model when the user has moved on to a different subject.
     #[serde(
         default,
         deserialize_with = "flexible_topic",

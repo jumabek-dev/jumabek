@@ -10,8 +10,6 @@ use crate::error::{JumabekError, JumabekResult};
 use crate::voice::state::VoiceGate;
 use crate::voice::vad::{FRAME_SAMPLES, SAMPLE_RATE, Vad, VadEvent};
 
-/// The frame loudness that counts as a full bar, the same scale `jumabek mic`
-/// draws.
 const FULL_BAR: f64 = 3000.0;
 
 pub struct Mic {
@@ -42,8 +40,6 @@ impl Mic {
         ))
     }
 
-    /// How loud the last frame was, 0.0 to 1.0. Zero while the mic is deaf on
-    /// purpose, as it is when the assistant is speaking.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
@@ -74,9 +70,6 @@ fn capture_loop(
 
     loop {
         if reader.read_exact(&mut raw).is_err() {
-            // Not printed: over the full-screen cockpit it would land in the
-            // middle of the screen. Dropping `tx` is what the listener sees, and
-            // it reports that the capture stopped.
             level.store(0f32.to_bits(), Ordering::Relaxed);
             return;
         }
@@ -114,14 +107,10 @@ fn capture_loop(
     }
 }
 
-/// `jumabek mic`: the level check, written to the terminal.
 pub fn level_check(seconds: u64) -> JumabekResult<()> {
     level_report(seconds, &mut |line| println!("{}", line))
 }
 
-/// The level check, line by line to `say`, so that a screen which owns the
-/// terminal can show it instead of having it written over it. Blocks for
-/// about `seconds`: run it off the async threads.
 pub fn level_report(seconds: u64, say: &mut dyn FnMut(String)) -> JumabekResult<()> {
     let mut child = spawn_ffmpeg()?;
     let mut stdout = child

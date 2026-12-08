@@ -1,21 +1,3 @@
-<#
-.SYNOPSIS
-    Installs JumaBek on Windows.
-
-.EXAMPLE
-    irm https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.ps1 | iex
-
-.EXAMPLE
-    $env:JUMABEK_VERSION = "v1.0.0"; $env:JUMABEK_YES = "1"
-    irm https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.ps1 | iex
-
-.NOTES
-    No param() block here on purpose — Invoke-Expression (the "iex" in
-    "irm ... | iex") does not create a script scope, so a top-level param()
-    is a parse error under it. Configure via environment variables instead;
-    they work the same way whether the script is piped through iex or saved
-    and run directly.
-#>
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
@@ -51,7 +33,6 @@ if (Get-Process jumabek -ErrorAction SilentlyContinue) {
     Die "JumaBek is running. Close it first - Windows will not let us replace a running binary."
 }
 
-# --- work out which release to fetch -----------------------------------------
 if ($Version -eq "latest") {
     Step "looking up the latest release"
     try {
@@ -66,7 +47,6 @@ $asset = "jumabek-$Target.zip"
 $url = "https://github.com/$Repo/releases/download/$Version/$asset"
 Say "version $Version"
 
-# --- download and verify -----------------------------------------------------
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("jumabek-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
@@ -95,7 +75,6 @@ try {
     Expand-Archive -Path $archive -DestinationPath $work -Force
     $payload = Join-Path $work "jumabek-$Target"
 
-    # --- install ------------------------------------------------------------
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
     New-Item -ItemType Directory -Path $SkillsDir -Force | Out-Null
 
@@ -103,7 +82,6 @@ try {
     Copy-Item (Join-Path $payload "shell_executor.exe") $SkillsDir -Force
     Step "installed to $BinDir"
 
-    # Config and prompt belong to the user once they exist - never clobber them.
     foreach ($file in @("config.toml", "prompt.md", "secrets.toml.example")) {
         $source = Join-Path $payload $file
         $destination = Join-Path $Home_ $file
@@ -120,7 +98,6 @@ try {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# --- PATH --------------------------------------------------------------------
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -split ";" -notcontains $BinDir) {
     [Environment]::SetEnvironmentVariable("Path", "$userPath;$BinDir", "User")
@@ -130,7 +107,6 @@ if ($userPath -split ";" -notcontains $BinDir) {
 }
 $env:Path = "$env:Path;$BinDir"
 
-# --- the LLM endpoint --------------------------------------------------------
 Write-Host ""
 Write-Host "  JumaBek needs an OpenAI-compatible endpoint to talk to." -ForegroundColor Cyan
 Write-Host "  Pick whichever you use:"
@@ -140,7 +116,6 @@ Write-Host "    a provider       directly, with its own key"
 Write-Host "  Tell JumaBek where it is from inside it:  /set llm.base_uri <url>  and  /set llm.model <name>"
 Write-Host ""
 
-# The key is typed hidden and goes straight into secrets.toml; nothing else sees it.
 if ([Environment]::UserInteractive -and -not $env:JUMABEK_API_KEY) {
     $reply = Read-Host "  Does your endpoint want an API key? [y/N]"
     if ($reply -match '^[yY]') {
@@ -148,7 +123,6 @@ if ([Environment]::UserInteractive -and -not $env:JUMABEK_API_KEY) {
     }
 }
 
-# --- report ------------------------------------------------------------------
 Write-Host ""
 Step "checking the setup"
 & (Join-Path $BinDir "jumabek.exe") doctor

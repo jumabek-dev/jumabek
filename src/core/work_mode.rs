@@ -2,20 +2,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::task::ActionType;
 
-/// How much the agent may do on its own, and who has to say yes first. It is
-/// not the same thing as `InterfaceMode`, which is only about how the agent is
-/// shown to the user (terminal or voice).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkMode {
-    /// Read-only: look, think and write a plan. Nothing is changed.
     Plan,
-    /// Acts without asking. A command a safety rule matches is refused outright.
     Auto,
-    /// The user confirms every command.
     #[default]
     Manual,
-    /// Passive observation: read-only, and it never interrupts the user.
     Watch,
 }
 
@@ -54,27 +47,22 @@ impl WorkMode {
             .join(", ")
     }
 
-    /// Only methods that declare themselves read-only may run.
     pub fn is_read_only(self) -> bool {
         matches!(self, WorkMode::Plan | WorkMode::Watch)
     }
 
-    /// A `PermissionRequest` is answered yes without bothering anybody.
     pub fn grants_permission_requests(self) -> bool {
         self == WorkMode::Auto
     }
 
-    /// A command a safety rule matches is refused, and nobody is asked.
     pub fn refuses_safety_matches(self) -> bool {
         self != WorkMode::Manual
     }
 
-    /// Every command is put to the user before it runs.
     pub fn confirms_every_command(self) -> bool {
         self == WorkMode::Manual
     }
 
-    /// Nothing may be put to the user at all.
     pub fn never_prompts(self) -> bool {
         self == WorkMode::Watch
     }
@@ -86,10 +74,6 @@ impl std::fmt::Display for WorkMode {
     }
 }
 
-/// Why `action` may not run in `mode`, as the text the model reads back, or
-/// `None` when it may. `method_read_only` is what the skill declared about the
-/// method being called: `None` when there is no such skill, which is left to
-/// the call itself to report, and `Some(false)` for a method that did not say.
 pub fn refusal(
     mode: WorkMode,
     action: &ActionType,
@@ -149,7 +133,6 @@ pub fn refusal(
 
         ActionType::SetSetting { path, .. } => refused(&format!("changing the setting '{}'", path)),
 
-        // Listing names is harmless; everything else about a secret is not.
         ActionType::RequestSecret { op, .. } if op.trim().eq_ignore_ascii_case("list") => None,
         ActionType::RequestSecret { target, .. } => {
             refused(&format!("working with the secret '{}'", target))

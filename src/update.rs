@@ -1,19 +1,3 @@
-//! Updating JumaBek by command.
-//!
-//! The same way the installers do it: look up the latest GitHub release, fetch
-//! the archive built for this system, check it against the published checksum,
-//! and put the new program and the shipped skill where the installer would. The
-//! running program is never overwritten: the old file is renamed aside and the
-//! new one moved into its place (which Windows allows for a program that is
-//! running), so the old one stays as `<name>.previous` for `--rollback`.
-//!
-//! `prompt.md` is not touched here. The new build carries its own copy, and the
-//! next start reconciles it with the user's file by the rules of
-//! `core::prompt_version`: an untouched prompt moves forward, an edited one is
-//! never overwritten.
-//!
-//! Nothing in here is reachable by the model: it is a command the person types.
-
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,25 +5,18 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-/// The version running now.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-/// How long the lookup at startup may take. It runs beside everything else and
-/// is dropped without a word if it is slower.
 pub const STARTUP_PATIENCE: Duration = Duration::from_secs(2);
 const LOOKUP_PATIENCE: Duration = Duration::from_secs(15);
 const DOWNLOAD_PATIENCE: Duration = Duration::from_secs(300);
 const NOTICE_EVERY: chrono::Duration = chrono::Duration::hours(24);
 const NOTES_LINES: usize = 40;
 
-/// Where releases are looked up and downloaded from.
 #[derive(Clone, Debug)]
 pub struct Source {
-    /// `https://api.github.com/repos/<owner>/<repo>`
     api: String,
-    /// `https://raw.githubusercontent.com/<owner>/<repo>`
     raw: String,
-    /// `https://github.com/<owner>/<repo>/releases/download`
     downloads: String,
 }
 
@@ -52,8 +29,6 @@ impl Source {
         }
     }
 
-    /// The repository the package was published from; `JUMABEK_REPO` points the
-    /// lookup somewhere else, as it does for the installers.
     pub fn github() -> Source {
         let repo = std::env::var("JUMABEK_REPO").unwrap_or_else(|_| {
             env!("CARGO_PKG_REPOSITORY")
@@ -70,18 +45,15 @@ impl Source {
     }
 }
 
-/// A release newer than the one running.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Available {
     pub current: String,
     pub latest: String,
     pub tag: String,
-    /// What the changelog says about the versions in between.
     pub notes: Vec<String>,
 }
 
 impl Available {
-    /// What to show the person before asking.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "JumaBek {} -> {} is available",
@@ -110,8 +82,6 @@ fn numbers(version: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// Whether `latest` is a later version than `current`. A version that cannot
-/// be read is never newer: an update is never offered on a guess.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (numbers(latest), numbers(current)) {
         (Some(latest), Some(current)) => latest > current,
@@ -119,7 +89,6 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// The changelog sections for versions after `current` up to `latest`.
 pub fn excerpt(changelog: &str, current: &str, latest: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut inside = false;
@@ -161,7 +130,6 @@ fn unreachable_host(url: &str, why: &reqwest::Error) -> String {
     }
 }
 
-/// The tag of the newest release.
 async fn latest_tag(source: &Source, patience: Duration) -> Result<String, String> {
     let url = format!("{}/releases/latest", source.api);
     let response = client(patience)?
@@ -188,7 +156,6 @@ async fn latest_tag(source: &Source, patience: Duration) -> Result<String, Strin
         .ok_or_else(|| "GitHub's answer names no release".to_string())
 }
 
-/// Whether a newer release exists, and what it changes.
 pub async fn check(
     source: &Source,
     current: &str,
@@ -219,12 +186,9 @@ pub async fn check(
     }))
 }
 
-/// How this copy of the program is installed.
 #[derive(Debug, PartialEq)]
 pub enum Install {
-    /// The program of an installed release.
     Release,
-    /// Built from a source checkout: `target/<profile>/` inside a Cargo project.
     Dev { checkout: PathBuf },
 }
 
@@ -242,7 +206,6 @@ pub fn install_kind(exe: &Path) -> Install {
     Install::Release
 }
 
-/// What to say instead of updating a build somebody made themselves.
 pub fn dev_message(checkout: &Path) -> Vec<String> {
     vec![
         format!(
@@ -277,10 +240,6 @@ fn aside(file: &Path, suffix: &str) -> PathBuf {
     file.with_file_name(name)
 }
 
-/// Puts `new` where `target` is. The file that was there is renamed to
-/// `<target>.previous` first and the new one moved in, so a program that is
-/// running (which Windows will not let anybody overwrite) is replaced without
-/// being touched. If the move fails the old file is put back.
 pub fn replace_binary(new: &Path, target: &Path) -> io::Result<()> {
     let staged = aside(target, "new");
     let previous = aside(target, "previous");
@@ -306,8 +265,6 @@ pub fn replace_binary(new: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Goes back to the program before the last update, and keeps the one that is
-/// being left as the new "previous", so the swap can be undone too.
 pub fn rollback(exe: &Path) -> Result<(), String> {
     let previous = aside(exe, "previous");
     if !previous.is_file() {
@@ -368,7 +325,6 @@ async fn sha256_of(file: &Path) -> Result<String, String> {
 }
 
 async fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
-    // bsdtar, which Windows ships, reads a zip as well as a tarball.
     let output = tokio::process::Command::new("tar")
         .arg("-xf")
         .arg(archive)
@@ -395,9 +351,6 @@ fn exe_name(base: &str) -> String {
     }
 }
 
-/// Downloads the release and puts it where the installer would have: the
-/// program at `exe`, the shipped skill in `skills_dir`. `before_replacing` runs
-/// once the download is checked and nothing has changed yet (the snapshot).
 pub async fn install(
     source: &Source,
     available: &Available,
@@ -426,7 +379,6 @@ pub async fn install(
     result
 }
 
-/// Where one update comes from and goes to.
 struct Job<'a> {
     url: &'a str,
     asset: &'a str,
@@ -521,7 +473,6 @@ is there a release built for {target}?",
     Ok(())
 }
 
-/// A snapshot of the settings and skills, taken before anything is replaced.
 pub fn snapshot_first(version: &str) -> Result<String, String> {
     crate::supervisor::Supervisor::open()
         .and_then(|s| s.snapshot(&format!("before-update-{version}")))
@@ -529,9 +480,6 @@ pub fn snapshot_first(version: &str) -> Result<String, String> {
         .map_err(|e| format!("could not take a snapshot first, so nothing was changed: {e}"))
 }
 
-/// Whether a lookup at startup is due, and what to say if it finds something.
-/// At most one lookup a day: the time is written before it is made, so a slow
-/// or failed one is not repeated at every start either.
 pub async fn startup_notice<F, Fut>(
     cache: &Path,
     now: DateTime<Utc>,
@@ -554,8 +502,6 @@ where
     is_newer(&latest, current).then(|| format!("JumaBek {latest} available — /update"))
 }
 
-/// The notice for this start, if it is time and there is one. Quiet about every
-/// failure.
 pub async fn startup_notice_now() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     if install_kind(&exe) != Install::Release {
@@ -573,8 +519,6 @@ pub async fn startup_notice_now() -> Option<String> {
     .await
 }
 
-/// `/update` and `/update check`, from the terminal: the same lookup, the same
-/// words, and a question before anything is installed.
 pub async fn lookup_lines() -> Result<(Vec<String>, Option<Available>), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot tell where I run from: {e}"))?;
     if let Install::Dev { checkout } = install_kind(&exe) {
@@ -589,7 +533,6 @@ pub async fn lookup_lines() -> Result<(Vec<String>, Option<Available>), String> 
     }
 }
 
-/// Installs what `lookup_lines` found, for the person who said yes.
 pub async fn install_now(found: &Available) -> Result<Vec<String>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot tell where I run from: {e}"))?;
     let skills = crate::skill_layer::loader::skills_dir()
@@ -615,7 +558,6 @@ fn asked_yes(answer: &str) -> bool {
     )
 }
 
-/// `jumabek update [--check] [--yes] [--rollback]`.
 pub async fn console(check_only: bool, yes: bool, back: bool) -> Result<(), String> {
     use std::io::{BufRead, IsTerminal, Write};
 
@@ -677,7 +619,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A stand-in for GitHub on a local port: answers each path with its body.
     async fn serve(routes: Vec<(&'static str, String)>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -756,7 +697,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_lookup_with_no_network_says_so_plainly() {
-        // Nothing listens on this port.
         let said = check(
             &source("http://127.0.0.1:9"),
             "3.0.0",

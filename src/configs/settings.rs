@@ -1,34 +1,19 @@
-//! Which settings may be changed while the agent runs, by the model or by a
-//! command, and how a value is checked and written into config.toml.
-//!
-//! Only what is listed in `check` can be changed. Everything that decides what
-//! the agent may do (grants, the inbox, preflight, safety, where memory lives,
-//! the prompt) is refused for the model and for `/set` alike, and so is
-//! anything not named here: the allow-list is the whole list.
-
 use crate::configs::Config;
 use crate::core::inbox::issue::{put_raw, toml_string};
 use crate::core::intelligence::Level;
 use crate::core::work_mode::WorkMode;
 
-/// A change that passed the allow-list and whose value is the right shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub table: String,
     pub key: String,
-    /// The value as TOML: `"text"`, `5`.
     pub raw: String,
-    /// The value as it reads to a person.
     pub value: String,
-    /// `skills.<name>.<key>`: the skill and the key, which the caller must
-    /// check is not one the skill declares secret.
     pub skill: Option<(String, String)>,
-    /// `roles.<name>.<key>`: the role, which must exist.
     pub role: Option<String>,
 }
 
-/// What can be changed, as patterns. For the prompt and for `/config`.
 pub const ALLOWED: &[&str] = &[
     "llm.model",
     "llm.base_uri",
@@ -48,7 +33,6 @@ pub const ALLOWED: &[&str] = &[
     "skills.<skill>.<key> (not a key the skill declares secret)",
 ];
 
-/// Settings that are always shown by `/config`, with their paths.
 pub const SHOWN: &[&str] = &[
     "llm.model",
     "llm.base_uri",
@@ -90,8 +74,6 @@ fn plain_name(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// A skill setting key: lowercase letters, digits and underscores, so two
-/// spellings never name the same environment variable.
 fn is_setting_key(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -106,8 +88,6 @@ fn level_name(text: &str) -> bool {
 fn kind_of(segments: &[&str]) -> Result<Kind, String> {
     use Kind::*;
 
-    // What decides what the agent may do is not a setting. Said first and in
-    // plain words so the model does not go looking for another way in.
     if let Some("grants" | "inbox" | "preflight" | "safety" | "memory" | "prompt") =
         segments.first().copied()
     {
@@ -174,7 +154,6 @@ fn kind_of(segments: &[&str]) -> Result<Kind, String> {
     }
 }
 
-/// Checks `path` against the allow-list and `value` against its type.
 pub fn check(path: &str, value: &str) -> Result<Change, String> {
     let path = path.trim();
     let segments: Vec<&str> = path.split('.').collect();
@@ -274,9 +253,6 @@ pub fn check(path: &str, value: &str) -> Result<Change, String> {
     })
 }
 
-/// `config.toml` text with the change made and nothing else touched: comments,
-/// order and every other line stay as they were. Refuses a result that does not
-/// load as a config or does not say what was asked.
 pub fn apply(text: &str, change: &Change) -> Result<String, String> {
     let updated = put_raw(text, &change.table, &change.key, &change.raw);
 
@@ -312,14 +288,11 @@ fn lookup(root: &toml::Value, path: &str) -> Option<String> {
     })
 }
 
-/// The current value of a setting, or `None` when the config does not say.
 pub fn current(config: &Config, path: &str) -> Option<String> {
     let root = toml::Value::try_from(config).ok()?;
     lookup(&root, path)
 }
 
-/// Whether a key names a value that should not be printed whatever file it was
-/// found in: a token or key someone put in config.toml instead of secrets.toml.
 pub fn looks_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     ["token", "key", "secret", "password", "hash", "passwd"]
@@ -327,7 +300,6 @@ pub fn looks_secret(key: &str) -> bool {
         .any(|needle| key.contains(needle))
 }
 
-/// Every setting with a value now, `path = value`, for `/config`.
 pub fn report(config: &Config) -> Vec<String> {
     let mut lines = Vec::new();
 

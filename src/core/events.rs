@@ -1,7 +1,3 @@
-//! What each agent does, written down as it happens and also announced to
-//! whoever is watching. The written part lets a watcher arrive late and still
-//! see everything; the announcing part lets it see the rest as it comes.
-
 use std::path::Path;
 
 use chrono::Utc;
@@ -17,15 +13,10 @@ const LIVE_BUFFER: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
-    /// What the model said in a turn.
     Llm,
-    /// What the agent started doing.
     Action,
-    /// What came back from it.
     Result,
-    /// The agent started, paused, resumed, finished, was stopped.
     Status,
-    /// Something reached the agent from outside: an instruction, a report.
     Inbound,
 }
 
@@ -50,7 +41,6 @@ impl EventKind {
         }
     }
 
-    /// The steps an agent took, as opposed to what happened around it.
     pub fn is_a_step(self) -> bool {
         matches!(self, EventKind::Llm | EventKind::Action | EventKind::Result)
     }
@@ -76,7 +66,6 @@ pub struct EventLog {
     live: broadcast::Sender<Event>,
 }
 
-/// Everything one agent has done so far, then what it does next.
 pub struct Subscription {
     pub history: Vec<Event>,
     agent_id: String,
@@ -85,8 +74,6 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// The next event for this agent, waiting for it. `None` once the log
-    /// itself is gone.
     pub async fn next(&mut self) -> Option<Event> {
         loop {
             match self.live.recv().await {
@@ -102,7 +89,6 @@ impl Subscription {
     }
 }
 
-/// Every agent's events at once.
 pub struct AllSubscription {
     pub history: Vec<Event>,
     seen_up_to: i64,
@@ -156,7 +142,6 @@ impl EventLog {
             text: text.to_string(),
             at,
         };
-        // Nobody watching is not a failure.
         let _ = self.live.send(event.clone());
         Some(event)
     }
@@ -186,8 +171,6 @@ impl EventLog {
         Ok(rows)
     }
 
-    /// The last `count` events of every agent, oldest first, then what happens
-    /// next anywhere. Opened before it is read, like `subscribe`.
     pub async fn subscribe_all(&self, count: usize) -> JumabekResult<AllSubscription> {
         let live = self.live.subscribe();
         let conn = self.conn.lock().await;
@@ -217,8 +200,6 @@ impl EventLog {
         })
     }
 
-    /// Forgets events of agents long over, and all but the newest `keep` of
-    /// any one agent. Returns how many went.
     pub async fn prune(&self, older_than: &str, keep: usize) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
         let old = conn.execute(
@@ -236,9 +217,6 @@ impl EventLog {
         Ok(old + surplus)
     }
 
-    /// The history first, then the live events. The live end is opened before
-    /// the history is read, so nothing falls in the gap between them, and an
-    /// event that is in both is only given once.
     pub async fn subscribe(&self, agent_id: &str) -> JumabekResult<Subscription> {
         let live = self.live.subscribe();
         let history = self.history(agent_id).await?;

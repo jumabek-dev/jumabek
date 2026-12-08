@@ -117,7 +117,6 @@ pub struct Spending {
 
 pub struct Memory {
     conn: Mutex<Connection>,
-    /// The session messages are written to now. A change of topic moves it.
     session_id: AtomicI64,
     embedder: Option<std::sync::Arc<retrieval::Embedder>>,
 }
@@ -281,15 +280,10 @@ impl Memory {
         Ok(rows)
     }
 
-    /// What the root agent itself said and heard this session. Every other agent
-    /// — a sub-agent, a job, an inbox run — keeps its own transcript, and none of
-    /// it belongs in the root's context: only reports and notifications cross.
     pub async fn session_without_agents(&self) -> JumabekResult<Vec<StoredMessage>> {
         self.root_messages_of(self.session_id()).await
     }
 
-    /// Everything one task said and heard, from whichever session it started
-    /// in. A sub-agent resumed after a restart reads its own past this way.
     pub async fn task_messages(&self, task_id: &str) -> JumabekResult<Vec<StoredMessage>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
@@ -343,8 +337,6 @@ impl Memory {
         Ok(())
     }
 
-    /// What the provider counted since `since` (an RFC 3339 time, as the rows
-    /// are stamped): turns, tokens in, tokens out. Nothing is estimated.
     pub async fn usage_since(&self, since: &str) -> JumabekResult<(u32, u32, u32)> {
         let conn = self.conn.lock().await;
         let row = conn.query_row(
@@ -510,8 +502,6 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
         }
     }
 
-    // Whether a message belongs to an agent other than the root. Written when
-    // the agent's own row is forgotten, which is what used to tell them apart.
     if !existing.iter().any(|name| name == "hidden") {
         conn.execute_batch(
             "ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;

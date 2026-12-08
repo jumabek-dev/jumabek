@@ -243,8 +243,6 @@ impl LlmClient {
             }
         }
 
-        // Some endpoints accept `stream: true` and answer with an ordinary body
-        // anyway. That is a whole answer, not a broken one, so read it as one.
         if !assembler.saw_any_events() {
             let content =
                 extract_content(&whole_body, target.protocol).map_err(AttemptError::Retryable)?;
@@ -261,8 +259,6 @@ impl LlmClient {
             });
         }
 
-        // A stream that stopped without its terminator was cut short, and what
-        // arrived is half an answer. Asking again is better than parsing it.
         let finished = assembler.saw_the_end();
         let (content, usage) = assembler.finish();
 
@@ -640,11 +636,6 @@ fn extract_openai_content(raw: &serde_json::Value, body: &str) -> JumabekResult<
         return Ok(content.to_string());
     }
 
-    // Some models (gpt-oss on Ollama, notably) answer a json_schema request through the
-    // tool_calls channel instead of content, sometimes with a tool that was never offered.
-    // Hand whatever arguments came back to the same parser content normally goes through —
-    // it either matches the schema, or it doesn't and the existing unreadable-answer retry
-    // handles it, instead of this failing outright on every such turn.
     let tool_arguments = first
         .get("message")
         .and_then(|m| m.get("tool_calls"))
@@ -721,8 +712,6 @@ pub fn parse_agent_response(content: &str) -> JumabekResult<AgentResponse> {
         return Ok(response);
     }
 
-    // A model writing markdown into a JSON string leaves backslashes JSON cannot
-    // read. Try again with those escaped rather than spending a turn asking.
     let mended = json_repair::repair_escapes(&payload);
     if mended != payload
         && let Ok(response) = serde_json::from_str::<AgentResponse>(&mended)

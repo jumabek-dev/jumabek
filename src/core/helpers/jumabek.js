@@ -163,8 +163,6 @@ function run({
 
   const lines = readline.createInterface({ input: process.stdin });
 
-  // Requests are answered strictly in order: the core matches responses by id
-  // and refuses one that arrives before the request it belongs to.
   let queue = Promise.resolve();
 
   lines.on("line", (line) => {

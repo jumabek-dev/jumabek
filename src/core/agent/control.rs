@@ -1,28 +1,15 @@
-//! Steering a running agent from outside: the mailbox it reads at its
-//! checkpoints, the instructions that go into it, and the stop / pause / resume
-//! that reach it — and everything underneath it — without waiting for it to
-//! finish.
-
 use super::*;
 use crate::core::agents::Kind;
 use crate::core::events::{Event, EventKind, Subscription};
 use crate::core::mailbox::{Mail, MailKind, NewMail, Priority, SYSTEM, USER};
 use crate::core::task::LlmMessage;
 
-/// Up to this many tokens of what an agent did are handed over as they are.
-/// Beyond it, the agent that did them writes a short account of its own.
 pub(super) const STATUS_RAW_TOKENS: usize = 4_000;
 
-/// What a model is shown when it is asked to account for itself: the tail end
-/// of its own steps, which is the part that says where it is.
 const STATUS_INPUT_CHARS: usize = 60_000;
 
-/// What is kept of one step in the record. The full output is in the
-/// transcript; the record is for watching.
 const EVENT_TEXT_LIMIT: usize = 4_000;
 
-/// How long a skill call is given to notice it was stopped, and kill its own
-/// process, before the agent stops waiting for it.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(super) const STOPPED: &str = "[STOPPED] this agent was told to stop, so it did.";
@@ -32,11 +19,9 @@ const RESUMED: &str = "[RESUMED] the program was restarted while you were workin
      that changes anything, then carry on with your task.";
 
 tokio::task_local! {
-    /// Set for a turn the root takes on its own, with nobody at the keyboard.
     pub(super) static UNATTENDED: bool;
 }
 
-/// Whether the turn running here is one nobody is watching.
 pub(super) fn unattended() -> bool {
     UNATTENDED.try_with(|v| *v).unwrap_or(false)
 }
@@ -50,10 +35,8 @@ const STATUS_PROMPT: &str = "STATUS REPORT. Somebody wants to know how your work
      120 words. Reply with one JSON object — {\"message\": \"<your account>\", \"is_done\": true, \
      \"actions\": []} — and nothing else. Do not take any action.";
 
-/// What is kept of one agent's events, however long it ran.
 const EVENTS_KEPT_PER_AGENT: usize = 5_000;
 
-/// An event with the agent it belongs to.
 #[derive(Debug, Clone)]
 pub struct Seen {
     pub event: Event,
@@ -61,7 +44,6 @@ pub struct Seen {
     pub role: Option<String>,
 }
 
-/// Everybody's events: the recent past, and then what happens next.
 pub struct Overview {
     pub history: Vec<Seen>,
     inner: crate::core::events::AllSubscription,
@@ -111,8 +93,6 @@ fn tail(text: &str, limit: usize) -> &str {
     }
 }
 
-/// Whether what this agent does is bounded by a grant of some kind: its own,
-/// or the one of the job or inbox run it belongs to.
 pub(super) fn is_confined(task: &TaskObject) -> bool {
     task.grant.is_some() || matches!(kind_of(task), Kind::Job | Kind::Inbox)
 }
@@ -129,7 +109,6 @@ pub(super) fn kind_of(task: &TaskObject) -> Kind {
     }
 }
 
-/// The job a target names, if it names one: `job:3` or just `3`.
 fn job_named(target: &str) -> Option<i64> {
     target
         .strip_prefix("job:")
@@ -147,9 +126,6 @@ pub(super) fn steps_as_text(steps: &[Event]) -> String {
         .join("\n")
 }
 
-/// Runs a skill call so that stopping the agent reaches it. The skill layer
-/// watches the same switch and kills the process; the wait here only makes sure
-/// that a skill which ignores the switch cannot keep a stopped agent alive.
 pub(super) async fn run_stoppably(
     call: impl std::future::Future<Output = Result<SkillOutput, SkillError>>,
 ) -> Result<SkillOutput, SkillError> {
@@ -165,15 +141,12 @@ pub(super) async fn run_stoppably(
 }
 
 impl Agent {
-    // ---------------------------------------------------------------- record
-
     pub(super) async fn note(&self, agent_id: &str, kind: EventKind, text: &str) {
         self.events
             .record(agent_id, kind, &cap(text.trim(), EVENT_TEXT_LIMIT))
             .await;
     }
 
-    /// How the person reading a message should be told who sent it.
     async fn who(&self, id: &str) -> String {
         match id {
             USER => "the user".to_string(),
@@ -192,11 +165,6 @@ impl Agent {
         }
     }
 
-    // ------------------------------------------------------------------ mail
-
-    /// Puts a message in an agent's mailbox. An agent that has already ended
-    /// will never read it, and the sender is told so rather than left to wait
-    /// for an answer.
     pub(super) async fn deliver(&self, mail: NewMail) -> Result<(), String> {
         if let Some(entry) = self.agents.get(&mail.to).await
             && entry.state.is_over()
@@ -230,17 +198,12 @@ impl Agent {
         Ok(())
     }
 
-    /// A line from the core to an agent: a right granted, a group opened, a
-    /// question waiting. Nobody to complain to if it cannot be delivered.
-    /// `confined` is for a line that carries what a confined agent asked or
-    /// wrote: it must not set an unattended turn of the root going.
     pub(super) async fn leave_report(&self, for_agent: &str, text: String, confined: bool) {
         let _ = self
             .deliver(NewMail::new(for_agent, SYSTEM, MailKind::Notify, text).confined(confined))
             .await;
     }
 
-    /// What a mail says, as the model should read it.
     async fn read_aloud(&self, mail: &Mail) -> String {
         match mail.kind {
             MailKind::ChildReport => format!("[SUBAGENT] {}", mail.text),
@@ -264,8 +227,6 @@ impl Agent {
         }
     }
 
-    /// Everything that arrived while the agent was busy, read in one go as the
-    /// start of its next turn. Urgent first; nothing is dropped.
     pub(super) async fn intake(&self, task: &mut TaskObject) {
         let waiting = match self
             .mailbox
@@ -300,12 +261,6 @@ impl Agent {
         task.system_response = Some(join_reports(task.system_response.take(), lines));
     }
 
-    // ------------------------------------------------------------ checkpoint
-
-    /// A boundary the agent stops at on its own terms: after an action has
-    /// finished and before the model is asked again. Here it ends if it was
-    /// told to, waits if it was told to wait, and answers anybody who asked how
-    /// it is doing. Nothing reaches it between two checkpoints.
     pub(super) async fn checkpoint(&self, task: &TaskObject) -> Flow {
         let Some(handle) = self.agents.handle(&task.agent_id) else {
             return Flow::Go;
@@ -363,9 +318,6 @@ impl Agent {
         }
     }
 
-    // ---------------------------------------------------------------- status
-
-    /// What `id` did since it last gave an account, oldest first.
     async fn steps_since_last_report(&self, id: &str) -> Vec<Event> {
         let cursor = self.agents.status_cursor(id).await;
         self.events
@@ -383,9 +335,6 @@ impl Agent {
         }
     }
 
-    /// The agent was asked how it is doing, and the steps are too many to hand
-    /// over raw. It writes the account itself, with its own model, and sends it
-    /// to whoever asked.
     async fn answer_status_request(&self, task: &TaskObject, request: &Mail) {
         let id = task.agent_id.as_str();
         let steps = self.steps_since_last_report(id).await;
@@ -445,10 +394,6 @@ impl Agent {
         (!said.is_empty()).then_some(said)
     }
 
-    // --------------------------------------------------------------- actions
-
-    /// The agent `wanted` names, if `task` is allowed to steer it: anything
-    /// below it, and for the orchestrator the jobs and inbox runs too.
     async fn addressable(&self, task: &TaskObject, wanted: &str) -> Result<String, String> {
         let Some(id) = self.agents.resolve(wanted).await else {
             return Err(format!(
@@ -623,8 +568,6 @@ impl Agent {
         }
         let text = text.trim();
 
-        // `inbox:<source>:<who>` is a conversation; with a third colon it is
-        // one run of it, which is addressable like any agent.
         let is_thread = target.starts_with("inbox:") && target.matches(':').count() == 2;
         let job = job_named(target).filter(|_| !is_thread);
 
@@ -649,9 +592,6 @@ impl Agent {
                 return format!("[CONTEXT ERROR] the note was not kept: {}", e);
             }
 
-            // Runs of that job or thread that are going right now hear it as
-            // well, and no others: every run has an id of its own, made of the
-            // key and something unique.
             let prefix = format!("{}:", key);
             let going: Vec<String> = self
                 .agents
@@ -720,9 +660,6 @@ impl Agent {
         };
 
         let priority = Priority::parse(priority);
-        // Only a plain sub-agent of the root, with no grant, may wake it: what
-        // carries a grant (or came from a job or inbox run) acts under that
-        // grant, which a turn of the root's own would not.
         let unconfined_sub = task.grant.is_none() && kind_of(task) == Kind::Sub;
         let delivered = self
             .deliver(
@@ -756,9 +693,6 @@ impl Agent {
                 self.who(&task.agent_id).await,
                 first_line(text)
             ));
-            // Only something the root itself started may wake it: a job or an
-            // inbox run is confined to its grant, and a turn the root takes on
-            // its own has none. Those notes wait for the user's next turn.
             if unconfined_sub {
                 self.urgent.notify_one();
             } else {
@@ -778,11 +712,6 @@ impl Agent {
         )
     }
 
-    // ------------------------------------------------------- stop, pause, run
-
-    /// Tells an agent, and everything it started, to stop. A skill that is
-    /// running has its process killed. `from_a_turn` leaves jobs and inbox runs
-    /// alone: they do not belong to the turn that was interrupted.
     pub(super) async fn stop_tree(
         &self,
         root: &str,
@@ -860,9 +789,6 @@ impl Agent {
         .await;
     }
 
-    // ------------------------------------------------------ for a future CLI
-
-    /// Every agent there is a record of, each under the one that started it.
     pub async fn agent_tree(&self) -> Vec<crate::core::agents::AgentEntry> {
         let all = self.agents.all().await;
         let mut ordered = Vec::with_capacity(all.len());
@@ -886,7 +812,6 @@ impl Agent {
 
         let mut seen = std::collections::HashSet::new();
         walk(None, &all, &mut ordered, &mut seen);
-        // Whatever hangs from a parent that is no longer on record.
         for entry in &all {
             if !seen.contains(&entry.agent_id) {
                 seen.insert(entry.agent_id.clone());
@@ -897,7 +822,6 @@ impl Agent {
         ordered
     }
 
-    /// What an agent has done so far, and then what it does next.
     pub async fn subscribe(&self, agent_id: &str) -> JumabekResult<Subscription> {
         let id = self
             .agents
@@ -907,7 +831,6 @@ impl Agent {
         self.events.subscribe(&id).await
     }
 
-    /// The user says something to an agent while it works.
     pub async fn send_as_user(&self, agent_id: &str, text: &str) -> Result<String, String> {
         let Some(id) = self.agents.resolve(agent_id).await else {
             return Err(format!("no single agent starts with '{}'", agent_id));
@@ -934,7 +857,6 @@ impl Agent {
         Ok(id)
     }
 
-    /// Stops an agent and everything below it.
     pub async fn stop_agent(&self, agent_id: &str) -> Result<usize, String> {
         let id = self.resolved(agent_id).await?;
         Ok(self.stop_tree(&id, false, false).await.len())
@@ -947,8 +869,6 @@ impl Agent {
             .ok_or_else(|| format!("no single agent starts with '{}'", agent_id))
     }
 
-    /// Ctrl-C: whatever the root was working on, and everything it started for
-    /// that, stops — skill processes included. Jobs and inbox runs carry on.
     pub async fn interrupt(&self) {
         let stopped = self.stop_tree(&self.session_id, true, true).await;
         self.agents
@@ -962,7 +882,6 @@ impl Agent {
         .await;
     }
 
-    /// The root is always there to be written to, even before its first turn.
     pub(super) async fn ensure_root(&self) {
         if self.agents.get(&self.session_id).await.is_none() {
             self.agents
@@ -975,9 +894,6 @@ impl Agent {
         }
     }
 
-    /// While the root has nothing to do, an urgent note from one of its agents
-    /// starts a turn of its own, so that it is not left lying until somebody
-    /// happens to type.
     pub fn answer_urgent_notes(self: &Arc<Self>, notifier: Arc<dyn Notifier>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -995,7 +911,6 @@ impl Agent {
                     if mail.priority == Priority::Urgent && mail.may_wake {
                         urgent = true;
                     }
-                    // Mail from anything confined is for the user's own turn.
                     if mail.confined {
                         confined = true;
                     }
@@ -1012,11 +927,6 @@ impl Agent {
         });
     }
 
-    // ----------------------------------------------------------- running them
-
-    /// Starts an agent on its own task and sees to it that whoever started it
-    /// hears how it ended — by mail, at its next checkpoint, as a summary and
-    /// never as a transcript.
     pub(super) async fn launch(
         self: &Arc<Self>,
         child: TaskObject,
@@ -1032,15 +942,11 @@ impl Agent {
             .register_task(&child, Some(parent.clone()), starting)
             .await;
 
-        // Whatever an unattended turn starts is unattended too: nobody is
-        // there to answer for the user further down either.
         let quiet = unattended();
 
         tokio::spawn(UNATTENDED.scope(
             quiet,
             crate::skill_layer::CALLER.scope(parent.clone(), async move {
-                // Children outlive the turn that started them: they hold the
-                // restore gate themselves, for as long as they work.
                 let _gate = me.restoring.clone().read_owned().await;
                 let mut detached =
                     crate::core::scheduler::subagent_ui(me.notifier_handle(), &child_id);
@@ -1099,10 +1005,6 @@ impl Agent {
         ));
     }
 
-    /// Picks up the agents a previous run left going: the same ids, their own
-    /// history, their unread mail. The root of the previous run is not among
-    /// them — its conversation is over — so those agents now report to this
-    /// run's root.
     pub async fn resume_agents(self: &Arc<Self>) -> usize {
         self.prune_history().await;
         self.agents.close_old_roots().await;
@@ -1155,15 +1057,10 @@ impl Agent {
         resumed
     }
 
-    /// Forgets what is past keeping: agents that ended more than
-    /// `[agent] history_days` ago, their events, the mail that was read, and
-    /// all but the newest few thousand events of any one agent. Returns how
-    /// many rows went.
     pub async fn prune_history(&self) -> usize {
         let days = self.config.read().await.agent.history_days;
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(i64::from(days))).to_rfc3339();
 
-        // Events first: which of them are old is told by the agents' own rows.
         let events = self
             .events
             .prune(&cutoff, EVENTS_KEPT_PER_AGENT)
@@ -1172,14 +1069,11 @@ impl Agent {
         let mail = self.mailbox.prune(&cutoff).await.unwrap_or(0);
         let board = self.board.prune(&cutoff).await.unwrap_or(0);
         let asked = self.questions.prune(&cutoff).await.unwrap_or(0);
-        // Before the agents' rows go: they are what says whose messages are whose.
         let summaries = self.memory.retire_old_agents(&cutoff).await.unwrap_or(0);
         self.agents.prune(days).await;
         events + mail + board + asked + summaries
     }
 
-    /// Every agent's events at once — the last `tail` of them, then each new
-    /// one as it happens — each carrying who it belongs to.
     pub async fn subscribe_all(&self, tail: usize) -> JumabekResult<Overview> {
         let inner = self.events.subscribe_all(tail).await?;
         let mut history = Vec::with_capacity(inner.history.len());
@@ -1193,7 +1087,6 @@ impl Agent {
         })
     }
 
-    /// Notes left for a job, as they are read at the top of each of its runs.
     pub(super) async fn notes_block(&self, key: &str) -> String {
         match self.mailbox.notes_for(key).await {
             Ok(notes) if !notes.is_empty() => format!(

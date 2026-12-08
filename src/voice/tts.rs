@@ -29,8 +29,6 @@ impl Tts {
     async fn run(&self, text: &str) -> JumabekResult<()> {
         let mut command = self.build_command(text)?;
 
-        // Nothing it prints may reach the terminal an interface is drawing on:
-        // stdin and stdout are closed, stderr is read and shown only as the reason.
         let output = command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

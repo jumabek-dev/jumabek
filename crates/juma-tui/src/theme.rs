@@ -1,6 +1,5 @@
 use ratatui::style::{Color, Modifier, Style};
 
-/// Palette from the JumaBek skill tree, inverted for a dark terminal.
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub bg: Color,
@@ -41,7 +40,6 @@ pub const LIGHT: Theme = Theme {
     teal: Color::Rgb(31, 111, 107),
 };
 
-/// Dark unless `JUMA_THEME=light`.
 pub fn from_env() -> Theme {
     match std::env::var("JUMA_THEME") {
         Ok(v) if v.eq_ignore_ascii_case("light") => LIGHT,

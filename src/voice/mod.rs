@@ -19,17 +19,12 @@ use crate::voice::state::VoiceGate;
 use crate::voice::stt::Stt;
 use crate::voice::tts::Tts;
 
-/// Where what the voice is doing is shown.
 #[derive(Clone)]
 pub enum Echo {
-    /// As lines on the terminal, for the plain voice loop.
     Terminal,
-    /// To whoever draws the screen, which owns the terminal.
     Notes(Arc<dyn Fn(Note) + Send + Sync>),
 }
 
-/// One thing the voice did, in the order it happens: it listens, hears
-/// something, turns it into text; and it speaks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Note {
     Listening,
@@ -69,7 +64,6 @@ impl Voice {
         })
     }
 
-    /// How loud the microphone is hearing things right now, 0.0 to 1.0.
     pub fn level(&self) -> f32 {
         self.mic.level()
     }
@@ -93,7 +87,6 @@ impl Voice {
         }
     }
 
-    /// Says `text` aloud, stripped of what cannot be spoken.
     pub async fn say(&self, text: &str) -> JumabekResult<()> {
         let spoken = speech::to_speakable(text);
         if spoken.is_empty() {
@@ -106,7 +99,6 @@ impl Voice {
         said
     }
 
-    /// Waits for one sentence and returns it as text.
     pub async fn listen(&self) -> JumabekResult<Option<String>> {
         self.gate.begin_listening();
         self.note(Note::Listening);
@@ -135,14 +127,12 @@ impl Voice {
         }
     }
 
-    /// The words that end a voice session when they are all that was said.
     pub fn is_exit_word(text: &str) -> bool {
         let lowered = text.to_lowercase();
         let trimmed = lowered.trim_end_matches(['.', '!', '?']).trim();
         ["выход", "выйди", "стоп", "закройся", "exit", "quit"].contains(&trimmed)
     }
 
-    /// Stops listening: the gate goes deaf and the capture goes quiet.
     pub fn hush(&self) {
         self.gate.idle();
     }
@@ -319,7 +309,6 @@ impl UserInterface for Voice {
         self.say(text).await
     }
 
-    /// A secret is never spoken or heard: it is asked for on the keyboard.
     async fn read_secret(&mut self, target: &str, _why: &str) -> JumabekResult<Option<String>> {
         self.say("Введи ключ на клавиатуре, он не будет показан.")
             .await?;

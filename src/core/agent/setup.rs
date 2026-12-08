@@ -1,14 +1,3 @@
-//! Keys, tokens and settings supplied without anyone editing a file.
-//!
-//! The policy follows the work mode. In `auto` the model has full control of
-//! secrets (it can set, read, remove and list them with `RequestSecret`) and
-//! applies the settings on the allow-list in `configs::settings`, saying so; its
-//! values are kept out of events, logs and memory. In `manual` only the user
-//! changes them: a secret is typed into a field that does not echo it and goes
-//! straight into secrets.toml, the model hears only that it was set, and a
-//! setting is applied once the user says yes. Every change to config.toml is
-//! made line by line, after a snapshot.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -22,7 +11,6 @@ use crate::core::asking::{Ask, Reply};
 use crate::core::task::Hidden;
 use crate::supervisor::Supervisor;
 
-/// The settings a skill declares required that have no value yet.
 pub(super) fn missing_settings<'a>(
     declared: &'a [SettingSpec],
     values: &BTreeMap<String, String>,
@@ -38,7 +26,6 @@ pub(super) fn missing_settings<'a>(
         .collect()
 }
 
-/// What the model is told in place of a call that would only have failed.
 pub(super) fn setup_needed_text(skill: &str, missing: &[&SettingSpec]) -> String {
     let needs = missing
         .iter()
@@ -60,7 +47,6 @@ pub(super) fn setup_needed_text(skill: &str, missing: &[&SettingSpec]) -> String
 }
 
 fn supervisor_for(config: &Path) -> JumabekResult<Supervisor> {
-    // Tests keep their snapshots beside their own config, not in the real home.
     #[cfg(test)]
     if let Some(dir) = config.parent()
         && crate::configs::jumabek_dir().as_deref() != Some(dir)
@@ -71,12 +57,8 @@ fn supervisor_for(config: &Path) -> JumabekResult<Supervisor> {
     Supervisor::open()
 }
 
-/// Starts the one line that carries a secret the model asked to read.
 const SECRET_VALUE_MARK: &str = "[SECRET VALUE] ";
 
-/// `text` with the value of any `[SECRET VALUE] name = value` line taken out,
-/// for what is written to memory: the model has it for this turn, the record
-/// and its search index never do.
 pub(super) fn withhold_secret_values(text: &str) -> String {
     if !text.contains(SECRET_VALUE_MARK) {
         return text.to_string();
@@ -99,8 +81,6 @@ pub(super) fn withhold_secret_values(text: &str) -> String {
         .join("\n")
 }
 
-/// The assistant's raw reply, with any secret value the model wrote in an
-/// action left out. A reply that cannot be read back to do that is not kept.
 pub(super) fn withhold_written_secrets(raw: &str) -> String {
     fn scrub(value: &mut serde_json::Value) {
         match value {
@@ -136,7 +116,6 @@ pub(super) fn withhold_written_secrets(raw: &str) -> String {
     }
 }
 
-/// What a change did, for the one who asked.
 pub struct Changed {
     pub path: String,
     pub old: String,
@@ -145,8 +124,6 @@ pub struct Changed {
 }
 
 impl Agent {
-    /// `[SETUP NEEDED] ...` when the skill declares a required setting that has
-    /// no value, `None` when it can be called.
     pub(super) async fn setup_needed(&self, metadata: &ModuleMetadata) -> Option<String> {
         if metadata.settings.is_empty() {
             return None;
@@ -167,10 +144,7 @@ impl Agent {
         }
     }
 
-    /// Whether an installed skill declares `key` a secret.
     async fn skill_declares_secret(&self, skill: &str, key: &str) -> bool {
-        // Compared the way the skill's environment names them, so `PASSPHRASE`
-        // and `pass-phrase` are the same key as `pass_phrase`.
         let wanted = crate::skill_layer::environment::normalise(key);
         self.registry.read().await.get(skill).is_some_and(|s| {
             s.get_metadata().settings.iter().any(|spec| {
@@ -179,17 +153,12 @@ impl Agent {
         })
     }
 
-    /// Takes whatever the files now say into use, and says what that changed.
     async fn after_files_changed(&self) -> Result<Vec<String>, String> {
         self.reload()
             .await
             .map_err(|e| format!("it was saved but could not be applied yet: {}", e))
     }
 
-    // ----------------------------------------------------------------- secrets
-
-    /// Stores a secret the user typed. The value goes into secrets.toml and
-    /// nowhere else; what comes back is only what the change set off.
     pub async fn store_secret(&self, target: &Target, value: &str) -> Result<Vec<String>, String> {
         let files = self.files_in_use().await.map_err(|e| e.to_string())?;
         secrets::write(&files.secrets, target, value).map_err(|e| e.to_string())?;
@@ -202,7 +171,6 @@ impl Agent {
         self.after_files_changed().await
     }
 
-    /// The secrets that matter, by name and whether each is set. Never a value.
     pub async fn secret_lines(&self) -> Vec<String> {
         let stored = match self.files_in_use().await {
             Ok(files) => secrets::load_from(&files.secrets).ok().flatten(),
@@ -225,9 +193,6 @@ impl Agent {
         secrets::list_lines(stored.as_ref(), &declared)
     }
 
-    /// Asks for one secret in a hidden field and stores it. What the person
-    /// sees is the outcome; the value never leaves this function except into
-    /// the file.
     pub async fn enter_secret(
         &self,
         ui: &mut dyn UserInterface,
@@ -244,10 +209,6 @@ impl Agent {
         }
     }
 
-    /// The one action for secrets. `request` (the default) has the user type
-    /// the value; `list` names them; `get`, `set` and `remove` are the model's
-    /// own hands on secrets.toml and exist in auto mode only, a background run
-    /// included. A value is written into the file and appears nowhere else.
     pub(super) async fn secret_action(
         &self,
         ui: &mut dyn UserInterface,
@@ -316,19 +277,16 @@ impl Agent {
                     });
                 return Ok(match read {
                     Err(why) => format!("[SECRET NOT READ] {}", why),
-                    Ok(stored) => {
-                        match stored.as_ref().and_then(|s| target.value_in(s)) {
-                            Some(v) if !v.trim().is_empty() => {
-                                // One line, so the record can find it again and withhold it.
-                                let one_line: String = v
-                                    .chars()
-                                    .map(|c| if c.is_control() { ' ' } else { c })
-                                    .collect();
-                                format!("{}{} = {}", SECRET_VALUE_MARK, name, one_line)
-                            }
-                            _ => format!("[SECRET NOT SET] {} has no value", name),
+                    Ok(stored) => match stored.as_ref().and_then(|s| target.value_in(s)) {
+                        Some(v) if !v.trim().is_empty() => {
+                            let one_line: String = v
+                                .chars()
+                                .map(|c| if c.is_control() { ' ' } else { c })
+                                .collect();
+                            format!("{}{} = {}", SECRET_VALUE_MARK, name, one_line)
                         }
-                    }
+                        _ => format!("[SECRET NOT SET] {} has no value", name),
+                    },
                 });
             }
             "set" => self
@@ -352,7 +310,6 @@ impl Agent {
                         .task(&task.task_id),
                     )
                     .await?;
-                // The user hears the name and what happened, never the value.
                 self.tell(format!("secret {} {} (auto mode)", name, what));
                 for note in notes {
                     self.tell(note);
@@ -363,7 +320,6 @@ impl Agent {
         }
     }
 
-    /// `[SECRET SET]` or `[SECRET NOT SET]`, for the model.
     pub(super) async fn request_secret(
         &self,
         ui: &mut dyn UserInterface,
@@ -377,9 +333,6 @@ impl Agent {
         };
         let name = parsed.name();
 
-        // A run nobody started by hand has nobody to type it. It is not
-        // waited on: the user is told what to run, and the run carries on
-        // without.
         if task.grant.is_some() || !self.user_is_behind(task).await {
             self.tell(format!(
                 "{}  a background run needs {}: run /secret set {} (or: jumabek secret set {})",
@@ -399,8 +352,6 @@ impl Agent {
         self.agents.waiting(&task.agent_id, true).await;
 
         let entered: Option<String> = if nobody_to_ask(task) {
-            // A copy working below the root: the user answers in their own
-            // screen, hidden, and no agent may answer for them.
             let reply = self
                 .ask_the_user(
                     task,
@@ -431,8 +382,6 @@ impl Agent {
 
         match self.store_secret(&parsed, &value).await {
             Ok(notes) => {
-                // Only the name is written down: the value is not in the
-                // transcript, the event log or anything the model is sent.
                 self.memory
                     .log(
                         NewMessage::new(Role::System, format!("secret {} set by the user", name))
@@ -448,10 +397,6 @@ impl Agent {
         }
     }
 
-    // ---------------------------------------------------------------- settings
-
-    /// The allow-list, plus what only the running agent can know: a skill's
-    /// secret keys are never changed here, a role must exist.
     async fn vet(&self, change: &Change) -> Result<(), String> {
         if let Some((skill, key)) = &change.skill
             && self.skill_declares_secret(skill, key).await
@@ -471,8 +416,6 @@ impl Agent {
         Ok(())
     }
 
-    /// Changes one allowed setting: checked, snapshot taken, written into
-    /// config.toml without disturbing the rest, and put to use.
     pub async fn change_setting(&self, path: &str, value: &str) -> Result<Changed, String> {
         let change = settings::check(path, value)?;
         self.vet(&change).await?;
@@ -492,8 +435,6 @@ impl Agent {
         std::fs::write(&files.config, updated)
             .map_err(|e| format!("cannot write {}: {}", files.config.display(), e))?;
 
-        // A change that cannot be put to use is not left in the file: the
-        // answer would say "refused" while the file said otherwise.
         let notes = match self.after_files_changed().await {
             Ok(notes) => notes,
             Err(why) => {
@@ -513,7 +454,6 @@ impl Agent {
         })
     }
 
-    /// The settings as they are now, and which secrets are set.
     pub async fn config_report(&self) -> String {
         let config = self.config.read().await.clone();
         let mut lines = vec!["settings that can be changed with /set <path> <value>:".to_string()];
@@ -533,7 +473,6 @@ impl Agent {
         lines.join("\n")
     }
 
-    /// `[SETTING CHANGED]` or `[SETTING REFUSED]`, for the model.
     pub(super) async fn set_setting_action(
         &self,
         ui: &mut dyn UserInterface,
@@ -541,8 +480,6 @@ impl Agent {
         path: &str,
         value: &str,
     ) -> JumabekResult<String> {
-        // Auto is full autonomy, a background run included. In any other mode
-        // nobody is there to say yes, so a background run may not change anything.
         let unattended = task.grant.is_some() || !self.user_is_behind(task).await;
         if unattended && !task.mode.grants_permission_requests() {
             self.tell(format!(
@@ -560,7 +497,6 @@ impl Agent {
             );
         }
 
-        // A bad request is turned back before anybody is asked about it.
         let change = match settings::check(path, value) {
             Ok(change) => change,
             Err(why) => return Ok(format!("[SETTING REFUSED] {}", why)),
@@ -569,8 +505,6 @@ impl Agent {
             return Ok(format!("[SETTING REFUSED] {}", why));
         }
 
-        // In auto the change is applied and reported; in every other mode the
-        // user is asked first.
         if !task.mode.grants_permission_requests() {
             let old = settings::current(&*self.config.read().await, &change.path)
                 .unwrap_or_else(|| "(not set)".to_string());
@@ -614,7 +548,6 @@ impl Agent {
                     )
                     .await?;
 
-                // The user is told, in the conversation or the activity log.
                 if nobody_to_ask(task) {
                     self.tell(format!("setting changed · {}", line));
                 } else {

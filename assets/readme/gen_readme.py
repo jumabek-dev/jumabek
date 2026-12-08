@@ -1,6 +1,4 @@
 # -*- coding: utf-8 -*-
-# Regenerates banner.svg, skill-tree.svg and session.svg next to this file:
-#   python assets/readme/gen_readme.py
 import math
 import os
 
@@ -37,7 +35,6 @@ def tree(cx,cy,rad,w,h,fs,labels=True,tags=True,nmax=5):
             tx=cx+(rad[-1]+56)*math.cos(th); ty=cy-(rad[-1]+56)*math.sin(th)-(10 if ANG[bi]>=132 or ANG[bi]<=48 else 0)
             nodes.append('<text x="%.1f" y="%.1f" text-anchor="middle" font-family="%s" font-size="13" font-weight="600" letter-spacing="1.5" fill="%s">%s</text>'%(tx,ty+4,MONO,col,tag))
     return ''.join(out)+''.join(nodes)
-# ---------- banner
 def banner():
     W,H=1280,420
     t=tree(1010,372,[95,150,205,260,315],62,22,10.5,labels=False,tags=False,nmax=4)
@@ -54,7 +51,6 @@ def banner():
      +'<text x="72" y="360" font-family="%s" font-size="15" fill="%s">Juma is Friday in Kazakh. The one that came after Jarvis.</text>'%(MONO,MUT)
      +'</svg>')
     open(os.path.join(OUT,'banner.svg'),'w',encoding='utf-8').write(s)
-# ---------- tree
 def treesvg():
     W,H=1160,700
     s=('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="The skill tree: six branches of what JumaBek does">'%(W,H,W,H)
@@ -66,11 +62,10 @@ def treesvg():
      +'<text x="24" y="40" font-family="%s" font-size="13" fill="%s">Dashed nodes are the honest ones.</text>'%(MONO,MUT)
      +'</svg>')
     open(os.path.join(OUT,'skill-tree.svg'),'w',encoding='utf-8').write(s)
-# ---------- session (paper-toned terminal with typing)
 def session():
     W,H=1000,470; CW=9.0; FS=15; X=34; Y0=112; LH=30
     DUR=22.0
-    lines=[ # text, colour, start s, speed chars/s
+    lines=[
      ("$ jumabek",INK,0.5),
      ("> summarise the feed at example.org/rss",INK,1.4),
      ("juma: no skill for this. build rss_parser? [y/n]",VER,4.2),

@@ -78,21 +78,15 @@ pub struct Entry {
     pub body: String,
     pub state: EntryState,
     pub created_at: String,
-    /// Whoever claimed it; empty while nobody has.
     #[serde(default)]
     pub owner: String,
 }
 
-/// What came of asking to move an entry to another state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Moved {
     Done,
     NoSuchEntry,
-    /// Somebody else holds it, and only they or the group's creator may move it.
-    HeldBy {
-        owner: String,
-        state: EntryState,
-    },
+    HeldBy { owner: String, state: EntryState },
 }
 
 impl Entry {
@@ -132,10 +126,7 @@ fn short(id: &str) -> String {
 pub struct Group {
     pub id: String,
     pub goal: String,
-    /// Iterations the group has taken so far, counted for the panel. Nothing
-    /// stops a group at any number.
     pub spent: u32,
-    /// The agent that opened it, who may move any entry on its board.
     #[serde(default)]
     pub creator: String,
 }
@@ -155,8 +146,6 @@ impl Board {
 
     pub async fn open_group(&self, id: &str, goal: &str, creator: &str) -> JumabekResult<()> {
         let conn = self.conn.lock().await;
-        // The column stays for databases written before groups stopped having a
-        // budget; it is always zero now and nothing reads it.
         conn.execute(
             "INSERT OR IGNORE INTO agent_groups (id, goal, budget, spent, state, created_at, creator)
              VALUES (?1, ?2, 0, 0, 'open', ?3, ?4)",
@@ -256,7 +245,6 @@ impl Board {
         Ok(all)
     }
 
-    /// Entries after `after`, oldest first, at most `limit`.
     pub async fn entries_after(
         &self,
         group_id: &str,
@@ -269,8 +257,6 @@ impl Board {
         Ok(rows)
     }
 
-    /// One page of the whole history, newest page first (`page` 0), each page
-    /// read oldest first. Also says how many entries there are in all.
     pub async fn history_page(
         &self,
         group_id: &str,
@@ -284,7 +270,6 @@ impl Board {
         Ok((all[start..end].to_vec(), total))
     }
 
-    /// The newest entry this agent has been shown for the group, 0 if none.
     pub async fn cursor(&self, agent_id: &str, group_id: &str) -> JumabekResult<i64> {
         let conn = self.conn.lock().await;
         let found = conn
@@ -307,10 +292,6 @@ impl Board {
         Ok(())
     }
 
-    /// Moves an entry to `wanted` on behalf of `agent`. An open entry may be
-    /// taken by anybody, and exactly one of several that try at once wins. Once
-    /// it is claimed (or done) only its owner, or the group's creator, may move
-    /// it again.
     pub async fn move_entry(
         &self,
         group_id: &str,
@@ -351,8 +332,6 @@ impl Board {
             _ => agent,
         };
 
-        // Conditional on what was just seen, so a second mover that got in
-        // between changes nothing.
         let changed = conn.execute(
             "UPDATE board SET state = ?1, owner = ?2
               WHERE id = ?3 AND group_id = ?4 AND state = ?5 AND owner = ?6",
@@ -375,12 +354,8 @@ impl Board {
         }
     }
 
-    /// Forgets entries written before `cutoff`, and the read marks of boards
-    /// that are left empty.
     pub async fn prune(&self, cutoff: &str) -> JumabekResult<usize> {
         let conn = self.conn.lock().await;
-        // Work still open or claimed in a group that is still open is live,
-        // however old; everything else past the cutoff is history.
         let gone = conn.execute(
             "DELETE FROM board WHERE created_at < ?1
                AND (state = 'done'

@@ -1,6 +1,3 @@
-//! The terminal side: entering and leaving the full-screen mode, the panic
-//! hook that puts the terminal back, and a reader thread for input.
-
 use crate::app::{App, Effect};
 use crate::theme::Theme;
 use crate::view;
@@ -22,18 +19,14 @@ use std::time::{Duration, Instant};
 
 pub type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
-/// A key, a mouse move, a paste or a resize, straight from the terminal.
 pub use ratatui::crossterm::event::Event as RawEvent;
 
-/// How often the screen ticks: spinners, toasts, the demo script.
 pub const TICK: Duration = Duration::from_millis(80);
 
 fn mouse_wanted() -> bool {
     std::env::var_os("JUMA_NO_MOUSE").is_none()
 }
 
-/// The mouse wheel scrolls the conversation, at the price of the terminal's own
-/// text selection. `JUMA_NO_MOUSE=1` gives selection back.
 pub fn enter() -> io::Result<Term> {
     install_panic_hook();
     let started = (|| {
@@ -51,7 +44,6 @@ pub fn enter() -> io::Result<Term> {
     started
 }
 
-/// Safe to call twice, and from a panic hook.
 pub fn restore() {
     let _ = disable_raw_mode();
     let mut out = io::stdout();
@@ -63,14 +55,10 @@ pub fn restore() {
     );
 }
 
-/// Told about a panic on a thread that does not own the screen.
 pub type PanicSink = Arc<dyn Fn(String) + Send + Sync>;
 
 static BACKGROUND: RwLock<Option<PanicSink>> = RwLock::new(None);
 
-/// While a sink is set, a panic in a background thread (a sub-agent, a job, an
-/// inbox run) is handed to it instead of being printed, and the terminal stays
-/// as it is: that panic does not end the screen.
 pub fn on_background_panic(sink: PanicSink) {
     if let Ok(mut slot) = BACKGROUND.write() {
         *slot = Some(sink);
@@ -83,10 +71,6 @@ pub fn clear_background_panic() {
     }
 }
 
-/// Decides what a panic does to the screen. A panic on the main thread ends the
-/// program, so the terminal goes back first and the message is printed on the
-/// normal screen. Elsewhere it goes to the sink, if there is one. Returns
-/// whether the usual hook should print the message.
 fn route_panic(
     is_main: bool,
     sink: Option<PanicSink>,
@@ -125,8 +109,6 @@ pub fn install_panic_hook() {
     });
 }
 
-/// Reads terminal events on a thread of its own and hands each to `send`, which
-/// returns false once nobody is listening. Stops when `stop` is set.
 pub fn spawn_reader(
     stop: Arc<AtomicBool>,
     mut send: impl FnMut(Raw) -> bool + Send + 'static,
@@ -149,7 +131,6 @@ pub fn spawn_reader(
     })
 }
 
-/// Turns one raw terminal event into what it does to the screen.
 pub fn handle(app: &mut App, ev: Raw) -> Vec<Effect> {
     match ev {
         Raw::Key(k) => app.key(k),
@@ -165,7 +146,6 @@ pub fn handle(app: &mut App, ev: Raw) -> Vec<Effect> {
     }
 }
 
-/// Draws one frame, marking the panels on screen as seen first.
 pub fn draw(term: &mut Term, app: &mut App, th: &Theme) -> io::Result<()> {
     let size = term.size()?;
     let pl = view::plan(size.width, size.height);
@@ -175,7 +155,6 @@ pub fn draw(term: &mut Term, app: &mut App, th: &Theme) -> io::Result<()> {
     Ok(())
 }
 
-/// The scripted demo in this terminal. Everything it shows is labelled demo data.
 pub fn run_demo(version: &str, th: Theme) -> io::Result<()> {
     let mut term = enter()?;
     let mut app = App::demo(version);
