@@ -553,6 +553,20 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
         }
     }
 
+    for (table, column) in [("board", "owner"), ("agent_groups", "creator")] {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+        let have: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !have.is_empty() && !have.iter().any(|name| name == column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {} ADD COLUMN {} TEXT NOT NULL DEFAULT ''",
+                table, column
+            ))?;
+        }
+    }
+
     Ok(())
 }
 
@@ -787,6 +801,51 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, schema::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_version_nine_database_gains_the_question_table_and_keeps_what_it_had() {
+        let conn = seeded(&[ANSWER]);
+        conn.execute_batch(
+            "DROP TABLE agent_questions; DROP TABLE board_cursors;
+             ALTER TABLE board DROP COLUMN owner;
+             ALTER TABLE agent_groups DROP COLUMN creator;
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_groups (id, goal, budget, state, created_at)
+             VALUES ('g', 'goal', 0, 'open', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO board (group_id, author, addressee, kind, body, state, created_at)
+             VALUES ('g', 'a', 'everyone', 'task', 'read the logs', 'open', 'now')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        assert!(table_exists(&conn, "agent_questions"));
+        assert!(table_exists(&conn, "board_cursors"));
+        let (body, owner): (String, String) = conn
+            .query_row("SELECT body, owner FROM board", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(body, "read the logs", "the migration lost a board entry");
+        assert_eq!(owner, "");
+        let creator: String = conn
+            .query_row("SELECT creator FROM agent_groups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(creator, "");
+        assert_eq!(stored(&conn)[0].as_deref(), Some(ANSWER));
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
     }
 }

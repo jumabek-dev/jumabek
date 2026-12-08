@@ -246,6 +246,11 @@ pub struct TaskObject {
     pub interface_mode: InterfaceMode,
     #[serde(default)]
     pub mode: crate::core::work_mode::WorkMode,
+    /// This agent is, or descends from, a job or inbox run: nobody was at the
+    /// keyboard when it began, so it never decides anything for the user. Kept
+    /// with the task so it survives a restart; shown to the model only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +407,17 @@ pub enum ActionType {
         to: String,
         #[serde(default, deserialize_with = "flexible_string")]
         message: String,
+        /// Wait up to this many seconds for the answer; 0 carries on at once.
+        #[serde(default)]
+        wait_sec: u64,
+    },
+    /// The answer to a question another agent put with AskAgent.
+    #[serde(alias = "ReplyToAgent", alias = "AnswerQuestion")]
+    AnswerAgent {
+        #[serde(default, deserialize_with = "flexible_string")]
+        question_id: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        text: String,
     },
     #[serde(alias = "Verdict", alias = "AllowOrRefuse")]
     Decide {
@@ -544,6 +560,9 @@ impl ActionType {
             }
             ActionType::PostToBoard { kind, .. } => format!("board · {}", kind),
             ActionType::AskAgent { to, .. } => format!("asking {}", to),
+            ActionType::AnswerAgent { question_id, .. } => {
+                format!("answering question {}", question_id)
+            }
             ActionType::RequestGrant { why, .. } => format!("asking for rights · {}", why),
             ActionType::Decide {
                 id, allow, answer, ..

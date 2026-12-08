@@ -71,6 +71,7 @@ fn short_name(action: &ActionType) -> &str {
         ActionType::GenerateChunk { .. } => "chunk",
         ActionType::PostToBoard { .. } => "board",
         ActionType::AskAgent { .. } => "ask agent",
+        ActionType::AnswerAgent { .. } => "answer agent",
         ActionType::RequestGrant { .. } => "rights",
         ActionType::Decide { .. } => "decide",
         ActionType::MessageAgent { .. } => "instruct agent",

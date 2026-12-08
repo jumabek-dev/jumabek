@@ -389,6 +389,7 @@ mod tests {
             id: id.to_string(),
             goal: "find the leak".to_string(),
             spent,
+            creator: String::new(),
         }
     }
 
@@ -402,6 +403,7 @@ mod tests {
             body: "the leak is in parse()".to_string(),
             state: crate::core::board::EntryState::Open,
             created_at: Utc::now().to_rfc3339(),
+            owner: String::new(),
         }
     }
 

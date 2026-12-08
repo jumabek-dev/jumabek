@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 pub const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS agent_groups (
     budget     INTEGER NOT NULL,
     spent      INTEGER NOT NULL DEFAULT 0,
     state      TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    creator    TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS board (
@@ -79,10 +80,32 @@ CREATE TABLE IF NOT EXISTS board (
     kind       TEXT NOT NULL,
     body       TEXT NOT NULL,
     state      TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    owner      TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_board_group ON board(group_id, id);
+
+CREATE TABLE IF NOT EXISTS board_cursors (
+    agent_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    last_id  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent_id, group_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_questions (
+    id          TEXT PRIMARY KEY,
+    from_agent  TEXT NOT NULL,
+    to_agent    TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    answer      TEXT,
+    state       TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    settled_at  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_questions_to ON agent_questions(to_agent, state);
+CREATE INDEX IF NOT EXISTS idx_questions_from ON agent_questions(from_agent);
 
 CREATE TABLE IF NOT EXISTS token_usage (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

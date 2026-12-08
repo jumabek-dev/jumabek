@@ -78,15 +78,36 @@ pub struct Entry {
     pub body: String,
     pub state: EntryState,
     pub created_at: String,
+    /// Whoever claimed it; empty while nobody has.
+    #[serde(default)]
+    pub owner: String,
+}
+
+/// What came of asking to move an entry to another state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Moved {
+    Done,
+    NoSuchEntry,
+    /// Somebody else holds it, and only they or the group's creator may move it.
+    HeldBy {
+        owner: String,
+        state: EntryState,
+    },
 }
 
 impl Entry {
     pub fn line(&self) -> String {
+        let held = if self.owner.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", short(&self.owner))
+        };
         format!(
-            "#{} {} · {} · from {} to {}\n  {}",
+            "#{} {} · {}{} · from {} to {}\n  {}",
             self.id,
             self.kind.as_str(),
             self.state.as_str(),
+            held,
             short(&self.author),
             short(&self.addressee),
             self.body
@@ -114,6 +135,9 @@ pub struct Group {
     /// Iterations the group has taken so far, counted for the panel. Nothing
     /// stops a group at any number.
     pub spent: u32,
+    /// The agent that opened it, who may move any entry on its board.
+    #[serde(default)]
+    pub creator: String,
 }
 
 pub struct Board {
@@ -129,27 +153,29 @@ impl Board {
         })
     }
 
-    pub async fn open_group(&self, id: &str, goal: &str) -> JumabekResult<()> {
+    pub async fn open_group(&self, id: &str, goal: &str, creator: &str) -> JumabekResult<()> {
         let conn = self.conn.lock().await;
         // The column stays for databases written before groups stopped having a
         // budget; it is always zero now and nothing reads it.
         conn.execute(
-            "INSERT OR IGNORE INTO agent_groups (id, goal, budget, spent, state, created_at)
-             VALUES (?1, ?2, 0, 0, 'open', ?3)",
-            params![id, goal, Utc::now().to_rfc3339()],
+            "INSERT OR IGNORE INTO agent_groups (id, goal, budget, spent, state, created_at, creator)
+             VALUES (?1, ?2, 0, 0, 'open', ?3, ?4)",
+            params![id, goal, Utc::now().to_rfc3339(), creator],
         )?;
         Ok(())
     }
 
     pub async fn group(&self, id: &str) -> JumabekResult<Option<Group>> {
         let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare("SELECT id, goal, spent FROM agent_groups WHERE id = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT id, goal, spent, creator FROM agent_groups WHERE id = ?1")?;
 
         let mut rows = stmt.query_map(params![id], |row| {
             Ok(Group {
                 id: row.get(0)?,
                 goal: row.get(1)?,
                 spent: row.get::<_, i64>(2)? as u32,
+                creator: row.get(3)?,
             })
         })?;
 
@@ -197,7 +223,7 @@ impl Board {
     pub async fn entries(&self, group_id: &str) -> JumabekResult<Vec<Entry>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT id, group_id, author, addressee, kind, body, state, created_at
+            "SELECT id, group_id, author, addressee, kind, body, state, created_at, owner
                FROM board
               WHERE group_id = ?1
               ORDER BY id",
@@ -214,6 +240,7 @@ impl Board {
                     body: row.get(5)?,
                     state: EntryState::parse(&row.get::<_, String>(6)?).unwrap_or(EntryState::Open),
                     created_at: row.get(7)?,
+                    owner: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -229,18 +256,142 @@ impl Board {
         Ok(all)
     }
 
-    pub async fn set_state(
+    /// Entries after `after`, oldest first, at most `limit`.
+    pub async fn entries_after(
+        &self,
+        group_id: &str,
+        after: i64,
+        limit: usize,
+    ) -> JumabekResult<Vec<Entry>> {
+        let mut rows = self.entries(group_id).await?;
+        rows.retain(|entry| entry.id > after);
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    /// One page of the whole history, newest page first (`page` 0), each page
+    /// read oldest first. Also says how many entries there are in all.
+    pub async fn history_page(
+        &self,
+        group_id: &str,
+        page: usize,
+        size: usize,
+    ) -> JumabekResult<(Vec<Entry>, usize)> {
+        let all = self.entries(group_id).await?;
+        let total = all.len();
+        let end = total.saturating_sub(page * size);
+        let start = end.saturating_sub(size);
+        Ok((all[start..end].to_vec(), total))
+    }
+
+    /// The newest entry this agent has been shown for the group, 0 if none.
+    pub async fn cursor(&self, agent_id: &str, group_id: &str) -> JumabekResult<i64> {
+        let conn = self.conn.lock().await;
+        let found = conn
+            .query_row(
+                "SELECT last_id FROM board_cursors WHERE agent_id = ?1 AND group_id = ?2",
+                params![agent_id, group_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok();
+        Ok(found.unwrap_or(0))
+    }
+
+    pub async fn set_cursor(&self, agent_id: &str, group_id: &str, last: i64) -> JumabekResult<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO board_cursors (agent_id, group_id, last_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id, group_id) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
+            params![agent_id, group_id, last],
+        )?;
+        Ok(())
+    }
+
+    /// Moves an entry to `wanted` on behalf of `agent`. An open entry may be
+    /// taken by anybody, and exactly one of several that try at once wins. Once
+    /// it is claimed (or done) only its owner, or the group's creator, may move
+    /// it again.
+    pub async fn move_entry(
         &self,
         group_id: &str,
         id: i64,
-        state: EntryState,
-    ) -> JumabekResult<bool> {
+        agent: &str,
+        wanted: EntryState,
+    ) -> JumabekResult<Moved> {
+        let creator = self
+            .group(group_id)
+            .await?
+            .map(|group| group.creator)
+            .unwrap_or_default();
+
         let conn = self.conn.lock().await;
+        let seen = conn
+            .query_row(
+                "SELECT state, owner FROM board WHERE id = ?1 AND group_id = ?2",
+                params![id, group_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .ok();
+        let Some((state, owner)) = seen else {
+            return Ok(Moved::NoSuchEntry);
+        };
+        let state = EntryState::parse(&state).unwrap_or(EntryState::Open);
+
+        let may = match state {
+            EntryState::Open => true,
+            _ => owner == agent || (!creator.is_empty() && creator == agent),
+        };
+        if !may {
+            return Ok(Moved::HeldBy { owner, state });
+        }
+
+        let new_owner = match wanted {
+            EntryState::Open => "",
+            _ if !owner.is_empty() => owner.as_str(),
+            _ => agent,
+        };
+
+        // Conditional on what was just seen, so a second mover that got in
+        // between changes nothing.
         let changed = conn.execute(
-            "UPDATE board SET state = ?1 WHERE id = ?2 AND group_id = ?3",
-            params![state.as_str(), id, group_id],
+            "UPDATE board SET state = ?1, owner = ?2
+              WHERE id = ?3 AND group_id = ?4 AND state = ?5 AND owner = ?6",
+            params![
+                wanted.as_str(),
+                new_owner,
+                id,
+                group_id,
+                state.as_str(),
+                owner
+            ],
         )?;
-        Ok(changed > 0)
+        if changed > 0 {
+            Ok(Moved::Done)
+        } else {
+            Ok(Moved::HeldBy {
+                owner,
+                state: EntryState::Claimed,
+            })
+        }
+    }
+
+    /// Forgets entries written before `cutoff`, and the read marks of boards
+    /// that are left empty.
+    pub async fn prune(&self, cutoff: &str) -> JumabekResult<usize> {
+        let conn = self.conn.lock().await;
+        // Work still open or claimed in a group that is still open is live,
+        // however old; everything else past the cutoff is history.
+        let gone = conn.execute(
+            "DELETE FROM board WHERE created_at < ?1
+               AND (state = 'done'
+                    OR group_id NOT IN (SELECT id FROM agent_groups WHERE state = 'open'))",
+            params![cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM board_cursors WHERE group_id NOT IN (SELECT DISTINCT group_id FROM board)",
+            [],
+        )?;
+        Ok(gone)
     }
 
     pub async fn audit(
@@ -326,8 +477,14 @@ mod tests {
     #[tokio::test]
     async fn an_entry_is_only_visible_inside_its_own_group() {
         let board = board().await;
-        board.open_group("g1", "find the leak").await.unwrap();
-        board.open_group("g2", "write the report").await.unwrap();
+        board
+            .open_group("g1", "find the leak", "boss")
+            .await
+            .unwrap();
+        board
+            .open_group("g2", "write the report", "boss")
+            .await
+            .unwrap();
 
         board
             .post("g1", "a", EVERYONE, Kind::Finding, "the leak is in parse()")
@@ -344,7 +501,7 @@ mod tests {
     #[tokio::test]
     async fn a_group_keeps_counting_iterations_past_any_old_budget() {
         let board = board().await;
-        board.open_group("g", "goal").await.unwrap();
+        board.open_group("g", "goal", "boss").await.unwrap();
 
         for _ in 0..50 {
             board.spend("g").await.unwrap();
@@ -356,9 +513,9 @@ mod tests {
     #[tokio::test]
     async fn opening_a_group_twice_does_not_reset_what_it_has_spent() {
         let board = board().await;
-        board.open_group("g", "goal").await.unwrap();
+        board.open_group("g", "goal", "boss").await.unwrap();
         board.spend("g").await.unwrap();
-        board.open_group("g", "goal").await.unwrap();
+        board.open_group("g", "goal", "boss").await.unwrap();
 
         assert_eq!(board.group("g").await.unwrap().unwrap().spent, 1);
     }
@@ -366,13 +523,19 @@ mod tests {
     #[tokio::test]
     async fn an_entry_can_be_claimed_so_two_agents_do_not_do_it_twice() {
         let board = board().await;
-        board.open_group("g", "goal").await.unwrap();
+        board.open_group("g", "goal", "boss").await.unwrap();
         let id = board
             .post("g", "a", EVERYONE, Kind::Task, "read the logs")
             .await
             .unwrap();
 
-        assert!(board.set_state("g", id, EntryState::Claimed).await.unwrap());
+        assert_eq!(
+            board
+                .move_entry("g", id, "a", EntryState::Claimed)
+                .await
+                .unwrap(),
+            Moved::Done
+        );
         assert_eq!(
             board.entries("g").await.unwrap()[0].state,
             EntryState::Claimed
@@ -380,20 +543,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pruning_keeps_old_unfinished_work_of_an_open_group() {
+        let board = board().await;
+        board.open_group("g", "goal", "boss").await.unwrap();
+        let open = board
+            .post("g", "a", EVERYONE, Kind::Task, "still to do")
+            .await
+            .unwrap();
+        let done = board
+            .post("g", "a", EVERYONE, Kind::Task, "finished long ago")
+            .await
+            .unwrap();
+        board
+            .move_entry("g", done, "a", EntryState::Done)
+            .await
+            .unwrap();
+
+        board.prune("9999-01-01").await.unwrap();
+
+        let left = board.entries("g").await.unwrap();
+        assert_eq!(left.iter().map(|e| e.id).collect::<Vec<_>>(), vec![open]);
+    }
+
+    #[tokio::test]
     async fn an_entry_cannot_be_touched_from_another_group() {
         let board = board().await;
-        board.open_group("g", "goal").await.unwrap();
-        board.open_group("other", "goal").await.unwrap();
+        board.open_group("g", "goal", "boss").await.unwrap();
+        board.open_group("other", "goal", "boss").await.unwrap();
         let id = board
             .post("g", "a", EVERYONE, Kind::Task, "read the logs")
             .await
             .unwrap();
 
         assert!(
-            !board
-                .set_state("other", id, EntryState::Done)
+            board
+                .move_entry("other", id, "boss", EntryState::Done)
                 .await
-                .unwrap(),
+                .unwrap()
+                == Moved::NoSuchEntry,
             "a stranger closed another group's entry"
         );
     }
@@ -429,6 +616,7 @@ mod tests {
             body: "x".to_string(),
             state: EntryState::Open,
             created_at: String::new(),
+            owner: String::new(),
         };
 
         assert!(entry.meant_for("anyone", None));
@@ -445,6 +633,7 @@ mod tests {
             body: "x".to_string(),
             state: EntryState::Open,
             created_at: String::new(),
+            owner: String::new(),
         };
 
         assert!(entry.meant_for("someone", Some("researcher")));

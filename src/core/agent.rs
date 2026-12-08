@@ -39,6 +39,12 @@ const SKILL_METHOD_BUDGET: usize = 2_000;
 const THREAD_MESSAGES: u32 = 60;
 
 /// Rings the terminal, which badges the tab for somebody who is not looking.
+/// How much of a board entry a notification carries.
+/// The most board entries one read returns.
+const BOARD_PAGE_MAX: usize = 50;
+
+const BOARD_EXCERPT_CHARS: usize = 120;
+
 const BELL: &str = "\x07";
 
 const REMIND_BEFORE_GIVING_UP: std::time::Duration = std::time::Duration::from_secs(60);
@@ -55,7 +61,7 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 23] = [
+pub const CAPABILITIES: [&str; 24] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
@@ -73,6 +79,7 @@ pub const CAPABILITIES: [&str; 23] = [
     "NotifyParent",
     "PostToBoard",
     "AskAgent",
+    "AnswerAgent",
     "RequestGrant",
     "Decide",
     "ScheduleJob",
@@ -226,6 +233,7 @@ pub struct Agent {
     urgent: tokio::sync::Notify,
     root_turn: tokio::sync::Mutex<()>,
     board: crate::core::board::Board,
+    questions: crate::core::questions::Questions,
     memberships: RwLock<std::collections::HashMap<String, String>>,
     project: RwLock<Option<String>>,
     waiting: crate::core::asking::Waiting,
@@ -251,6 +259,7 @@ impl Agent {
         let board = crate::core::board::Board::open(&config.db_path())?;
         let agents = AgentRegistry::persistent(&config.db_path())?;
         let mailbox = Mailbox::open(&config.db_path())?;
+        let questions = crate::core::questions::Questions::open(&config.db_path())?;
         let events = EventLog::open(&config.db_path())?;
         let work_mode = config.agent.mode;
 
@@ -274,6 +283,7 @@ impl Agent {
             urgent: tokio::sync::Notify::new(),
             root_turn: tokio::sync::Mutex::new(()),
             board,
+            questions,
             memberships: RwLock::new(std::collections::HashMap::new()),
             project: RwLock::new(None),
             waiting: crate::core::asking::Waiting::new(),
@@ -473,6 +483,7 @@ impl Agent {
         job_task.role = Some(roles::for_unattended(&grant).to_string());
         job_task.grant = Some(grant);
         job_task.origin = Some(origin);
+        job_task.unattended = true;
         Ok(self.run(&mut detached, job_task).await?.text)
     }
 
@@ -490,6 +501,7 @@ impl Agent {
         job_task.agent_id = format!("job:{}:{}", job_id, uuid::Uuid::new_v4());
         job_task.role = Some(roles::for_unattended(&grant).to_string());
         job_task.grant = Some(grant);
+        job_task.unattended = true;
         Ok(self.run(ui, job_task).await?.text)
     }
 
@@ -600,6 +612,9 @@ impl Agent {
             _ => AgentState::Failed,
         };
         self.agents.finished(&agent_id, state).await;
+        if kind != AgentKind::Main {
+            self.report_unanswered(&agent_id).await;
+        }
         self.note(
             &agent_id,
             EventKind::Status,
@@ -953,6 +968,7 @@ impl Agent {
             intelligence: None,
             interface_mode: *self.mode.read().await,
             mode: self.work_mode().await,
+            unattended: false,
         }
     }
 
@@ -970,6 +986,9 @@ impl Agent {
         child.parent_task_id = Some(parent.task_id.clone());
         child.depth = parent.depth + 1;
         child.mode = parent.mode;
+        child.unattended = parent.unattended
+            || matches!(kind_of(parent), AgentKind::Job | AgentKind::Inbox)
+            || control::unattended();
 
         child.grant = match self.role_grant(role).await {
             Some(from_role) => Some(match &parent.grant {
@@ -1028,11 +1047,23 @@ impl Agent {
                 );
             };
 
-            return match self.board.set_state(&group.id, entry, wanted).await {
-                Ok(true) => format!("[BOARD] #{} is now {}", entry, wanted.as_str()),
-                Ok(false) => format!(
+            use crate::core::board::Moved;
+            return match self
+                .board
+                .move_entry(&group.id, entry, &task.agent_id, wanted)
+                .await
+            {
+                Ok(Moved::Done) => format!("[BOARD] #{} is now {}", entry, wanted.as_str()),
+                Ok(Moved::NoSuchEntry) => format!(
                     "[BOARD ERROR] there is no entry #{} on your group's board",
                     entry
+                ),
+                Ok(Moved::HeldBy { owner, state }) => format!(
+                    "[BOARD REFUSED] #{} is already {} by {}. Only they, or the agent that \
+                     opened the group, may move it. Take another entry.",
+                    entry,
+                    state.as_str(),
+                    short_id(&owner)
                 ),
                 Err(e) => format!("[BOARD ERROR] {}", e),
             };
@@ -1060,12 +1091,165 @@ impl Agent {
             .post(&group.id, &task.agent_id, addressee, wanted, body)
             .await
         {
-            Ok(id) => format!("[BOARD] wrote #{} as a {}", id, wanted.as_str()),
+            Ok(id) => {
+                let told = self
+                    .tell_board_members(task, &group.id, id, wanted, addressee, body)
+                    .await;
+                format!(
+                    "[BOARD] wrote #{} as a {}; {} told",
+                    id,
+                    wanted.as_str(),
+                    told
+                )
+            }
             Err(e) => format!("[BOARD ERROR] {}", e),
         }
     }
 
-    async fn ask_agent(&self, task: &TaskObject, to: &str, message: &str) -> String {
+    /// Reads the board: by default only what is new since this agent last
+    /// looked, a few entries at a time; `history` (or `history 2` for the page
+    /// before) pages through everything.
+    async fn read_board(
+        &self,
+        task: &TaskObject,
+        group: &crate::core::task::GroupView,
+        query: &str,
+        limit: u32,
+    ) -> String {
+        let size = (limit as usize).clamp(1, BOARD_PAGE_MAX);
+        let mut words = query.split_whitespace();
+        let history = words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("history") || w.eq_ignore_ascii_case("all"));
+        let page = words
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1)
+            - 1;
+
+        let header = format!(
+            "group {} · {} · with {}",
+            group.id,
+            first_line(&group.goal),
+            if group.members.is_empty() {
+                "nobody yet".to_string()
+            } else {
+                group.members.join(", ")
+            }
+        );
+
+        if history {
+            return match self.board.history_page(&group.id, page, size).await {
+                Ok((entries, total)) => format!(
+                    "[BOARD] {} · history page {} of {} entries ({} per page; \
+                     query 'history {}' goes further back)\n{}",
+                    header,
+                    page + 1,
+                    total,
+                    size,
+                    page + 2,
+                    crate::core::board::as_text(&entries, &task.agent_id, task.role.as_deref())
+                ),
+                Err(e) => format!("[ERROR] the board: {}", e),
+            };
+        }
+
+        let seen = self
+            .board
+            .cursor(&task.agent_id, &group.id)
+            .await
+            .unwrap_or(0);
+        match self.board.entries_after(&group.id, seen, size + 1).await {
+            Ok(mut entries) => {
+                let more = entries.len() > size;
+                entries.truncate(size);
+                if let Some(last) = entries.last() {
+                    let _ = self
+                        .board
+                        .set_cursor(&task.agent_id, &group.id, last.id)
+                        .await;
+                }
+                format!(
+                    "[BOARD] {} · new since you last looked{}\n{}",
+                    header,
+                    if more {
+                        ", and there is more: read again"
+                    } else {
+                        ""
+                    },
+                    if entries.is_empty() {
+                        "nothing new (query 'history' reads the whole board)".to_string()
+                    } else {
+                        crate::core::board::as_text(&entries, &task.agent_id, task.role.as_deref())
+                    }
+                )
+            }
+            Err(e) => format!("[ERROR] the board: {}", e),
+        }
+    }
+
+    /// Tells the members a board entry is for that it is there, with a short
+    /// excerpt rather than the body. Returns how many were told.
+    async fn tell_board_members(
+        &self,
+        task: &TaskObject,
+        group_id: &str,
+        entry: i64,
+        kind: crate::core::board::Kind,
+        addressee: &str,
+        body: &str,
+    ) -> usize {
+        let mut told = 0;
+        for member in self.agents.snapshot().await {
+            if member.agent_id == task.agent_id || member.state.is_over() {
+                continue;
+            }
+            let in_group = member.group_id.as_deref() == Some(group_id)
+                || self.group_of(&member.agent_id).await.as_deref() == Some(group_id);
+            let meant = addressee == crate::core::board::EVERYONE
+                || addressee == member.agent_id
+                || member.role.as_deref() == Some(addressee);
+            if !in_group || !meant {
+                continue;
+            }
+
+            let line = first_line(body);
+            let excerpt = match line.char_indices().nth(BOARD_EXCERPT_CHARS) {
+                Some((at, _)) => format!("{}…", &line[..at]),
+                None => line,
+            };
+            let sent = self
+                .deliver(
+                    NewMail::new(
+                        member.agent_id.clone(),
+                        mailbox::SYSTEM,
+                        MailKind::Notify,
+                        format!(
+                            "[BOARD #{} {} from {} to {}] {}\n(RequestData source 'board' reads it \
+                             in full.)",
+                            entry,
+                            kind.as_str(),
+                            short_id(&task.agent_id),
+                            if addressee == crate::core::board::EVERYONE {
+                                "everyone".to_string()
+                            } else {
+                                short_id(addressee)
+                            },
+                            excerpt
+                        ),
+                    )
+                    .confined(control::is_confined(task)),
+                )
+                .await;
+            if sent.is_ok() {
+                told += 1;
+            }
+        }
+        told
+    }
+
+    async fn ask_agent(&self, task: &TaskObject, to: &str, message: &str, wait_sec: u64) -> String {
         let Some(group) = &task.group else {
             return "[ASK ERROR] you can only talk to agents in your own group, and you are \
                     not in one."
@@ -1093,6 +1277,15 @@ impl Agent {
             );
         };
 
+        let question = short_id(&uuid::Uuid::new_v4().to_string());
+        if let Err(e) = self
+            .questions
+            .ask(&question, &task.agent_id, &target.agent_id, message.trim())
+            .await
+        {
+            return format!("[ASK ERROR] the question was not kept: {}", e);
+        }
+
         let sent = self
             .deliver(
                 NewMail::new(
@@ -1100,15 +1293,17 @@ impl Agent {
                     mailbox::SYSTEM,
                     MailKind::Notify,
                     format!(
-                        "[FROM {}{}] {}\nAnswer with AskAgent to '{}' if it needs an answer, and \
-                         put anything the group should keep on the board.",
+                        "[QUESTION {} from {}{}] {}\nAnswer with AnswerAgent {{\"question_id\":\"{}\",\
+                         \"text\":\"...\"}}; it goes straight back to whoever asked. Put anything \
+                         the group should keep on the board.",
+                        question,
                         short_id(&task.agent_id),
                         match &task.role {
                             Some(role) => format!(" the {}", role),
                             None => String::new(),
                         },
                         message.trim(),
-                        task.agent_id
+                        question
                     ),
                 )
                 .narrowing(task.grant.clone())
@@ -1116,20 +1311,146 @@ impl Agent {
             )
             .await;
         if let Err(why) = sent {
+            let _ = self.questions.give_up(&question).await;
             return why;
         }
 
+        if wait_sec > 0 {
+            let cap = self.config.read().await.inbox.ask_timeout_sec;
+            let patience = std::time::Duration::from_secs(wait_sec.min(cap.max(1)));
+            return match self.questions.wait_for(&question, patience).await {
+                Some(q) if q.state == crate::core::questions::QuestionState::Answered => format!(
+                    "[ANSWER to question {} from {}] {}",
+                    question,
+                    short_id(&target.agent_id),
+                    q.answer.unwrap_or_default()
+                ),
+                Some(_) => format!(
+                    "[ASK UNDELIVERABLE] question {}: {} ended without answering.",
+                    question,
+                    short_id(&target.agent_id)
+                ),
+                None => format!(
+                    "[ASK] question {} to {} is still unanswered after {}s. Carry on; the answer \
+                     reaches you by mail when it comes, or RequestData source 'questions' shows \
+                     where it stands.",
+                    question,
+                    short_id(&target.agent_id),
+                    patience.as_secs()
+                ),
+            };
+        }
+
         format!(
-            "[ASK] sent to {}. Its answer reaches you on a later turn. It works under your \
-             rights as well as its own while it answers.",
+            "[ASK] question {} sent to {}. Its answer reaches you by mail on a later turn, and \
+             you are told if it ends without answering; RequestData source 'questions' shows \
+             where it stands. It works under your rights as well as its own while it answers.",
+            question,
             short_id(&target.agent_id)
         )
     }
 
-    /// A detached agent cannot reach a keyboard, but it is not on its own. The
-    /// request goes to whoever spawned it and to the person at the terminal, and
-    /// the agent waits for one of them. Nobody answering is a refusal — silence
-    /// must never read as consent.
+    /// The target of a question answers it: the answer goes to the asker's
+    /// mailbox without the asker having to ask again.
+    async fn answer_agent(&self, task: &TaskObject, question_id: &str, text: &str) -> String {
+        let id = question_id.trim().trim_start_matches('#');
+        if text.trim().is_empty() {
+            return "[ANSWER ERROR] say what the answer is".to_string();
+        }
+
+        let Ok(Some(found)) = self.questions.get(id).await else {
+            return format!(
+                "[ANSWER ERROR] there is no question '{}'. {}",
+                id,
+                self.questions_text(&task.agent_id).await
+            );
+        };
+        if found.to != task.agent_id {
+            return format!("[ANSWER ERROR] question {} was not put to you.", id);
+        }
+
+        let answered = match self.questions.answer(id, &task.agent_id, text.trim()).await {
+            Ok(Some(answered)) => answered,
+            Ok(None) => {
+                return format!(
+                    "[ANSWER ERROR] question {} is already {}.",
+                    id,
+                    found.state.as_str()
+                );
+            }
+            Err(e) => return format!("[ANSWER ERROR] {}", e),
+        };
+
+        if self.questions.is_awaited(id) {
+            return format!(
+                "[ANSWER] question {} answered; {} was waiting and has it now.",
+                id,
+                short_id(&answered.from)
+            );
+        }
+
+        let sent = self
+            .deliver(
+                NewMail::new(
+                    answered.from.clone(),
+                    mailbox::SYSTEM,
+                    MailKind::Notify,
+                    format!(
+                        "[ANSWER to question {} from {}{}] {}",
+                        id,
+                        short_id(&task.agent_id),
+                        match &task.role {
+                            Some(role) => format!(" the {}", role),
+                            None => String::new(),
+                        },
+                        text.trim()
+                    ),
+                )
+                .confined(control::is_confined(task)),
+            )
+            .await;
+        match sent {
+            Ok(()) => format!(
+                "[ANSWER] question {} answered; it is in {}'s mailbox.",
+                id,
+                short_id(&answered.from)
+            ),
+            Err(why) => format!(
+                "[ANSWER] question {} answered, but the asker cannot read it: {}",
+                id, why
+            ),
+        }
+    }
+
+    pub(super) async fn questions_text(&self, agent: &str) -> String {
+        match self.questions.involving(agent).await {
+            Ok(all) => crate::core::questions::as_text(&all, agent),
+            Err(e) => format!("(questions unreadable: {})", e),
+        }
+    }
+
+    /// An agent that has ended will never answer what it was asked, so whoever
+    /// asked is told so.
+    async fn report_unanswered(&self, agent_id: &str) {
+        let Ok(lost) = self.questions.abandon(agent_id).await else {
+            return;
+        };
+        for question in lost {
+            self.leave_report(
+                &question.from,
+                format!(
+                    "[UNDELIVERABLE] question {} to {} was never answered: it ended first. \
+                     Ask someone else or do without. The question was: {}",
+                    question.id,
+                    short_id(agent_id),
+                    first_line(&question.text)
+                ),
+                false,
+            )
+            .await;
+        }
+    }
+
     /// A detached agent cannot reach a keyboard, but it is not on its own. The
     /// request goes to whoever spawned it and to the person at the terminal, and
     /// the agent waits for one of them. Nobody answering settles nothing: a
@@ -1233,6 +1554,46 @@ impl Agent {
 
     pub async fn outstanding(&self) -> Vec<crate::core::asking::Wanted> {
         self.waiting.outstanding().await
+    }
+
+    /// Whether `task` may settle a request: the agent that spawned the asker
+    /// may, and the root may while somebody is at the keyboard. Nothing in a
+    /// turn nobody is watching may, since it would be answering for the user.
+    async fn may_settle(&self, task: &TaskObject, wanted: &crate::core::asking::Wanted) -> bool {
+        if control::unattended() || task.unattended {
+            return false;
+        }
+        // A job or inbox run began on its own, so neither it nor anything it
+        // spawned has the user behind it.
+        let mut at = Some(task.agent_id.clone());
+        for _ in 0..16 {
+            let Some(id) = at else { break };
+            let Some(entry) = self.agents.get(&id).await else {
+                if id.starts_with("job:") || id.starts_with("inbox:") {
+                    return false;
+                }
+                break;
+            };
+            if matches!(entry.kind, AgentKind::Job | AgentKind::Inbox) {
+                return false;
+            }
+            at = entry.parent_id;
+        }
+        if self.parent_of(&wanted.asked_by).await.as_deref() == Some(task.agent_id.as_str()) {
+            return true;
+        }
+        kind_of(task) == AgentKind::Main
+    }
+
+    /// What is waiting that this agent is allowed to settle.
+    async fn outstanding_for(&self, task: &TaskObject) -> Vec<crate::core::asking::Wanted> {
+        let mut mine = Vec::new();
+        for wanted in self.waiting.outstanding().await {
+            if self.may_settle(task, &wanted).await {
+                mine.push(wanted);
+            }
+        }
+        mine
     }
 
     async fn expand_grant(
@@ -1409,7 +1770,11 @@ impl Agent {
         }
 
         let id = format!("g-{}", &task.task_id[..task.task_id.len().min(8)]);
-        if let Err(e) = self.board.open_group(&id, &task.message).await {
+        if let Err(e) = self
+            .board
+            .open_group(&id, &task.message, &task.agent_id)
+            .await
+        {
             self.tell(format!("  x board · could not open a group: {}", e));
             return None;
         }
@@ -1891,24 +2256,16 @@ impl Agent {
 
                         ui.show_status("board").await?;
 
-                        match self.board.entries(&group.id).await {
-                            Ok(entries) => results.push(format!(
-                                "[BOARD] group {} · {} · with {}\n{}",
-                                group.id,
-                                first_line(&group.goal),
-                                if group.members.is_empty() {
-                                    "nobody yet".to_string()
-                                } else {
-                                    group.members.join(", ")
-                                },
-                                crate::core::board::as_text(
-                                    &entries,
-                                    &task.agent_id,
-                                    task.role.as_deref()
-                                )
-                            )),
-                            Err(e) => results.push(format!("[ERROR] the board: {}", e)),
-                        }
+                        results.push(self.read_board(task, group, query, *limit).await);
+                        continue;
+                    }
+
+                    if source == "questions" {
+                        ui.show_status("questions").await?;
+                        results.push(format!(
+                            "[QUESTIONS] {}",
+                            self.questions_text(&task.agent_id).await
+                        ));
                         continue;
                     }
 
@@ -1926,7 +2283,7 @@ impl Agent {
 
                     if source != "memory" {
                         results.push(format!(
-                            "[ERROR] unknown data source '{}', only 'memory', 'skill', 'facts', 'agents' and 'board' are supported",
+                            "[ERROR] unknown data source '{}', only 'memory', 'skill', 'facts', 'agents', 'board' and 'questions' are supported",
                             source
                         ));
                         continue;
@@ -2194,8 +2551,16 @@ impl Agent {
                     results.push(self.use_board(task, kind, to, body, *entry, state).await);
                 }
 
-                ActionType::AskAgent { to, message } => {
-                    results.push(self.ask_agent(task, to, message).await);
+                ActionType::AskAgent {
+                    to,
+                    message,
+                    wait_sec,
+                } => {
+                    results.push(self.ask_agent(task, to, message, *wait_sec).await);
+                }
+
+                ActionType::AnswerAgent { question_id, text } => {
+                    results.push(self.answer_agent(task, question_id, text).await);
                 }
 
                 ActionType::Decide {
@@ -2209,6 +2574,16 @@ impl Agent {
                         results.push(format!(
                             "[DECIDE REFUSED] #{} waits for the user: this turn began on its \
                              own and nobody is here to answer for them.",
+                            named
+                        ));
+                        continue;
+                    }
+                    if let Some(wanted) = self.waiting.peek(named).await
+                        && !self.may_settle(task, &wanted).await
+                    {
+                        results.push(format!(
+                            "[DECIDE REFUSED] #{} is not yours to settle: only whoever spawned \
+                             the agent that asked, or the root while the user is present, may.",
                             named
                         ));
                         continue;
@@ -2244,7 +2619,7 @@ impl Agent {
                              answered, it ran out of patience, or you gave a verdict where words \
                              were wanted (or the other way round). Waiting now:\n{}",
                             named,
-                            crate::core::asking::as_text(&self.outstanding().await)
+                            crate::core::asking::as_text(&self.outstanding_for(task).await)
                         ),
                     };
 
@@ -3585,6 +3960,7 @@ mod subagent_tests {
             intelligence: None,
             interface_mode: InterfaceMode::Cli,
             mode: WorkMode::Manual,
+            unattended: false,
         }
     }
 
@@ -4017,6 +4393,7 @@ mod expansion_tests {
             intelligence: None,
             interface_mode: InterfaceMode::Cli,
             mode: WorkMode::Manual,
+            unattended: false,
         }
     }
 

@@ -140,6 +140,11 @@ impl Waiting {
         Some(wanted)
     }
 
+    /// One request, still open, without settling it.
+    pub async fn peek(&self, id: &str) -> Option<Wanted> {
+        self.open.lock().await.get(id).map(|(w, _)| w.clone())
+    }
+
     /// Give up on one without answering it, so a request whose asker has gone
     /// does not sit in the list forever.
     pub async fn close(&self, id: &str) {

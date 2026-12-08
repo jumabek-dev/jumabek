@@ -1752,3 +1752,498 @@ async fn decide_is_refused_in_a_turn_nobody_is_watching() {
 
     assert!(said.contains("[DECIDE REFUSED]"), "{said}");
 }
+
+// ---------------------------------------------------------------------------
+// Agents talking to each other: questions, the board, and who may Decide.
+
+/// Registers one more agent under `parent`, in the parent's group.
+async fn add_agent(rig: &Rig, parent: &TaskObject) -> TaskObject {
+    let gid = rig.agent.group_of(&parent.agent_id).await;
+    let child = rig.agent.new_child_task(parent, "x", "doer", gid).await;
+    rig.agent
+        .register_task(&child, Some(parent.agent_id.clone()), AgentState::Running)
+        .await;
+    child
+}
+
+/// The orchestrator with a group of its own, and one doer in it.
+async fn root_and_one_doer(rig: &Rig) -> (TaskObject, TaskObject) {
+    let mut root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
+    let gid = rig.agent.group_for(&root).await.expect("a group");
+    root.group = rig.agent.group_view(&gid).await;
+    let doer = add_agent(rig, &root).await;
+    (root, doer)
+}
+
+fn question_id_in(said: &str) -> String {
+    said.split("question ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no question id in: {said}"))
+        .to_string()
+}
+
+fn ask(to: &str, wait_sec: u64) -> ActionType {
+    ActionType::AskAgent {
+        to: to.to_string(),
+        message: "which folder?".to_string(),
+        wait_sec,
+    }
+}
+
+fn answer(id: &str, text: &str) -> ActionType {
+    ActionType::AnswerAgent {
+        question_id: id.to_string(),
+        text: text.to_string(),
+    }
+}
+
+async fn mail_texts(rig: &Rig, agent_id: &str) -> Vec<String> {
+    rig.agent
+        .mailbox
+        .pending(agent_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|mail| mail.text)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_answer_to_a_question_reaches_the_asker_without_polling() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, doer) = root_and_one_doer(&rig).await;
+
+    let asked = say(&rig, &root, ask(&doer.agent_id, 0)).await;
+    let id = question_id_in(&asked);
+    say(&rig, &doer, answer(&id, "the one in Documents")).await;
+
+    let mail = mail_texts(&rig, &root.agent_id).await;
+    assert!(
+        mail.iter()
+            .any(|m| m.contains("[ANSWER to question") && m.contains("the one in Documents")),
+        "{mail:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_to_an_agent_that_finishes_without_answering_is_reported_undeliverable() {
+    let rig = rig(vec![(
+        "medium-m",
+        vec![wait_at_the_gate("starting"), finished()],
+    )])
+    .await;
+    let (mut root, doer_id) = spawn_doer(&rig, "work").await;
+    let gid = rig.agent.group_of(&root.agent_id).await.expect("group");
+    root.group = rig.agent.group_view(&gid).await;
+    until("the doer to start", || rig.gate.started() == 1).await;
+
+    let asked = say(&rig, &root, ask(&doer_id, 0)).await;
+    assert!(asked.contains("[ASK]"), "{asked}");
+    rig.gate.open(1);
+    until_over(&rig.agent, &doer_id).await;
+
+    until("the asker to be told", || {
+        futures::executor::block_on(mail_texts(&rig, &root.agent_id))
+            .iter()
+            .any(|m| m.contains("[UNDELIVERABLE]"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ask_with_wait_returns_the_answer_inline_when_it_comes_in_time() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, doer) = root_and_one_doer(&rig).await;
+
+    let waiting = {
+        let agent = Arc::clone(&rig.agent);
+        let root = root.clone();
+        let to = doer.agent_id.clone();
+        tokio::spawn(async move { agent.ask_agent(&root, &to, "which folder?", 20).await })
+    };
+    until("the question to be put", || {
+        futures::executor::block_on(rig.agent.questions.involving(&root.agent_id))
+            .map(|all| !all.is_empty())
+            .unwrap_or(false)
+    })
+    .await;
+    let id = futures::executor::block_on(rig.agent.questions.involving(&root.agent_id)).unwrap()[0]
+        .id
+        .clone();
+    say(&rig, &doer, answer(&id, "the one in Documents")).await;
+
+    let said = waiting.await.unwrap();
+    assert!(said.contains("the one in Documents"), "{said}");
+    assert!(
+        !mail_texts(&rig, &root.agent_id)
+            .await
+            .iter()
+            .any(|m| m.contains("[ANSWER to question")),
+        "the answer was handed over inline and mailed as well"
+    );
+}
+
+fn request_from(asker: &str, id: &str) -> crate::core::asking::Wanted {
+    crate::core::asking::Wanted {
+        id: id.to_string(),
+        asked_by: asker.to_string(),
+        role: None,
+        ask: crate::core::asking::Ask::Question {
+            message: "which?".to_string(),
+            options: Vec::new(),
+        },
+    }
+}
+
+fn decide_on(id: &str) -> ActionType {
+    ActionType::Decide {
+        id: id.to_string(),
+        allow: false,
+        answer: "the first".to_string(),
+        why: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn the_parent_of_the_asker_may_decide() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (_, parent) = root_and_one_doer(&rig).await;
+    let asker = add_agent(&rig, &parent).await;
+    let _rx = rig
+        .agent
+        .waiting
+        .open(request_from(&asker.agent_id, "req1"))
+        .await;
+
+    let said = say(&rig, &parent, decide_on("req1")).await;
+
+    assert!(said.contains("[DECIDED]"), "{said}");
+}
+
+#[tokio::test]
+async fn an_agent_cannot_settle_a_request_that_is_not_from_its_child() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, parent) = root_and_one_doer(&rig).await;
+    let stranger = add_agent(&rig, &root).await;
+    let asker = add_agent(&rig, &parent).await;
+    let _rx = rig
+        .agent
+        .waiting
+        .open(request_from(&asker.agent_id, "req1"))
+        .await;
+
+    let said = say(&rig, &stranger, decide_on("req1")).await;
+
+    assert!(said.contains("[DECIDE REFUSED]"), "{said}");
+    assert!(
+        rig.agent.waiting.peek("req1").await.is_some(),
+        "it was settled anyway"
+    );
+}
+
+#[tokio::test]
+async fn the_root_may_decide_when_the_user_is_present() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, parent) = root_and_one_doer(&rig).await;
+    let asker = add_agent(&rig, &parent).await;
+    let _rx = rig
+        .agent
+        .waiting
+        .open(request_from(&asker.agent_id, "req1"))
+        .await;
+
+    let said = say(&rig, &root, decide_on("req1")).await;
+
+    assert!(said.contains("[DECIDED]"), "{said}");
+}
+
+#[tokio::test]
+async fn outstanding_shows_only_requests_the_caller_may_settle() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, mine) = root_and_one_doer(&rig).await;
+    let other = add_agent(&rig, &root).await;
+    let my_child = add_agent(&rig, &mine).await;
+    let their_child = add_agent(&rig, &other).await;
+    let _a = rig
+        .agent
+        .waiting
+        .open(request_from(&my_child.agent_id, "mine"))
+        .await;
+    let _b = rig
+        .agent
+        .waiting
+        .open(request_from(&their_child.agent_id, "theirs"))
+        .await;
+
+    let shown = rig.agent.outstanding_for(&mine).await;
+
+    assert_eq!(
+        shown.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+        vec!["mine"]
+    );
+}
+
+#[tokio::test]
+async fn a_sub_spawned_in_an_unattended_turn_cannot_decide_a_jobs_request() {
+    let rig = rig(vec![(
+        "medium-m",
+        vec![
+            turn(
+                "settling it",
+                serde_json::to_value(decide_on("req1")).unwrap(),
+            ),
+            finished(),
+        ],
+    )])
+    .await;
+    let root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
+    let sub = rig.agent.new_child_task(&root, "x", "doer", None).await;
+    let sub_id = sub.agent_id.clone();
+
+    let mut job = rig.agent.new_child_task(&root, "job", "doer", None).await;
+    job.agent_id = "job:7".to_string();
+    rig.agent
+        .register_task(&job, None, AgentState::Running)
+        .await;
+    rig.agent.agents.reparent("job:7", &sub_id).await;
+    let _rx = rig.agent.waiting.open(request_from("job:7", "req1")).await;
+
+    super::control::UNATTENDED
+        .scope(true, async {
+            rig.agent
+                .launch(
+                    sub,
+                    root.agent_id.clone(),
+                    "x".to_string(),
+                    AgentState::Running,
+                )
+                .await
+        })
+        .await;
+    until_over(&rig.agent, &sub_id).await;
+
+    assert!(
+        rig.agent.waiting.peek("req1").await.is_some(),
+        "an agent started by an unattended turn answered for the user"
+    );
+}
+
+fn board_post(to: &str, body: &str) -> ActionType {
+    ActionType::PostToBoard {
+        kind: "task".to_string(),
+        to: to.to_string(),
+        body: body.to_string(),
+        entry: 0,
+        state: String::new(),
+    }
+}
+
+fn board_move(entry: i64, state: &str) -> ActionType {
+    ActionType::PostToBoard {
+        kind: String::new(),
+        to: String::new(),
+        body: String::new(),
+        entry,
+        state: state.to_string(),
+    }
+}
+
+fn read_board() -> ActionType {
+    ActionType::RequestData {
+        source: "board".to_string(),
+        query: String::new(),
+        limit: 5,
+    }
+}
+
+#[tokio::test]
+async fn two_agents_claiming_one_board_entry_only_one_wins() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, one) = root_and_one_doer(&rig).await;
+    let two = add_agent(&rig, &root).await;
+    let posted = say(&rig, &root, board_post("", "read the logs")).await;
+    assert!(posted.contains("wrote #1"), "{posted}");
+
+    let (a, b) = tokio::join!(
+        say(&rig, &one, board_move(1, "claimed")),
+        say(&rig, &two, board_move(1, "claimed"))
+    );
+
+    let won = [&a, &b]
+        .iter()
+        .filter(|s| s.contains("now claimed"))
+        .count();
+    let lost = [&a, &b]
+        .iter()
+        .filter(|s| s.contains("[BOARD REFUSED]"))
+        .count();
+    assert_eq!((won, lost), (1, 1), "{a} / {b}");
+}
+
+#[tokio::test]
+async fn only_the_owner_moves_a_claimed_entry() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, owner) = root_and_one_doer(&rig).await;
+    let other = add_agent(&rig, &root).await;
+    say(&rig, &root, board_post("", "read the logs")).await;
+    say(&rig, &owner, board_move(1, "claimed")).await;
+
+    let said = say(&rig, &other, board_move(1, "done")).await;
+
+    assert!(said.contains("[BOARD REFUSED]"), "{said}");
+    let entries = rig
+        .agent
+        .board
+        .entries(&root.group.unwrap().id)
+        .await
+        .unwrap();
+    assert_eq!(entries[0].state, crate::core::board::EntryState::Claimed);
+}
+
+#[tokio::test]
+async fn the_creator_of_the_group_may_move_an_entry_somebody_else_claimed() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, owner) = root_and_one_doer(&rig).await;
+    say(&rig, &root, board_post("", "read the logs")).await;
+    say(&rig, &owner, board_move(1, "claimed")).await;
+
+    let said = say(&rig, &root, board_move(1, "done")).await;
+
+    assert!(said.contains("now done"), "{said}");
+}
+
+#[tokio::test]
+async fn reading_the_board_twice_returns_only_new_entries() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, reader) = root_and_one_doer(&rig).await;
+    say(&rig, &root, board_post("", "alpha-finding")).await;
+
+    let first = say(&rig, &reader, read_board()).await;
+    let second = say(&rig, &reader, read_board()).await;
+    say(&rig, &root, board_post("", "beta-finding")).await;
+    let third = say(&rig, &reader, read_board()).await;
+
+    assert!(first.contains("alpha-finding"), "{first}");
+    assert!(!second.contains("alpha-finding"), "{second}");
+    assert!(
+        third.contains("beta-finding") && !third.contains("alpha-finding"),
+        "{third}"
+    );
+}
+
+#[tokio::test]
+async fn a_board_post_notifies_the_addressed_member() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, doer) = root_and_one_doer(&rig).await;
+    let body = format!("check the parser {} TAILMARK", "x".repeat(300));
+
+    say(&rig, &root, board_post(&doer.agent_id, &body)).await;
+
+    let mail = mail_texts(&rig, &doer.agent_id).await;
+    let note = mail
+        .iter()
+        .find(|m| m.contains("[BOARD #1"))
+        .expect("no note");
+    assert!(note.contains("check the parser"), "{note}");
+    assert!(
+        !note.contains("TAILMARK"),
+        "the whole body was sent: {note}"
+    );
+}
+
+#[tokio::test]
+async fn a_job_cannot_decide_its_childs_permission_request() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
+    let mut job = rig.agent.new_child_task(&root, "job", "doer", None).await;
+    job.agent_id = "job:9".to_string();
+    rig.agent
+        .register_task(&job, None, AgentState::Running)
+        .await;
+    let asker = add_agent(&rig, &job).await;
+    let rx = rig
+        .agent
+        .waiting
+        .open(request_from(&asker.agent_id, "req1"))
+        .await;
+    drop(rx);
+
+    let said = say(&rig, &job, decide_on("req1")).await;
+
+    assert!(said.contains("[DECIDE REFUSED]"), "{said}");
+}
+
+#[tokio::test]
+async fn a_board_post_from_a_narrower_member_leaves_the_recipients_rights_alone() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (root, mut poster) = root_and_one_doer(&rig).await;
+    let listener = add_agent(&rig, &root).await;
+    poster.grant = Some(Grant {
+        skills: Vec::new(),
+        new_skills: false,
+        risky: false,
+    });
+
+    say(&rig, &poster, board_post("", "found something")).await;
+
+    let mail = rig.agent.mailbox.pending(&listener.agent_id).await.unwrap();
+    assert!(
+        mail.iter()
+            .any(|m| m.text.contains("[BOARD #") && m.narrow.is_none()),
+        "{mail:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_jobs_sub_reparented_to_the_root_after_restart_still_cannot_decide() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
+    let mut job = rig.agent.new_child_task(&root, "job", "doer", None).await;
+    job.agent_id = "job:3:abc".to_string();
+    job.unattended = true;
+    rig.agent
+        .register_task(&job, None, AgentState::Running)
+        .await;
+    let sub = rig.agent.new_child_task(&job, "x", "doer", None).await;
+    rig.agent
+        .register_task(&sub, Some(job.agent_id.clone()), AgentState::Running)
+        .await;
+
+    // What a restart does: the task comes back from its stored JSON, and the
+    // registry now says the root is its parent.
+    let id = sub.agent_id.clone();
+    let mut sub: TaskObject = serde_json::from_str(&serde_json::to_string(&sub).unwrap()).unwrap();
+    sub.agent_id = id;
+    rig.agent
+        .agents
+        .reparent(&sub.agent_id, &rig.agent.session_id)
+        .await;
+
+    let asker = add_agent(&rig, &sub).await;
+    let _rx = rig
+        .agent
+        .waiting
+        .open(request_from(&asker.agent_id, "req1"))
+        .await;
+
+    let said = say(&rig, &sub, decide_on("req1")).await;
+
+    assert!(said.contains("[DECIDE REFUSED]"), "{said}");
+}
+
+#[tokio::test]
+async fn a_sub_of_the_attended_root_may_still_decide_for_its_child() {
+    let rig = rig(vec![("high-m", vec![finished()])]).await;
+    let (_, sub) = root_and_one_doer(&rig).await;
+    let asker = add_agent(&rig, &sub).await;
+    let _rx = rig
+        .agent
+        .waiting
+        .open(request_from(&asker.agent_id, "req1"))
+        .await;
+
+    let said = say(&rig, &sub, decide_on("req1")).await;
+
+    assert!(!sub.unattended && said.contains("[DECIDED]"), "{said}");
+}

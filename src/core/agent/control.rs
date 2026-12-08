@@ -1032,7 +1032,12 @@ impl Agent {
             .register_task(&child, Some(parent.clone()), starting)
             .await;
 
-        tokio::spawn(
+        // Whatever an unattended turn starts is unattended too: nobody is
+        // there to answer for the user further down either.
+        let quiet = unattended();
+
+        tokio::spawn(UNATTENDED.scope(
+            quiet,
             crate::skill_layer::CALLER.scope(parent.clone(), async move {
                 let mut detached =
                     crate::core::scheduler::subagent_ui(me.notifier_handle(), &child_id);
@@ -1088,7 +1093,7 @@ impl Agent {
                     let _ = me.jobs.finish_run(job, &ended.text).await;
                 }
             }),
-        );
+        ));
     }
 
     /// Picks up the agents a previous run left going: the same ids, their own
@@ -1162,8 +1167,10 @@ impl Agent {
             .await
             .unwrap_or(0);
         let mail = self.mailbox.prune(&cutoff).await.unwrap_or(0);
+        let board = self.board.prune(&cutoff).await.unwrap_or(0);
+        let asked = self.questions.prune(&cutoff).await.unwrap_or(0);
         self.agents.prune(days).await;
-        events + mail
+        events + mail + board + asked
     }
 
     /// Every agent's events at once — the last `tail` of them, then each new

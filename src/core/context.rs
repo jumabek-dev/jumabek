@@ -223,6 +223,7 @@ mod tests {
             intelligence: None,
             interface_mode: InterfaceMode::Cli,
             mode: Default::default(),
+            unattended: false,
         }
     }
 
