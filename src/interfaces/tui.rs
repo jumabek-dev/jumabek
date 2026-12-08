@@ -238,6 +238,28 @@ impl UserInterface for TuiUi {
         Ok(matches!(answer.await, Ok(Answer::Allow(true))))
     }
 
+    async fn read_secret(&mut self, target: &str, why: &str) -> JumabekResult<Option<String>> {
+        self.asked += 1;
+        let (reply, answer) = oneshot::channel();
+        let request = Request {
+            id: format!("ui{}", self.asked),
+            who: "juma".to_string(),
+            ask: Question::Secret {
+                target: target.to_string(),
+                why: why.to_string(),
+            },
+            blocking: true,
+            local: true,
+        };
+        if self.screen.send(Incoming::Ask { request, reply }).is_err() {
+            return Ok(None);
+        }
+        Ok(match answer.await {
+            Ok(Answer::Secret(value)) if !value.is_empty() => Some(value),
+            _ => None,
+        })
+    }
+
     async fn prompt_choice(&mut self, message: &str, options: &[Choice]) -> JumabekResult<String> {
         if options.is_empty() {
             return Err(JumabekError::InternalError(
@@ -666,6 +688,11 @@ impl Screen {
                     });
                 }
                 Effect::Mic => self.mic_check(),
+                // The agent loop carries these out: it owns the files, and the
+                // hidden field for a secret is asked from there.
+                Effect::Core(line) => {
+                    let _ = self.lines.send(line);
+                }
             }
         }
     }
@@ -880,6 +907,7 @@ impl Screen {
         let reply = match answer {
             Answer::Allow(yes) => Reply::Allowed(yes),
             Answer::Said(text) => Reply::Said(text),
+            Answer::Secret(value) => Reply::Secret(value),
         };
         if self.agent.decide(id, reply).await.is_none() {
             self.note(Event::Refused {
@@ -1118,6 +1146,10 @@ fn to_request(wanted: &Wanted) -> Request {
             message: message.clone(),
             options: options.iter().map(|o| (o.clone(), o.clone())).collect(),
             free: true,
+        },
+        Ask::Secret { target, why } => Question::Secret {
+            target: target.clone(),
+            why: why.clone(),
         },
     };
     Request {

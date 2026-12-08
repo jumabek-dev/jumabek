@@ -61,7 +61,7 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 27] = [
+pub const CAPABILITIES: [&str; 29] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
@@ -69,6 +69,8 @@ pub const CAPABILITIES: [&str; 27] = [
     "Remember",
     "Forget",
     "RequestInboxKey",
+    "RequestSecret",
+    "SetSetting",
     "SpawnAgent",
     "MessageAgent",
     "AgentStatus",
@@ -246,6 +248,10 @@ pub struct Agent {
     memberships: RwLock<std::collections::HashMap<String, String>>,
     project: RwLock<Option<String>>,
     waiting: crate::core::asking::Waiting,
+    /// What each installed skill was last started with, so a changed setting or
+    /// secret is noticed (the secrets file is read fresh every time, so it
+    /// cannot be compared with itself).
+    applied: RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>,
 }
 
 enum StepOutcome {
@@ -271,6 +277,14 @@ impl Agent {
         let questions = crate::core::questions::Questions::open(&config.db_path())?;
         let events = EventLog::open(&config.db_path())?;
         let work_mode = config.agent.mode;
+        let applied: std::collections::HashMap<_, _> = registry
+            .all()
+            .map(|skill| {
+                let name = skill.get_metadata().name.clone();
+                let settings = config.settings_for_skill(&name);
+                (name, settings)
+            })
+            .collect();
 
         let agent = Arc::new(Agent {
             config: RwLock::new(config),
@@ -297,6 +311,7 @@ impl Agent {
             memberships: RwLock::new(std::collections::HashMap::new()),
             project: RwLock::new(None),
             waiting: crate::core::asking::Waiting::new(),
+            applied: RwLock::new(applied),
         });
 
         let _ = agent.me.set(Arc::downgrade(&agent));
@@ -329,7 +344,16 @@ impl Agent {
     }
 
     pub async fn reload(&self) -> JumabekResult<Vec<String>> {
-        let (fresh, _) = Config::load()?;
+        let files = self.config.read().await.files.clone();
+        let (fresh, _) = match files {
+            Some(files) => Config::load_from(&files)?,
+            None => Config::load()?,
+        };
+        self.apply_config(fresh).await
+    }
+
+    /// Takes `fresh` into use: what changed is returned, one line each.
+    async fn apply_config(&self, fresh: Config) -> JumabekResult<Vec<String>> {
         let mut changed: Vec<String> = Vec::new();
 
         {
@@ -407,13 +431,24 @@ impl Agent {
     }
 
     async fn respawn_changed_skills(&self, fresh: &Config) -> Vec<String> {
+        self.respawn_skills(fresh, &crate::skill_layer::loader::binary_for)
+            .await
+    }
+
+    /// Starts again every skill whose settings are not the ones it was started
+    /// with. `binary_of` says where a skill's binary is.
+    async fn respawn_skills(
+        &self,
+        fresh: &Config,
+        binary_of: &(dyn Fn(&str) -> Option<std::path::PathBuf> + Sync),
+    ) -> Vec<String> {
         let installed: Vec<(String, std::path::PathBuf)> = {
             let registry = self.registry.read().await;
             registry
                 .all()
                 .filter_map(|skill| {
                     let name = skill.get_metadata().name.clone();
-                    crate::skill_layer::loader::binary_for(&name).map(|path| (name, path))
+                    binary_of(&name).map(|path| (name, path))
                 })
                 .collect()
         };
@@ -422,18 +457,26 @@ impl Agent {
 
         for (name, path) in installed {
             let wanted = fresh.settings_for_skill(&name);
-            let current = self.config.read().await.settings_for_skill(&name);
+            let current = self.applied.read().await.get(&name).cloned();
 
-            if current == wanted {
-                continue;
+            match current {
+                Some(current) if current == wanted => continue,
+                // Registered after startup by a path that did not note its
+                // settings: take these as the baseline rather than guess.
+                None => {
+                    self.applied.write().await.insert(name, wanted);
+                    continue;
+                }
+                Some(_) => {}
             }
 
-            match SkillRpcClient::spawn_with_settings(&path, wanted).await {
+            match SkillRpcClient::spawn_with_settings(&path, wanted.clone()).await {
                 Ok(client) => {
                     self.registry
                         .write()
                         .await
                         .register(Box::new(client) as Box<dyn SkillModule>);
+                    self.applied.write().await.insert(name.clone(), wanted);
                     restarted.push(format!("{} restarted with new settings", name));
                 }
                 Err(e) => restarted.push(format!("{} could not be restarted: {}", name, e)),
@@ -1944,6 +1987,13 @@ impl Agent {
         response: &AgentResponse,
         raw_content: &str,
     ) -> JumabekResult<()> {
+        // What a secret read returned reached the model; the record never has it.
+        let mut recorded_task = task.clone();
+        if let Some(text) = &mut recorded_task.system_response {
+            *text = setup::withhold_secret_values(text);
+        }
+        let task = &recorded_task;
+        let raw_content = &setup::withhold_written_secrets(raw_content);
         let sent = match &task.system_response {
             Some(response) => truncate_for_index(response),
             None => task.message.clone(),
@@ -1995,7 +2045,8 @@ impl Agent {
             // written down, and this is a place where the agent can be stopped,
             // held, or asked how it is doing.
             for result in &results[recorded..] {
-                self.note(&task.agent_id, EventKind::Result, result).await;
+                let result = setup::withhold_secret_values(result);
+                self.note(&task.agent_id, EventKind::Result, &result).await;
             }
             recorded = results.len();
 
@@ -2119,6 +2170,21 @@ impl Agent {
                         ));
                         continue;
                     };
+
+                    // A skill that cannot work without a key is not called: the
+                    // model is told what is missing and how to get it supplied.
+                    if let Some(needed) = self.setup_needed(skill.get_metadata()).await {
+                        drop(registry);
+                        if !self.user_is_behind(task).await {
+                            self.tell(format!(
+                                "{}  background task: {}",
+                                BELL,
+                                needed.replace("[SETUP NEEDED] ", "")
+                            ));
+                        }
+                        results.push(needed);
+                        continue;
+                    }
 
                     match run_stoppably(skill.execute(method, args)).await {
                         Ok(output) => {
@@ -2411,6 +2477,21 @@ impl Agent {
                     skills,
                 } => {
                     let text = self.issue_inbox_key(ui, task, module, why, skills).await?;
+                    results.push(text);
+                }
+
+                ActionType::RequestSecret {
+                    target,
+                    why,
+                    op,
+                    value,
+                } => {
+                    let text = self.secret_action(ui, task, target, why, op, value).await?;
+                    results.push(text);
+                }
+
+                ActionType::SetSetting { path, value } => {
+                    let text = self.set_setting_action(ui, task, path, value).await?;
                     results.push(text);
                 }
 
@@ -2910,7 +2991,8 @@ impl Agent {
         }
 
         for result in &results[recorded..] {
-            self.note(&task.agent_id, EventKind::Result, result).await;
+            let result = setup::withhold_secret_values(result);
+            self.note(&task.agent_id, EventKind::Result, &result).await;
         }
 
         if response.is_done {
@@ -2948,8 +3030,8 @@ impl Agent {
 
         if !self.config.read().await.inbox.enabled {
             return Ok(
-                "[INBOX ERROR] the inbox is switched off. Ask the user to set [inbox] enabled \
-                 = true in config.toml and restart, then try again."
+                "[INBOX ERROR] the inbox is switched off. Ask the user to run `jumabek inbox on` \
+                 and restart, then try again."
                     .to_string(),
             );
         }
@@ -3488,6 +3570,14 @@ Blocked by a safety rule: {}.",
                 );
             };
 
+            if let Some(needed) = self.setup_needed(skill.get_metadata()).await {
+                return (
+                    module.clone(),
+                    method.clone(),
+                    Err(SkillError::Recoverable(needed)),
+                );
+            }
+
             let outcome = run_stoppably(skill.execute(method, args)).await;
             (module.clone(), method.clone(), outcome)
         });
@@ -3644,13 +3734,28 @@ Blocked by a safety rule: {}.",
                     .await?;
 
                 let settings = self.config.read().await.settings_for_skill(module);
-                let loaded = match SkillRpcClient::spawn_with_settings(&path, settings).await {
+                let mut setup_hint = String::new();
+                let loaded = match SkillRpcClient::spawn_with_settings(&path, settings.clone())
+                    .await
+                {
                     Ok(client) => {
                         let methods: Vec<String> = client
                             .methods_cached()
                             .iter()
                             .map(|m| m.method.clone())
                             .collect();
+                        let missing = setup::missing_settings(
+                            &client.get_metadata_cached().settings,
+                            &settings,
+                        );
+                        if !missing.is_empty() {
+                            setup_hint =
+                                format!("\n{}", setup::setup_needed_text(module, &missing));
+                        }
+                        self.applied
+                            .write()
+                            .await
+                            .insert(module.to_string(), settings);
                         self.registry
                             .write()
                             .await
@@ -3680,10 +3785,11 @@ Blocked by a safety rule: {}.",
                     Some(methods) => format!(
                         "[BUILT] {} passed every check and is loaded right now. \
                          Methods: {}. You can call it immediately.
-{}",
+{}{}",
                         module,
                         methods.join(", "),
-                        report
+                        report,
+                        setup_hint
                     ),
                     None => format!(
                         "[BUILT] {} passed validation and was saved, but could not be loaded into \
@@ -4426,6 +4532,7 @@ mod subagent_tests {
 mod cockpit;
 mod control;
 mod sessions;
+mod setup;
 
 pub use cockpit::Glance;
 
@@ -4437,6 +4544,9 @@ mod control_tests;
 
 #[cfg(test)]
 mod session_tests;
+
+#[cfg(test)]
+mod setup_tests;
 
 #[cfg(test)]
 mod expansion_tests {
@@ -4459,6 +4569,7 @@ mod expansion_tests {
                     name: name.to_string(),
                     version: "1.0.0".to_string(),
                     description: "a stub".to_string(),
+                    settings: Vec::new(),
                 },
                 bulk,
             }

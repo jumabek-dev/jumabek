@@ -56,10 +56,11 @@ cargo install --git https://github.com/jumabek-dev/jumabek jumabek
 Everything lives under `~/.jumabek`. Set a key, then start:
 
 ```bash
-export JUMABEK_API_KEY="your-key"     # or put it in ~/.jumabek/secrets.toml
 jumabek                               # interactive session
 jumabek "how many files here?"        # one task, then exit
 ```
+
+Keys are typed, never edited into files. Type `/secret set llm` in a session (or run `jumabek secret set llm` from a shell) and the key is read hidden, straight into `secrets.toml`, without passing through the model. When a skill needs a key it asks for it the same way. In `auto` mode the agent may also read, write and remove secrets itself; in the other modes it can only list their names or ask you to type one. For automation, the `JUMABEK_API_KEY` environment variable still works.
 
 Re-running the installer upgrades the binaries. It never overwrites your `config.toml` or `secrets.toml`. `prompt.md` is brought forward only if you have not edited it; otherwise you are told and nothing is overwritten.
 
@@ -86,7 +87,7 @@ $ jumabek doctor
 
 ## Modes
 
-A work mode says how much JumaBek may do on its own and who has to say yes. Pick one with `[agent] mode` in `config.toml`, with `--mode` (`-m`) for one run, or with `/mode` inside a session.
+A work mode says how much JumaBek may do on its own and who has to say yes. Pick one with `/set agent.mode <mode>` (or by asking JumaBek), with `--mode` (`-m`) for one run, or with `/mode` inside a session.
 
 | Mode                 | What it does                                                                                      |
 | -------------------- | ------------------------------------------------------------------------------------------------- |
@@ -168,7 +169,7 @@ The root agent is the **orchestrator**. It plans, talks to you and delegates. It
 | `doer`         | medium | Calls any method.                                         |
 | `builder`      | high   | Calls any method and is the only role that writes skills. |
 
-Set a role's level or model under `[roles.<name>]`, and define your own roles there too. Models come from `[llm.intelligence]`. A level with no model falls back to `[llm] model`, with a warning. A spawned agent's skill grant is never wider than its parent's, and apart from the orchestrator no agent may spawn a role that can do more than it can. Nesting stops at two levels.
+Set a role's level or model with `/set roles.<name>.level <level>` (or `.model`), or just ask JumaBek to; defining a new role is still done under `[roles.<name>]` in `config.toml`. Models come from `[llm.intelligence]`. A level with no model falls back to `[llm] model`, with a warning. A spawned agent's skill grant is never wider than its parent's, and apart from the orchestrator no agent may spawn a role that can do more than it can. Nesting stops at two levels.
 
 Agents are not fire-and-forget. While one runs you can message it, ask for its status, stop, pause or resume it, attach new context, or let it notify its parent (the actions are `MessageAgent`, `AgentStatus`, `StopAgent`, `PauseAgent`, `ResumeAgent`, `AttachContext` and `NotifyParent`). Agents also share a task board and can ask each other questions (`AskAgent`, `AnswerAgent`). Running agents survive a restart and are told they were interrupted.
 

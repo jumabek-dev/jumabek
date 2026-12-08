@@ -89,7 +89,9 @@ fn parse_transcription(status: u16, body: &str) -> JumabekResult<String> {
 
     if status == 401 || status == 403 {
         return Err(JumabekError::ConfigError(
-            "speech recognition rejected the Groq key — check [voice].groq_api_key".to_string(),
+            "speech recognition rejected the Groq key (groq_api_key) — enter a new one with \
+             /secret set voice"
+                .to_string(),
         ));
     }
 

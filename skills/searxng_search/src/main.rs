@@ -11,6 +11,7 @@ impl SearxngSearch {
                 name: "searxng_search".to_string(),
                 version: "0.2.0".to_string(),
                 description: "Search the web via LOCAL SearXNG container at http://localhost:8888 — aggregates Google, Bing, DuckDuckGo and more".to_string(),
+                settings: Vec::new(),
             },
         }
     }

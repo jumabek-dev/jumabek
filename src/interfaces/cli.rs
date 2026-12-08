@@ -271,7 +271,18 @@ impl UserInterface for Cli {
                     if matches!(trimmed, "exit" | "quit" | ":q") {
                         return Ok(None);
                     }
-                    let _ = self.editor.add_history_entry(trimmed);
+                    // A key typed after /secret set is not kept in the line history.
+                    let inline_secret = {
+                        let mut words = trimmed.split_whitespace();
+                        words
+                            .next()
+                            .is_some_and(|w| w.eq_ignore_ascii_case("/secret"))
+                            && words.next() == Some("set")
+                            && words.nth(1).is_some()
+                    };
+                    if !inline_secret {
+                        let _ = self.editor.add_history_entry(trimmed);
+                    }
                     return Ok(Some(trimmed.to_string()));
                 }
                 Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => {
@@ -383,6 +394,33 @@ impl UserInterface for Cli {
                 }
             }
         }
+    }
+
+    async fn read_secret(&mut self, target: &str, why: &str) -> JumabekResult<Option<String>> {
+        println!();
+        println!(
+            "{}{} {}",
+            INDENT,
+            "secret".yellow().bold(),
+            target.bright_white().bold()
+        );
+        if !why.trim().is_empty() {
+            for line in markdown::render(why, body_width()) {
+                println!("{}{}", INDENT, line);
+            }
+        }
+        println!(
+            "{}{}",
+            INDENT,
+            "typed hidden; it stays on this machine and the model never sees it".bright_black()
+        );
+
+        let typed =
+            tokio::task::spawn_blocking(|| super::read_hidden_line(&format!("{}› ", INDENT)))
+                .await
+                .map_err(|e| JumabekError::InternalError(e.to_string()))??;
+        println!();
+        Ok(typed)
     }
 
     async fn prompt_choice(&mut self, message: &str, options: &[Choice]) -> JumabekResult<String> {

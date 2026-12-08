@@ -74,7 +74,16 @@ pub enum Manage {
     Agents,
     Rights,
     Tokens,
-    Inbox,
+    /// Shows the inbox, or switches it `on` or `off` (a restart applies it).
+    Inbox {
+        #[arg(value_parser = ["on", "off"])]
+        switch: Option<String>,
+    },
+    /// Keys and tokens, typed hidden (or piped on stdin) and never echoed.
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     Profile,
     ForgetSubject {
         subject: String,
@@ -85,6 +94,20 @@ pub enum Manage {
     },
     Doctor,
     Where,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SecretAction {
+    /// Ask for the value without showing it. `llm`, `llm.<level>`, `voice` or
+    /// `skills.<skill>.<key>`.
+    Set {
+        target: String,
+    },
+    /// Which secrets are set, by name. Never a value.
+    List,
+    Remove {
+        target: String,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]

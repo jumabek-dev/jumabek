@@ -552,7 +552,8 @@ fn classify_status(status: StatusCode, body: &str) -> AttemptError {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             AttemptError::Fatal(JumabekError::LlmUnavailable(format!(
-                "{} — check the API key (JUMABEK_API_KEY or secrets.toml): {}",
+                "{} — check the API key; enter a new one with /secret set llm \
+                 (or: jumabek secret set llm): {}",
                 status, detail
             )))
         }

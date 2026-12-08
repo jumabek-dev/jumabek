@@ -132,15 +132,11 @@ A Rust skill installs as one binary. A Python or Node skill installs as `~/.juma
 
 ## Settings and keys
 
-A skill runs with a stripped environment. It cannot see the agent's own credentials and must never contain a hard-coded key. Whatever you put under `[skills.<name>]` in `config.toml` or `secrets.toml` reaches that skill, and only that skill, as `JUMABEK_SKILL_*` variables:
+A skill runs with a stripped environment. It cannot see the agent's own credentials and must never contain a hard-coded key. A skill's settings reach that skill, and only that skill, as `JUMABEK_SKILL_*` variables.
 
-```toml
-# config.toml                    # secrets.toml
-[skills.weather]                 [skills.weather]
-city = "Almaty"                  api_key = "..."
-```
+Declare what the skill needs in its metadata (`settings`: a key, whether it is a secret, whether it is required, and a description). The user never edits a file for it. When a required setting is missing, the core answers the call with a setup request instead of running the skill. A secret is then asked for hidden (`RequestSecret`, or `/secret set skills.<name>.<key>`) and written to `secrets.toml` without the model seeing it. An ordinary setting is changed with `SetSetting` or `/set skills.<name>.<key> <value>` and stored in `config.toml`. The skill restarts with the new value.
 
-These arrive as `JUMABEK_SKILL_CITY` and `JUMABEK_SKILL_API_KEY`.
+For example, `skills.weather.city` and `skills.weather.api_key` arrive as `JUMABEK_SKILL_CITY` and `JUMABEK_SKILL_API_KEY`. Keys are uppercased and anything not a letter or digit becomes `_`. A key a skill declares secret can never be set through `SetSetting`, however it is spelled. In `auto` the agent applies a skill's ordinary settings itself and tells you; in the other modes it asks first.
 
 ## How a generated skill is checked
 

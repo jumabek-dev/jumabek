@@ -201,8 +201,8 @@ fn check_api_key(config: &Config) -> Check {
     )
     .with_hint(
         "right for Ollama, LM Studio and llama.cpp, which ignore it.\n\
-         For anything that does want one: set JUMABEK_API_KEY, or put it under\n\
-         [llm].api_key in secrets.toml — otherwise the endpoint answers 401.",
+         For anything that does want one, run: jumabek secret set llm\n\
+         (or /secret set llm inside JumaBek) — otherwise the endpoint answers 401.",
     )
 }
 

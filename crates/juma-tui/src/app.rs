@@ -238,6 +238,9 @@ pub enum Ask {
         options: Vec<(String, String)>,
         free: bool,
     },
+    /// A secret to type: drawn as dots, never echoed, answered with
+    /// `Answer::Secret`. `target` is its name (`llm`, `skills.bot.token`).
+    Secret { target: String, why: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,6 +260,7 @@ impl Request {
         let text = match &self.ask {
             Ask::Permission { action, .. } => action.as_str(),
             Ask::Words { message, .. } => message.as_str(),
+            Ask::Secret { target, .. } => target.as_str(),
         };
         let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         match one.char_indices().nth(60) {
@@ -270,10 +274,23 @@ impl Request {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Answer {
     Allow(bool),
     Said(String),
+    /// What was typed into a masked field; empty means the person backed out.
+    /// `Debug` never shows it.
+    Secret(String),
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Answer::Allow(yes) => write!(f, "Allow({})", yes),
+            Answer::Said(text) => write!(f, "Said({:?})", text),
+            Answer::Secret(_) => write!(f, "Secret(<hidden>)"),
+        }
+    }
 }
 
 /// What the embedding program has to do because of a key or an event.
@@ -318,6 +335,10 @@ pub enum Effect {
     /// Look through what is remembered; reads, never writes.
     Memory(String),
     Mic,
+    /// `/secret`, `/set` or `/config`, for the core to carry out. The screen
+    /// has already refused a line with a secret typed on it, so this never
+    /// holds one.
+    Core(String),
 }
 
 /// What the agent side tells the screen.
@@ -463,7 +484,7 @@ pub struct App {
 }
 
 /// Commands the palette lists and /help explains. Only things that exist.
-pub const COMMANDS: [(&str, &str); 26] = [
+pub const COMMANDS: [(&str, &str); 29] = [
     ("tree", "skill tree, full screen (F2)"),
     ("activity", "activity log, full screen (F3)"),
     ("status", "mode, roles, tokens, layout (F4)"),
@@ -490,6 +511,15 @@ pub const COMMANDS: [(&str, &str); 26] = [
     ("mic", "microphone level check"),
     ("mode", "work mode: plan, auto, manual or watch"),
     ("voice", "turn the microphone on or off"),
+    (
+        "secret",
+        "keys and tokens, typed hidden: set <name>, list, remove <name>",
+    ),
+    ("set", "change a setting: /set <path> <value>"),
+    (
+        "config",
+        "the settings that can be changed, and their values",
+    ),
     ("allow", "say yes to a waiting request"),
     ("deny", "say no to a waiting request"),
     ("answer", "answer a question in words"),
@@ -981,6 +1011,18 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        // A key is pasted far more often than it is typed: into the masked
+        // field, never into the line where it would be shown.
+        if self.waiting()
+            && self.palette.is_none()
+            && self
+                .modal()
+                .is_some_and(|r| matches!(r.ask, Ask::Secret { .. }))
+        {
+            self.answer_text
+                .extend(text.chars().filter(|c| !c.is_control()));
+            return;
+        }
         if self.waiting() || self.palette.is_some() {
             return;
         }
@@ -1432,6 +1474,32 @@ impl App {
                 KeyCode::Char('k') if ctrl => None,
                 _ => Some(vec![]),
             },
+            Ask::Secret { .. } => match code {
+                KeyCode::Enter => {
+                    let text = std::mem::take(&mut self.answer_text);
+                    if text.trim().is_empty() {
+                        return Some(vec![]);
+                    }
+                    Some(self.resolve(&req.id, Answer::Secret(text.trim().to_string())))
+                }
+                // Backing out is an answer too: nothing is stored, the asker is told.
+                KeyCode::Esc => Some(self.resolve(&req.id, Answer::Secret(String::new()))),
+                KeyCode::Backspace => {
+                    self.answer_text.pop();
+                    Some(vec![])
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.answer_text.clear();
+                    Some(vec![])
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    self.answer_text.push(c);
+                    Some(vec![])
+                }
+                KeyCode::F(_) | KeyCode::PageUp | KeyCode::PageDown => None,
+                KeyCode::Char('k') if ctrl => None,
+                _ => Some(vec![]),
+            },
         }
     }
 
@@ -1454,12 +1522,15 @@ impl App {
         // the core would refuse it and the request would be lost from the screen.
         let fits = matches!(
             (&self.requests[at].ask, &answer),
-            (Ask::Permission { .. }, Answer::Allow(_)) | (Ask::Words { .. }, Answer::Said(_))
+            (Ask::Permission { .. }, Answer::Allow(_))
+                | (Ask::Words { .. }, Answer::Said(_))
+                | (Ask::Secret { .. }, Answer::Secret(_))
         );
         if !fits {
             let hint = match self.requests[at].ask {
                 Ask::Permission { .. } => "that one wants yes or no: /allow or /deny",
                 Ask::Words { .. } => "that one wants words: /answer <what you want to say>",
+                Ask::Secret { .. } => "that one is a secret: type it in the hidden field",
             };
             self.msgs.push(Msg::Info(hint.into()));
             return vec![];
@@ -1472,6 +1543,11 @@ impl App {
             Answer::Allow(true) => format!("you allowed: {}", req.summary()),
             Answer::Allow(false) => format!("you refused: {}", req.summary()),
             Answer::Said(text) => format!("you answered \"{}\" to: {}", text, req.summary()),
+            // The value is never written anywhere that is drawn or kept.
+            Answer::Secret(text) if text.is_empty() => {
+                format!("you backed out of: {}", req.summary())
+            }
+            Answer::Secret(_) => format!("secret entered: {}", req.summary()),
         };
         self.msgs.push(Msg::Info(said));
         self.scroll = 0;
@@ -1493,7 +1569,15 @@ impl App {
         if line.is_empty() {
             return vec![];
         }
-        if self.history.last() != Some(&line) {
+        let inline_secret = {
+            let mut words = line.split_whitespace();
+            words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("/secret"))
+                && words.next() == Some("set")
+                && words.nth(1).is_some()
+        };
+        if !inline_secret && self.history.last() != Some(&line) {
             self.history.push(line.clone());
         }
         self.scroll = 0;
@@ -1568,6 +1652,23 @@ impl App {
             }
             "mode" => return vec![Effect::SetMode(arg.first().map(|s| s.to_string()))],
             "voice" => return vec![Effect::ToggleVoice],
+            // A value typed after the name would land in the conversation and
+            // in the line history. It is refused before it is kept anywhere.
+            "secret" if arg.first() == Some(&"set") && arg.len() > 2 => {
+                return self.refuse(
+                    "never type a secret on the command line: /secret set <name> opens a hidden \
+                     field for it"
+                        .into(),
+                );
+            }
+            "secret" | "set" | "config" => {
+                if name == "set" && arg.len() < 2 {
+                    return self
+                        .refuse("/set needs a path and a value: /set <path> <value>".into());
+                }
+                self.msgs.push(Msg::User(line.to_string()));
+                return vec![Effect::Core(line.to_string())];
+            }
             "allow" => return self.decide_command(true, &arg),
             "deny" | "refuse" => return self.decide_command(false, &arg),
             "answer" => return self.answer_command(&arg),
@@ -1750,6 +1851,7 @@ impl App {
                 let how = match r.ask {
                     Ask::Permission { .. } => format!("/allow {} or /deny {}", r.id, r.id),
                     Ask::Words { .. } => format!("/answer {} <words>", r.id),
+                    Ask::Secret { .. } => "type it in the hidden field".to_string(),
                 };
                 format!("#{} {} · {} · {}", r.id, r.who, r.summary(), how)
             })
@@ -1770,7 +1872,7 @@ impl App {
             // These need something typed after them: leave the cursor ready.
             Some(
                 n @ ("mode" | "allow" | "deny" | "answer" | "interface" | "attach" | "session"
-                | "memory" | "restore"),
+                | "memory" | "restore" | "secret" | "set"),
             ) => {
                 self.typing = format!("/{n} ");
                 self.cursor = self.typing.chars().count();

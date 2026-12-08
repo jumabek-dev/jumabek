@@ -2,8 +2,39 @@ use std::path::Path;
 
 use crate::error::{JumabekError, JumabekResult};
 
+/// `value` as a TOML string, quoted and escaped.
+pub fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_string()).to_string()
+}
+
 pub fn put_entry(text: &str, table: &str, key: &str, value: &str) -> String {
-    let line = format!("{} = \"{}\"", key, value);
+    put_raw(text, table, key, &toml_string(value))
+}
+
+/// Takes `key` out of `[table]`, leaving everything else as it was. The table
+/// header stays even if it ends up empty.
+pub fn remove_entry(text: &str, table: &str, key: &str) -> String {
+    let header = format!("[{}]", table);
+    let Some(start) = find_header(text, &header) else {
+        return text.to_string();
+    };
+    let body_start = start + header.len();
+    let body_end = next_header(text, body_start).unwrap_or(text.len());
+
+    let mut kept = String::new();
+    for (n, line) in text[body_start..body_end].split_inclusive('\n').enumerate() {
+        if n > 0 && is_key(line, key) {
+            continue;
+        }
+        kept.push_str(line);
+    }
+    format!("{}{}{}", &text[..body_start], kept, &text[body_end..])
+}
+
+/// Sets `key` in `[table]` to `raw`, which is already TOML (`"text"`, `5`,
+/// `true`). Comments, ordering and every other line stay as they were.
+pub fn put_raw(text: &str, table: &str, key: &str, raw: &str) -> String {
+    let line = format!("{} = {}", key, raw);
     let header = format!("[{}]", table);
 
     let Some(start) = find_header(text, &header) else {
@@ -146,6 +177,28 @@ pub fn issue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_entry_leaves_its_neighbours_and_comments() {
+        let text =
+            "# keep\n[skills.bot]\ntoken = \"x\"\ncity = \"y\"\n\n[llm]\ntoken = \"other\"\n";
+        let out = remove_entry(text, "skills.bot", "token");
+
+        assert!(!out.contains("token = \"x\""), "{out}");
+        assert!(out.contains("city = \"y\""), "{out}");
+        assert!(out.contains("# keep"), "{out}");
+        assert!(
+            out.contains("token = \"other\""),
+            "the other table lost its entry: {out}"
+        );
+    }
+
+    #[test]
+    fn a_value_with_quotes_or_backslashes_is_escaped_not_broken() {
+        let out = put_entry("", "skills.bot", "token", "a\"b\\c");
+        let parsed: toml::Value = toml::from_str(&out).expect("the file broke");
+        assert_eq!(parsed["skills"]["bot"]["token"].as_str(), Some("a\"b\\c"));
+    }
 
     #[test]
     fn a_new_table_is_appended() {

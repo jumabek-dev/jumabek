@@ -110,8 +110,15 @@ def _execute(params, execute):
         return {"Error": {"ExecutionFailed": "%s: %s" % (type(error).__name__, error)}}
 
 
-def run(name, version, description, methods, execute, health_check=None):
+def run(name, version, description, methods, execute, health_check=None, settings=None):
     """Serve the protocol until stdin closes.
+
+    `settings` declares what the skill reads from its [skills.<name>] section as
+    JUMABEK_SKILL_<KEY> environment variables: a list of dicts with `key`,
+    `secret` (True for a token, password or API key: the user types it, it never
+    passes through the model), `required` and `description`. The core then tells
+    the user how to supply what is missing, so the skill does not have to fail
+    with a message about files.
 
     `methods` is a list of dicts with `method`, `description` and
     `args_description`. The validator refuses a skill that leaves any of them
@@ -128,6 +135,16 @@ def run(name, version, description, methods, execute, health_check=None):
     methods = [dict(m, read_only=m.get("read_only") is True) for m in methods]
 
     metadata = {"name": name, "version": version, "description": description}
+    if settings:
+        metadata["settings"] = [
+            {
+                "key": s["key"],
+                "secret": s.get("secret") is True,
+                "required": s.get("required") is True,
+                "description": s.get("description", ""),
+            }
+            for s in settings
+        ]
 
     def answer(identifier, payload):
         protocol.write(json.dumps({"id": identifier, "payload": payload}) + "\n")

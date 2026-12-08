@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jumabek_sdk::{MethodInfo, ModuleMetadata, SkillError, SkillModule, SkillOutput};
+use jumabek_sdk::{MethodInfo, ModuleMetadata, SettingSpec, SkillError, SkillModule, SkillOutput};
 use tokio::sync::Mutex;
 
 const API: &str = "https://api.telegram.org";
@@ -19,8 +19,8 @@ impl Settings {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .ok_or_else(|| {
-                "bot_token is not set. Get one from @BotFather and put it under \
-                 [skills.telegram_bot] in secrets.toml"
+                "bot_token is not set. Get one from @BotFather, then run: \
+                 /secret set skills.telegram_bot.bot_token"
                     .to_string()
             })?;
 
@@ -118,9 +118,15 @@ impl TelegramBot {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 description: "A Telegram bot the user talks to instead of sitting at the \
                               terminal. Messages are relayed to JumaBek and the answer is sent \
-                              back to the chat. Needs bot_token and allowed_chats under \
-                              [skills.telegram_bot] in secrets.toml."
+                              back to the chat. Needs bot_token and allowed_chats."
                     .to_string(),
+                settings: vec![
+                    SettingSpec::secret("bot_token", "the token @BotFather gave for the bot"),
+                    SettingSpec::optional(
+                        "allowed_chats",
+                        "comma-separated numeric chat ids the bot answers",
+                    ),
+                ],
             },
             settings: Settings::from_env(),
             state: Arc::new(Mutex::new(State::default())),
@@ -221,9 +227,9 @@ impl TelegramBot {
 
         if settings.allowed.is_empty() {
             return Err(SkillError::InvalidArgs(
-                "allowed_chats is empty, so the bot would answer strangers. Add your own chat \
-                 id under [skills.telegram_bot] in secrets.toml: allowed_chats = \"123456789\". \
-                 Send the bot a message and call whoami to find it."
+                "allowed_chats is empty, so the bot would answer strangers. Set your own chat \
+                 id with SetSetting skills.telegram_bot.allowed_chats (for example \
+                 \"123456789\"). Send the bot a message and call whoami to find it."
                     .to_string(),
             ));
         }
@@ -384,8 +390,8 @@ impl TelegramBot {
         }
 
         Ok(SkillOutput::Text(format!(
-            "Recent chats:\n{}\n\nPut the right one in allowed_chats under \
-             [skills.telegram_bot] in secrets.toml.",
+            "Recent chats:\n{}\n\nSet the right one with SetSetting \
+             skills.telegram_bot.allowed_chats.",
             seen.join("\n")
         )))
     }

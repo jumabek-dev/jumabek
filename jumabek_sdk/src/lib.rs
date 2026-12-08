@@ -18,6 +18,55 @@ pub struct ModuleMetadata {
     pub name: String,
     pub version: String,
     pub description: String,
+    /// What the skill needs from `[skills.<name>]` (config.toml) or
+    /// `[skills.<name>]` (secrets.toml). Absent on the wire means none, so a
+    /// skill written before the field existed still parses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingSpec>,
+}
+
+/// One setting a skill reads, and whether it is a secret the user must type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingSpec {
+    pub key: String,
+    /// A secret (token, password, API key) is only ever typed by the user and
+    /// kept in secrets.toml; it never passes through the model.
+    #[serde(default)]
+    pub secret: bool,
+    /// The skill cannot work without it.
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl SettingSpec {
+    pub fn secret(key: &str, description: &str) -> Self {
+        SettingSpec {
+            key: key.to_string(),
+            secret: true,
+            required: true,
+            description: description.to_string(),
+        }
+    }
+
+    pub fn required(key: &str, description: &str) -> Self {
+        SettingSpec {
+            key: key.to_string(),
+            secret: false,
+            required: true,
+            description: description.to_string(),
+        }
+    }
+
+    pub fn optional(key: &str, description: &str) -> Self {
+        SettingSpec {
+            key: key.to_string(),
+            secret: false,
+            required: false,
+            description: description.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +84,31 @@ pub struct MethodInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_metadata_without_settings_still_parses() {
+        let old: ModuleMetadata =
+            serde_json::from_str(r#"{"name":"old","version":"1.0.0","description":"before"}"#)
+                .unwrap();
+
+        assert!(old.settings.is_empty());
+        assert!(
+            !serde_json::to_string(&old).unwrap().contains("settings"),
+            "an empty list was put on the wire"
+        );
+    }
+
+    #[test]
+    fn declared_settings_survive_the_wire() {
+        let text = r#"{"name":"n","version":"1","description":"d","settings":[
+            {"key":"token","secret":true,"required":true,"description":"bot token"},
+            {"key":"city"}]}"#;
+        let meta: ModuleMetadata = serde_json::from_str(text).unwrap();
+
+        assert_eq!(meta.settings.len(), 2);
+        assert!(meta.settings[0].secret && meta.settings[0].required);
+        assert!(!meta.settings[1].secret && !meta.settings[1].required);
+    }
 
     #[test]
     fn a_method_without_the_read_only_field_is_not_read_only() {

@@ -101,6 +101,7 @@ mod tests {
                 name: "demo".to_string(),
                 version: "1.0.0".to_string(),
                 description: "does something".to_string(),
+                settings: vec![jumabek_sdk::SettingSpec::secret("token", "a token")],
             },
             vec![MethodInfo {
                 method: "run".to_string(),
@@ -129,6 +130,11 @@ mod tests {
 
         assert_eq!(cached.metadata.name, "demo");
         assert_eq!(cached.methods.len(), 1);
+        assert_eq!(
+            cached.metadata.settings.len(),
+            1,
+            "the declared settings were lost in the cache"
+        );
     }
 
     #[test]

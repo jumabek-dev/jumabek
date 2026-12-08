@@ -50,4 +50,29 @@ pub trait UserInterface: Send + Sync {
     ) -> JumabekResult<bool>;
 
     async fn prompt_choice(&mut self, message: &str, options: &[Choice]) -> JumabekResult<String>;
+
+    /// Asks the person for a secret in a field that does not echo what is typed.
+    /// `Ok(None)`: they backed out, or this interface has no hidden field (a
+    /// spoken or scripted one), and nothing is stored. The value is never shown,
+    /// logged or sent anywhere but to the caller.
+    async fn read_secret(&mut self, _target: &str, _why: &str) -> JumabekResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// One line from the terminal without echoing it. When stdin is not a terminal
+/// (a pipe, a script) the line is read as it is. Empty means nothing was given.
+pub fn read_hidden_line(prompt: &str) -> std::io::Result<Option<String>> {
+    use std::io::IsTerminal;
+
+    let line = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt)?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line
+    };
+
+    let line = line.trim().to_string();
+    Ok((!line.is_empty()).then_some(line))
 }

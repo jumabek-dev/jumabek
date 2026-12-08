@@ -128,6 +128,7 @@ async fn agent_over(db: &std::path::Path, base_uri: &str, gate: Option<Gate>) ->
                 name: "slow".to_string(),
                 version: "1.0.0".to_string(),
                 description: "waits at a gate".to_string(),
+                settings: Vec::new(),
             },
             gate,
         }) as Box<dyn SkillModule>);

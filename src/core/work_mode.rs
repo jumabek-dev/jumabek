@@ -147,6 +147,14 @@ pub fn refusal(
             refused(&format!("issuing an inbox key for '{}'", module))
         }
 
+        ActionType::SetSetting { path, .. } => refused(&format!("changing the setting '{}'", path)),
+
+        // Listing names is harmless; everything else about a secret is not.
+        ActionType::RequestSecret { op, .. } if op.trim().eq_ignore_ascii_case("list") => None,
+        ActionType::RequestSecret { target, .. } => {
+            refused(&format!("working with the secret '{}'", target))
+        }
+
         ActionType::PermissionRequest { action, .. } if mode.never_prompts() => {
             refused(&format!("asking permission for '{}'", action))
         }

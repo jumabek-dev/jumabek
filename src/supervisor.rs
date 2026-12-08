@@ -103,12 +103,25 @@ impl Supervisor {
         }
     }
 
-    pub fn snapshot(&self, reason: &str) -> JumabekResult<Snapshot> {
-        let id = format!(
+    /// An id no earlier snapshot has: two taken in the same second for the same
+    /// reason must not overwrite each other.
+    fn fresh_id(&self, reason: &str) -> String {
+        let base = format!(
             "{}_{}",
             Utc::now().format("%Y%m%dT%H%M%S"),
             sanitise(reason)
         );
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.backups_dir().join(&id).exists() {
+            id = format!("{}-{}", base, n);
+            n += 1;
+        }
+        id
+    }
+
+    pub fn snapshot(&self, reason: &str) -> JumabekResult<Snapshot> {
+        let id = self.fresh_id(reason);
         let target = self.backups_dir().join(&id);
         std::fs::create_dir_all(&target)?;
 
@@ -151,6 +164,33 @@ impl Supervisor {
             reason
         ));
 
+        self.prune(KEEP_SNAPSHOTS)?;
+        Ok(snapshot)
+    }
+
+    /// A snapshot of one config file wherever it lives, kept with the others so
+    /// `/backups` lists it and `/restore` brings it back as config.toml.
+    pub fn snapshot_config(&self, reason: &str, config: &Path) -> JumabekResult<Snapshot> {
+        let id = self.fresh_id(reason);
+        let target = self.backups_dir().join(&id);
+        std::fs::create_dir_all(&target)?;
+        std::fs::copy(config, target.join("config.toml"))?;
+
+        let snapshot = Snapshot {
+            id,
+            created_at: Utc::now().to_rfc3339(),
+            reason: reason.to_string(),
+            files: vec!["config.toml".to_string()],
+        };
+
+        std::fs::write(
+            target.join(MANIFEST),
+            serde_json::to_string_pretty(&snapshot).map_err(|e| {
+                JumabekError::InternalError(format!("cannot write manifest: {}", e))
+            })?,
+        )?;
+
+        self.log_event(&format!("snapshot {} taken: {}", snapshot.id, reason));
         self.prune(KEEP_SNAPSHOTS)?;
         Ok(snapshot)
     }
@@ -427,6 +467,31 @@ mod tests {
         assert!(snapshot.files.contains(&"prompt.md".to_string()));
         assert!(snapshot.files.contains(&"skills/alpha.exe".to_string()));
         assert!(snapshot.reason.contains("before-build"));
+    }
+
+    #[test]
+    fn two_snapshots_in_one_second_never_overwrite_each_other() {
+        let dir = scratch("same_second");
+        let supervisor = Supervisor::at(&dir).unwrap();
+        let config = dir.join("config.toml");
+
+        let first = supervisor.snapshot_config("before-set-x", &config).unwrap();
+        std::fs::write(&config, "changed config").unwrap();
+        let second = supervisor.snapshot_config("before-set-x", &config).unwrap();
+        let third = supervisor.snapshot("before-set-x").unwrap();
+
+        assert_ne!(first.id, second.id);
+        assert_ne!(second.id, third.id);
+        let kept = |id: &str| {
+            std::fs::read_to_string(dir.join("backups").join(id).join("config.toml")).unwrap()
+        };
+        assert_eq!(
+            kept(&first.id),
+            "original config",
+            "the first was overwritten"
+        );
+        assert_eq!(kept(&second.id), "changed config");
+        assert_eq!(supervisor.list().unwrap().len(), 3);
     }
 
     #[test]

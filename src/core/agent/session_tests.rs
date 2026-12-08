@@ -1016,6 +1016,7 @@ async fn a_run_started_during_restore_waits_and_then_sees_reloaded_skills() {
             name: "reloaded_skill".to_string(),
             version: "1.0.0".to_string(),
             description: "a stand-in skill".to_string(),
+            settings: Vec::new(),
         },
     }));
     *agent.registry.write().await = fresh;

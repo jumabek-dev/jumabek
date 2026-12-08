@@ -21,6 +21,18 @@
 
 ### Added
 
+- No more hand-editing `config.toml` or `secrets.toml`. Keys are typed hidden (`/secret set <name>`,
+  `jumabek secret set|list|remove`, or asked for by the agent through `RequestSecret`) and never
+  pass through the model, events, memory or logs. Ordinary settings change through `SetSetting`
+  or `/set`, `/config`: in `auto` the model applies them and says so, in `manual` it asks you.
+  Skills declare the settings they need; a missing one yields a setup request instead of a crash.
+  A snapshot of `config.toml` is taken before every change (`/backups`, `/restore`). Changing
+  Grants, the ceiling, inbox, preflight and safety settings stay out of reach, and a key a skill
+  declares secret is never written to `config.toml`. In `auto` a job or inbox run may change
+  settings too; in any other mode it cannot. In `auto` the model also has full control of
+  secrets (`RequestSecret` with `op` = `get`, `set`, `remove` or `list`); its values are kept out of
+  events, logs and memory. Elsewhere it can only list names or ask you to type one. A background
+  run can never ask you to type one.
 - Cockpit views for agents and sessions. Agents (`F5`, `/agents`): everybody under the one that
   started them, with role, state, current action and age; enter attaches, and then the agent's
   live stream (its reasoning included, which never appears in the conversation) is shown and what

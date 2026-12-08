@@ -44,6 +44,7 @@ impl ShellExecutor {
                     bash/sh on Unix, PowerShell on Windows; UTF-8 safe, timeout + \
                     process-tree kill, virtual cwd)"
                     .to_string(),
+                settings: Vec::new(),
             },
             virtual_cwd: Mutex::new(HashMap::new()),
         }

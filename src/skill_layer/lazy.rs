@@ -117,6 +117,7 @@ mod tests {
                 name: "demo".to_string(),
                 version: "1.0.0".to_string(),
                 description: "does something".to_string(),
+                settings: Vec::new(),
             },
             vec![MethodInfo {
                 method: "run".to_string(),

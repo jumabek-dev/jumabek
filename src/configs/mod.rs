@@ -1,4 +1,5 @@
 pub mod secrets;
+pub mod settings;
 
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,29 @@ pub struct Config {
     pub api_key: String,
     #[serde(skip)]
     pub level_api_keys: std::collections::BTreeMap<String, String>,
+    /// The files this was read from, when it was read from files. What changes
+    /// a setting or stores a secret writes to these and nowhere else.
+    #[serde(skip)]
+    pub files: Option<ConfigFiles>,
+}
+
+/// Where config.toml and secrets.toml are. The secrets file may not exist yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFiles {
+    pub config: PathBuf,
+    pub secrets: PathBuf,
+}
+
+impl ConfigFiles {
+    /// Where they are, the same way startup finds them: the working directory,
+    /// then ~/.jumabek. The secrets file sits beside the config file unless
+    /// there is one elsewhere already.
+    pub fn locate() -> JumabekResult<ConfigFiles> {
+        let config = find_file("config.toml")?;
+        let secrets =
+            find_file("secrets.toml").unwrap_or_else(|_| config.with_file_name("secrets.toml"));
+        Ok(ConfigFiles { config, secrets })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -416,7 +440,11 @@ pub fn find_file(filename: &str) -> JumabekResult<PathBuf> {
 
 impl Config {
     pub fn load() -> JumabekResult<(Self, PathBuf)> {
-        let path = find_file("config.toml")?;
+        Self::load_from(&ConfigFiles::locate()?)
+    }
+
+    pub fn load_from(files: &ConfigFiles) -> JumabekResult<(Self, PathBuf)> {
+        let path = files.config.clone();
 
         let text = std::fs::read_to_string(&path).map_err(|e| {
             JumabekError::ConfigError(format!("cannot read {}: {}", path.display(), e))
@@ -429,15 +457,17 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
         config.system_prompt_file = resolve_prompt_path(base, &config.llm.system_prompt_path);
         config.system_prompt = load_system_prompt(&config.system_prompt_file)?;
-        config.api_key = secrets::resolve_api_key()?;
+        let stored = secrets::load_from(&files.secrets)?;
+        config.api_key = secrets::resolve_api_key_from(stored.as_ref());
 
         for level in Level::ALL {
-            let key = secrets::resolve_api_key_for(level)?;
+            let key = secrets::resolve_api_key_for_from(stored.as_ref(), level);
             if !key.is_empty() {
                 config.level_api_keys.insert(level.id().to_string(), key);
             }
         }
 
+        config.files = Some(files.clone());
         Ok((config, path))
     }
 
@@ -451,7 +481,12 @@ impl Config {
     pub fn settings_for_skill(&self, name: &str) -> std::collections::BTreeMap<String, String> {
         let mut merged = self.skills.get(name).cloned().unwrap_or_default();
 
-        if let Ok(Some(secrets)) = secrets::load()
+        let stored = match &self.files {
+            Some(files) => secrets::load_from(&files.secrets),
+            None => secrets::load(),
+        };
+
+        if let Ok(Some(secrets)) = stored
             && let Some(section) = secrets.skills.get(name)
         {
             for (key, value) in section {

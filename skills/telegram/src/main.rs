@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ferogram::{Client, InputMessage, PasswordToken, SendCodeOutcome, SignInError, TransportKind};
-use jumabek_sdk::{MethodInfo, ModuleMetadata, SkillError, SkillModule, SkillOutput};
+use jumabek_sdk::{MethodInfo, ModuleMetadata, SettingSpec, SkillError, SkillModule, SkillOutput};
 use tokio::sync::Mutex;
 
 const INBOX_LIMIT: usize = 500;
@@ -72,7 +72,10 @@ fn env(key: &str) -> Result<String, String> {
     match std::env::var(&name) {
         Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
         _ => Err(format!(
-            "{} is not set. Put it under [skills.telegram] in secrets.toml",
+            "{} is not set. Set it with: /secret set skills.telegram.{} (a secret) or \
+             /set skills.telegram.{} <value>",
+            key.to_lowercase(),
+            key.to_lowercase(),
             key.to_lowercase()
         )),
     }
@@ -162,9 +165,17 @@ impl Telegram {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 description: "Your own Telegram account over MTProto, not the Bot API: list \
                               chats, read history, send messages. Needs api_id, api_hash and \
-                              phone_number under [skills.telegram] in secrets.toml, and a \
-                              one-time login by code."
+                              phone_number, and a one-time login by code."
                     .to_string(),
+                settings: vec![
+                    SettingSpec::required("api_id", "the numeric api_id from my.telegram.org"),
+                    SettingSpec::secret("api_hash", "the api_hash from my.telegram.org"),
+                    SettingSpec::required(
+                        "phone_number",
+                        "the account's phone number, +countrycode",
+                    ),
+                    SettingSpec::optional("session_path", "where the login session is kept"),
+                ],
             },
             settings: Settings::from_env(),
             state: Mutex::new(State::default()),
@@ -643,9 +654,9 @@ impl Telegram {
              polling and no drain needed. Everything else, and anything that cannot be \
              delivered, waits for drain instead, so nothing is lost."
         } else {
-            " Messages are collected as they arrive; call drain to read and clear them. Set \
-             inbox_token under [skills.telegram] to have watched chats pushed through the \
-             moment they land instead."
+            " Messages are collected as they arrive; call drain to read and clear them. Open \
+             the inbox for this skill (RequestInboxKey) to have watched chats pushed through \
+             the moment they land instead."
         });
 
         if !unresolved.is_empty() {
@@ -746,8 +757,9 @@ impl Telegram {
                 settings.phone, settings.session
             )),
             Err(problem) => SkillOutput::Text(format!(
-                "Not configured: {}. Ask the user to add api_id, api_hash and phone_number \
-                 under [skills.telegram] in secrets.toml, then restart JumaBek. The api_id and \
+                "Not configured: {}. Supply api_hash with RequestSecret \
+                 (skills.telegram.api_hash), and api_id and phone_number with SetSetting \
+                 (skills.telegram.api_id, skills.telegram.phone_number). The api_id and \
                  api_hash come from my.telegram.org.",
                 problem
             )),

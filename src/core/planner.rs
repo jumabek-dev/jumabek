@@ -64,6 +64,8 @@ fn short_name(action: &ActionType) -> &str {
         ActionType::RequestData { .. } => "memory",
         ActionType::SpawnAgent { .. } => "subagent",
         ActionType::RequestInboxKey { .. } => "inbox key",
+        ActionType::RequestSecret { .. } => "secret",
+        ActionType::SetSetting { .. } => "setting",
         ActionType::Remember { .. } => "remember",
         ActionType::Forget { .. } => "forget",
         ActionType::ScheduleJob { .. } => "job",

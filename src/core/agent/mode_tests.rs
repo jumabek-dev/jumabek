@@ -272,6 +272,7 @@ async fn agent_with(mode: WorkMode, base_uri: &str, extra: &str) -> (Arc<Agent>,
             name: "tool".to_string(),
             version: "1.0.0".to_string(),
             description: "a stand-in skill".to_string(),
+            settings: Vec::new(),
         },
         runs: Arc::clone(&runs),
     }) as Box<dyn SkillModule>);

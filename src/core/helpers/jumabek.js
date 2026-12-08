@@ -128,6 +128,12 @@ async function runExecute(params, execute) {
  * nothing outside the skill (it only looks). Leave it out when unsure: a method
  * without the flag is treated as one that may change things, and is refused in
  * the agent's read-only work modes.
+ *
+ * `settings` declares what the skill reads from its [skills.<name>] section as
+ * JUMABEK_SKILL_<KEY> environment variables: a list of objects with `key`,
+ * `secret: true` for a token, password or API key (the user types it, it never
+ * passes through the model), `required` and `description`. The core then tells
+ * the user how to supply what is missing.
  */
 function run({
   name,
@@ -136,11 +142,20 @@ function run({
   methods,
   execute,
   healthCheck = null,
+  settings = [],
 }) {
   const protocol = process.stdout;
   console.log = console.error;
 
   const metadata = { name, version, description };
+  if (settings.length > 0) {
+    metadata.settings = settings.map((s) => ({
+      key: s.key,
+      secret: s.secret === true,
+      required: s.required === true,
+      description: s.description || "",
+    }));
+  }
   methods = methods.map((m) => ({ ...m, read_only: m.read_only === true }));
   const answer = (id, payload) => {
     protocol.write(`${JSON.stringify({ id, payload })}\n`);

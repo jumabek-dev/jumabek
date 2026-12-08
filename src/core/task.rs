@@ -31,6 +31,37 @@ where
     })
 }
 
+/// A secret value the model wrote into an action. It prints as nothing
+/// (Debug) and serialises as nothing, so no log, event or copy of the action can
+/// carry it; only `reveal` hands it out, to the one place that stores it.
+#[derive(Clone, PartialEq, Default)]
+pub struct Hidden(String);
+
+impl Hidden {
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hidden(..)")
+    }
+}
+
+impl Serialize for Hidden {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("")
+    }
+}
+
+fn hidden_string<'de, D>(deserializer: D) -> Result<Hidden, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    flexible_string(deserializer).map(Hidden)
+}
+
 fn flexible_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
@@ -368,6 +399,29 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "flexible_string_vec")]
         skills: Vec<String>,
     },
+    /// Everything about secrets, in one action. `op` is `request` (the default:
+    /// the user types it into a hidden field), `list` (names only), and, in
+    /// auto mode only, `get`, `set` (with `value`) and `remove`. `target` is
+    /// `skills.<name>.<key>`, `llm`, `llm.<level>` or `voice`.
+    #[serde(alias = "AskForSecret", alias = "RequestKey", alias = "RequestApiKey")]
+    RequestSecret {
+        #[serde(default, deserialize_with = "flexible_string")]
+        target: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        why: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        op: String,
+        #[serde(default, deserialize_with = "hidden_string")]
+        value: Hidden,
+    },
+    /// Changes one allowed setting in config.toml.
+    #[serde(alias = "ChangeSetting", alias = "UpdateSetting", alias = "SetConfig")]
+    SetSetting {
+        #[serde(default, deserialize_with = "flexible_string")]
+        path: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        value: String,
+    },
     #[serde(alias = "Memorise", alias = "Memorize", alias = "SaveFact")]
     Remember {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -608,6 +662,13 @@ impl ActionType {
                 format!("{} · {}", source, query)
             }
             ActionType::RequestInboxKey { module, .. } => format!("inbox key · {}", module),
+            // Target only: the label goes to the activity log and the event stream.
+            ActionType::RequestSecret { target, op, .. } => {
+                format!("secret {} · {}", op.trim().to_lowercase(), target)
+            }
+            // The label goes to the activity log and the event stream, so it
+            // names the setting and never the value.
+            ActionType::SetSetting { path, .. } => format!("setting · {}", path),
             ActionType::Remember { subject, key, .. } => {
                 format!("remember · {} {}", subject, key)
             }

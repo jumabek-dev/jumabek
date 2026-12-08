@@ -116,6 +116,7 @@ mod tests {
                     name: "counted".to_string(),
                     version: "1.0.0".to_string(),
                     description: "counts how often execute was entered".to_string(),
+                    settings: Vec::new(),
                 },
                 entered: AtomicUsize::new(0),
             }

@@ -165,11 +165,21 @@ export PATH="$PATH:$BIN_DIR"
 
 # --- the LLM endpoint --------------------------------------------------------
 printf '\n  \033[36mJumaBek needs an OpenAI-compatible endpoint to talk to.\033[0m\n'
-say "Point [llm].base_uri in $JB_HOME/config.toml at whichever you use:"
+say "Pick whichever you use:"
 say "  a local runner   Ollama, LM Studio, llama.cpp  (these want no API key)"
 say "  a router         one endpoint in front of several providers"
 say "  a provider       directly, with its own key"
+say "Tell JumaBek where it is from inside it:  /set llm.base_uri <url>  and  /set llm.model <name>"
 printf '\n'
+
+# The key is typed hidden and goes straight into secrets.toml; nothing else sees it.
+if [ -z "${JUMABEK_API_KEY:-}" ] && [ -r /dev/tty ] && [ -t 1 ]; then
+    printf '  Does your endpoint want an API key? [y/N] '
+    read -r reply < /dev/tty || reply=n
+    case "$reply" in
+        [yY]*) "$BIN_DIR/jumabek" secret set llm < /dev/tty || true ;;
+    esac
+fi
 
 # --- report ------------------------------------------------------------------
 printf '\n'
@@ -177,5 +187,5 @@ step "checking the setup"
 "$BIN_DIR/jumabek" doctor || true
 
 printf '\n  \033[36mRun:  jumabek\033[0m\n'
-printf '    \033[90mAn endpoint that wants an API key: export JUMABEK_API_KEY="your-key"\033[0m\n'
-printf '    \033[90mor put it in %s/secrets.toml\033[0m\n\n' "$JB_HOME"
+printf '    \033[90mAn API key can be entered any time (hidden):  jumabek secret set llm\033[0m\n'
+printf '    \033[90mor inside JumaBek:  /secret set llm   (the JUMABEK_API_KEY variable also works)\033[0m\n\n'

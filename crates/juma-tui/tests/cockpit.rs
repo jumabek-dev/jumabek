@@ -38,7 +38,8 @@ impl MockAgent {
                 | Effect::Backups
                 | Effect::Restore(_)
                 | Effect::Memory(_)
-                | Effect::Mic) => self.asked.push(other),
+                | Effect::Mic
+                | Effect::Core(_)) => self.asked.push(other),
                 Effect::Line(line) => self.lines.push(line),
                 Effect::Decide { id, answer } => self.decided.push((id, answer)),
                 Effect::SetMode(mode) => {
@@ -1007,4 +1008,107 @@ fn a_long_reply_scrolls_with_page_up_and_follows_again_with_escape() {
     assert!(!text(&app, 70, 28).contains("line number 79"));
     press(&mut app, &mut mock, KeyCode::Esc);
     assert_eq!(app.scroll, 0);
+}
+
+fn secret_request(id: &str) -> Request {
+    Request {
+        id: id.into(),
+        who: "juma".into(),
+        ask: Ask::Secret {
+            target: "skills.telegram_bot.bot_token".into(),
+            why: "so the bot can log in".into(),
+        },
+        blocking: true,
+        local: true,
+    }
+}
+
+#[test]
+fn secret_modal_masks_input_and_never_renders_the_value() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.apply(Event::Ask(secret_request("s1")));
+
+    let shown = text(&app, 100, 30);
+    assert!(shown.contains("skills.telegram_bot.bot_token"), "{shown}");
+
+    type_text(&mut app, &mut mock, "sk-TOPSECRET");
+    let shown = text(&app, 100, 30);
+    assert!(
+        !shown.contains("sk-TOPSECRET") && !shown.contains("TOPSECRET"),
+        "the typed secret was drawn:\n{shown}"
+    );
+    assert!(
+        shown.contains("••••••••••••"),
+        "no dots were drawn:\n{shown}"
+    );
+    assert_eq!(
+        app.typing, "",
+        "the secret went into the visible input line"
+    );
+
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(
+        mock.decided,
+        vec![("s1".to_string(), Answer::Secret("sk-TOPSECRET".into()))]
+    );
+
+    // Not in the conversation, and not in how the answer reads when debugged.
+    let after = text(&app, 100, 30);
+    assert!(!after.contains("TOPSECRET"), "{after}");
+    assert!(!format!("{:?}", mock.decided).contains("TOPSECRET"));
+    assert!(app.modal().is_none());
+}
+
+#[test]
+fn a_pasted_secret_goes_into_the_hidden_field_and_backing_out_stores_nothing() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.apply(Event::Ask(secret_request("s2")));
+
+    app.paste("sk-PASTED-KEY");
+    assert_eq!(app.typing, "", "a pasted secret landed in the visible line");
+    assert!(!text(&app, 100, 30).contains("PASTED"));
+
+    press(&mut app, &mut mock, KeyCode::Esc);
+    assert_eq!(
+        mock.decided,
+        vec![("s2".to_string(), Answer::Secret(String::new()))]
+    );
+}
+
+#[test]
+fn a_secret_cannot_be_put_on_the_command_line() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+
+    type_text(&mut app, &mut mock, "/secret set llm sk-ONTHELINE");
+    press(&mut app, &mut mock, KeyCode::Enter);
+
+    assert!(
+        mock.lines.is_empty(),
+        "the line was sent on: {:?}",
+        mock.lines
+    );
+    assert!(!text(&app, 100, 30).contains("ONTHELINE"));
+    press(&mut app, &mut mock, KeyCode::Up);
+    assert!(
+        !app.typing.contains("ONTHELINE"),
+        "the secret came back out of the line history"
+    );
+}
+
+#[test]
+fn the_secret_command_without_a_value_goes_on_to_the_core() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+
+    type_text(&mut app, &mut mock, "/secret set llm");
+    press(&mut app, &mut mock, KeyCode::Enter);
+
+    assert_eq!(
+        mock.asked,
+        vec![Effect::Core("/secret set llm".to_string())],
+        "the command did not reach the core"
+    );
 }

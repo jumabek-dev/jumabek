@@ -18,12 +18,28 @@ pub enum Ask {
         message: String,
         options: Vec<String>,
     },
+    /// A secret only the person at the keyboard can type, asked for by name
+    /// (`skills.telegram_bot.bot_token`, `llm`). The answer is `Reply::Secret`.
+    Secret { target: String, why: String },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Reply {
     Allowed(bool),
     Said(String),
+    /// What was typed into a masked field. Never printed: `Debug` hides it, and
+    /// nothing builds one from words typed on a command line.
+    Secret(String),
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reply::Allowed(yes) => write!(f, "Allowed({})", yes),
+            Reply::Said(text) => write!(f, "Said({:?})", text),
+            Reply::Secret(_) => write!(f, "Secret(<hidden>)"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +94,20 @@ impl Wanted {
 
                 format!("{} asks: {}{}", who, message.trim(), choices)
             }
+
+            Ask::Secret { target, why } => {
+                let why = if why.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", why.trim())
+                };
+                format!(
+                    "{} needs you to enter the secret {}{}",
+                    who,
+                    target.trim(),
+                    why
+                )
+            }
         }
     }
 
@@ -87,6 +117,7 @@ impl Wanted {
                 format!("/allow {} · /deny {}", self.id, self.id)
             }
             Ask::Question { .. } => format!("/answer {} <your answer>", self.id),
+            Ask::Secret { .. } => format!("/secret answer {} (typed hidden)", self.id),
         }
     }
 }
@@ -131,7 +162,9 @@ impl Waiting {
         // leave the request open for a proper answer.
         let fits = matches!(
             (&waiting.ask, &reply),
-            (Ask::Permission { .. }, Reply::Allowed(_)) | (Ask::Question { .. }, Reply::Said(_))
+            (Ask::Permission { .. }, Reply::Allowed(_))
+                | (Ask::Question { .. }, Reply::Said(_))
+                | (Ask::Secret { .. }, Reply::Secret(_))
         );
 
         if !fits {
@@ -383,6 +416,56 @@ mod tests {
     #[test]
     fn an_empty_list_says_so() {
         assert_eq!(as_text(&[]), "nothing is waiting on you");
+    }
+
+    fn secret(id: &str) -> Wanted {
+        Wanted {
+            id: id.to_string(),
+            asked_by: "abcdef1234".to_string(),
+            role: None,
+            ask: Ask::Secret {
+                target: "skills.bot.token".to_string(),
+                why: "to log in".to_string(),
+            },
+            user_only: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_is_settled_only_by_a_secret_never_by_words_or_a_verdict() {
+        let waiting = Waiting::new();
+        let rx = waiting.open(secret("1")).await;
+
+        for wrong in [
+            Reply::Said("sk-typed-in-the-clear".to_string()),
+            Reply::Allowed(true),
+        ] {
+            assert!(waiting.answer("1", wrong).await.is_none());
+        }
+        assert_eq!(waiting.outstanding().await.len(), 1);
+
+        assert!(
+            waiting
+                .answer("1", Reply::Secret("sk-hidden".to_string()))
+                .await
+                .is_some()
+        );
+        assert_eq!(rx.await.unwrap(), Reply::Secret("sk-hidden".to_string()));
+    }
+
+    #[test]
+    fn a_request_for_a_secret_names_it_and_never_holds_a_value() {
+        let w = secret("1");
+        let said = w.line();
+        assert!(said.contains("skills.bot.token"), "{said}");
+        assert!(w.how_to_answer().contains("/secret answer 1"));
+        assert!(!w.wants_words());
+    }
+
+    #[test]
+    fn a_secret_reply_is_never_printed_even_when_debugged() {
+        let shown = format!("{:?}", Reply::Secret("sk-VISIBLE".to_string()));
+        assert!(!shown.contains("VISIBLE"), "{shown}");
     }
 
     #[test]

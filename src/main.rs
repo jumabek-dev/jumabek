@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 
-use cli_args::{Args, Manage, Mode};
+use cli_args::{Args, Manage, Mode, SecretAction};
 use configs::Config;
 use core::agent::Agent;
 use core::jobs::JobStore;
@@ -55,6 +55,20 @@ enum Command {
     Session(i64),
     /// `/session edit <id> <text>`: replace its summary.
     SessionEdit(i64, String),
+    /// `/secret set <name>`: asks for the value hidden and stores it.
+    SecretSet(String),
+    /// `/secret list`: names and whether each is set, never values.
+    SecretList,
+    SecretRemove(String),
+    /// `/secret answer <id>`: the hidden answer to a secret somebody asked for.
+    SecretAnswer(String),
+    /// `/set <path> <value>`: one allowed setting.
+    SetSetting {
+        path: String,
+        value: String,
+    },
+    /// `/config`: what can be changed, and what it is now.
+    ShowConfig,
     Quit,
     Unknown(String),
 }
@@ -356,6 +370,7 @@ async fn main() -> JumabekResult<()> {
                     core::asking::Reply::Allowed(true) => "allowed".to_string(),
                     core::asking::Reply::Allowed(false) => "refused".to_string(),
                     core::asking::Reply::Said(said) => format!("answered '{}' to", said),
+                    core::asking::Reply::Secret(_) => "entered a secret for".to_string(),
                 };
 
                 match agent.decide(&id, reply).await {
@@ -513,12 +528,88 @@ async fn main() -> JumabekResult<()> {
                 Err(why) => ui.show_error(&why).await?,
             },
 
+            Command::SecretSet(target) => match configs::secrets::Target::parse(&target) {
+                Err(why) => ui.show_error(&why).await?,
+                Ok(parsed) => match agent.enter_secret(ui.as_mut(), &parsed, "").await {
+                    Ok(notes) => {
+                        ui.show_status(&format!("secret {} saved", parsed.name()))
+                            .await?;
+                        for note in notes {
+                            ui.show_status(&note).await?;
+                        }
+                    }
+                    Err(why) => ui.show_error(&why).await?,
+                },
+            },
+
+            Command::SecretList => {
+                for line in agent.secret_lines().await {
+                    ui.show_status(&line).await?;
+                }
+            }
+
+            Command::SecretRemove(target) => match configs::secrets::Target::parse(&target) {
+                Err(why) => ui.show_error(&why).await?,
+                Ok(parsed) => match agent.remove_secret(&parsed).await {
+                    Ok(notes) => {
+                        ui.show_status(&format!("secret {} removed", parsed.name()))
+                            .await?;
+                        for note in notes {
+                            ui.show_status(&note).await?;
+                        }
+                    }
+                    Err(why) => ui.show_error(&why).await?,
+                },
+            },
+
+            Command::SecretAnswer(id) => {
+                let asked = agent.outstanding().await.into_iter().find(|w| w.id == id);
+                match asked.map(|w| w.ask) {
+                    Some(core::asking::Ask::Secret { target, why }) => {
+                        let typed = ui.read_secret(&target, &why).await?;
+                        let reply = core::asking::Reply::Secret(typed.unwrap_or_default());
+                        if agent.decide(&id, reply).await.is_none() {
+                            ui.show_error("that request is gone: already answered or stopped")
+                                .await?;
+                        }
+                    }
+                    _ => {
+                        ui.show_error(&format!("nothing is waiting for a secret as '{}'", id))
+                            .await?
+                    }
+                }
+            }
+
+            Command::SetSetting { path, value } => {
+                match agent.change_setting(&path, &value).await {
+                    Ok(done) => {
+                        ui.show_status(&format!(
+                            "setting changed · {}: {} -> {}",
+                            done.path, done.old, done.new
+                        ))
+                        .await?;
+                        for note in done.notes {
+                            ui.show_status(&note).await?;
+                        }
+                    }
+                    Err(why) => ui.show_error(&why).await?,
+                }
+            }
+
+            Command::ShowConfig => {
+                let report = agent.config_report().await;
+                for line in report.lines() {
+                    ui.show_status(line).await?;
+                }
+            }
+
             Command::Unknown(name) => {
                 ui.show_error(&format!(
                     "unknown command '{}'. try /mode plan|auto|manual|watch, /interface <cli|voice>, /cli, /voice, \
                      /allow <id>, /deny <id>, /waiting, /agents, /attach <id>, /detach, \
                      /stop <id>, /pause <id>, /resume <id>, /sessions, /session <id>, \
-                     /session edit <id> <text>, /quit",
+                     /session edit <id> <text>, /secret set|list|remove <name>, /set <path> <value>, \
+                     /config, /quit",
                     name
                 ))
                 .await?;
@@ -772,12 +863,42 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             println!();
         }
 
-        Manage::Inbox => {
+        Manage::Secret { action } => secret_command(action)?,
+
+        Manage::Inbox {
+            switch: Some(switch),
+        } => {
+            let files = configs::ConfigFiles::locate()?;
+            let text = std::fs::read_to_string(&files.config)?;
+            let on = switch == "on";
+            let updated = core::inbox::issue::put_raw(
+                &text,
+                "inbox",
+                "enabled",
+                if on { "true" } else { "false" },
+            );
+            toml::from_str::<Config>(&updated).map_err(|e| {
+                JumabekError::ConfigError(format!(
+                    "the config would no longer load: {}",
+                    e.message()
+                ))
+            })?;
+            watchdog.snapshot_config(&format!("before-inbox-{}", switch), &files.config)?;
+            std::fs::write(&files.config, updated)?;
+            watchdog.log_event(&format!("inbox switched {}", switch));
+            println!(
+                "  inbox {} — restart JumaBek for it to take effect (a snapshot of the config \
+                 was taken first)",
+                switch
+            );
+        }
+
+        Manage::Inbox { switch: None } => {
             let (config, _) = Config::load()?;
             println!();
 
             if !config.inbox.enabled {
-                println!("  off — set [inbox] enabled = true in config.toml to open it");
+                println!("  off — run `jumabek inbox on` to open it, then restart");
                 println!();
                 println!("  It listens on 127.0.0.1 only. Anything that knocks needs a token");
                 println!("  from secrets.toml and a grant from config.toml saying what it may do.");
@@ -915,6 +1036,69 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
     Ok(())
 }
 
+/// `jumabek secret set|list|remove`: works on the secrets file directly, with
+/// no agent running. The value is read hidden from the terminal, or as one line
+/// from stdin when it is piped, and is never printed.
+fn secret_command(action: &SecretAction) -> JumabekResult<()> {
+    use configs::secrets::{self, Target};
+
+    let path = configs::ConfigFiles::locate()
+        .map(|files| files.secrets)
+        .or_else(|_| {
+            configs::jumabek_dir()
+                .map(|dir| dir.join("secrets.toml"))
+                .ok_or_else(|| {
+                    JumabekError::ConfigError("cannot resolve the home directory".into())
+                })
+        })?;
+    let parse = |text: &str| Target::parse(text).map_err(JumabekError::ConfigError);
+
+    match action {
+        SecretAction::Set { target } => {
+            let target = parse(target)?;
+            println!("  {}", target.describe());
+            let typed = interfaces::read_hidden_line("  value (hidden): ")?;
+            let Some(value) = typed else {
+                return Err(JumabekError::ConfigError(
+                    "nothing was entered, nothing was stored".to_string(),
+                ));
+            };
+            secrets::write(&path, &target, &value)?;
+            println!(
+                "  {} saved. A running JumaBek picks it up within a few seconds.",
+                target.name()
+            );
+        }
+
+        SecretAction::List => {
+            let stored = secrets::load_from(&path)?;
+            let mut declared: Vec<(String, String)> = Vec::new();
+            if let Some(dir) = loader::skills_dir() {
+                for binary in loader::discover(&dir).unwrap_or_default() {
+                    if let Some(cached) = skill_layer::metadata_cache::load(&binary) {
+                        for spec in cached.metadata.settings.iter().filter(|s| s.secret) {
+                            declared.push((cached.metadata.name.clone(), spec.key.clone()));
+                        }
+                    }
+                }
+            }
+            println!();
+            for line in secrets::list_lines(stored.as_ref(), &declared) {
+                println!("  {}", line);
+            }
+            println!();
+        }
+
+        SecretAction::Remove { target } => {
+            let target = parse(target)?;
+            secrets::remove(&path, &target)?;
+            println!("  {} removed", target.name());
+        }
+    }
+
+    Ok(())
+}
+
 fn seen_line(seen: &core::agent::Seen) -> String {
     format!(
         "{} {} · {}",
@@ -963,6 +1147,37 @@ fn parse_command(input: &str) -> Command {
             }
         }
         "waiting" | "asks" => Command::Waiting,
+        "secret" => {
+            // Nothing typed after the name is ever repeated back: a value put on
+            // the command line by mistake must not be echoed in an error.
+            let words: Vec<&str> = rest.split_whitespace().skip(1).collect();
+            match words.as_slice() {
+                ["set", target] => Command::SecretSet(target.to_string()),
+                ["set"] => Command::Unknown("secret set needs a name: llm, voice, or skills.<skill>.<key>".to_string()),
+                ["set", ..] => Command::Unknown(
+                    "never type a secret on the command line: /secret set <name> asks for it hidden"
+                        .to_string(),
+                ),
+                [] | ["list"] => Command::SecretList,
+                ["remove", target] => Command::SecretRemove(target.to_string()),
+                ["answer", id] => Command::SecretAnswer(id.to_string()),
+                _ => Command::Unknown("secret takes set <name>, list, remove <name>".to_string()),
+            }
+        }
+        "config" => Command::ShowConfig,
+        "set" => {
+            let path = argument.to_string();
+            let value = rest
+                .split_whitespace()
+                .skip(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if path.is_empty() || value.is_empty() {
+                Command::Unknown("set needs a path and a value: /set <path> <value>".to_string())
+            } else {
+                Command::SetSetting { path, value }
+            }
+        }
         "agents" => Command::Agents,
         "attach" if argument.is_empty() => Command::Unknown("attach needs an agent id".to_string()),
         "attach" => Command::Attach(argument.to_string()),
@@ -1047,13 +1262,17 @@ fn build_ui(
 }
 
 fn build_voice(config: &Config, echo: voice::Echo) -> JumabekResult<Voice> {
+    // The key and the voice are read again every time voice starts, so one set
+    // with /secret set voice or /set agent.voice_name works at once.
     let key = configs::secrets::groq_api_key()?.ok_or_else(|| {
         JumabekError::ConfigError(
-            "voice mode needs a Groq key: set JUMABEK_GROQ_API_KEY, \
-             or add [voice] groq_api_key = \"...\" to secrets.toml"
+            "voice mode needs a Groq key: run /secret set voice (or: jumabek secret set voice), \
+             or set JUMABEK_GROQ_API_KEY"
                 .to_string(),
         )
     })?;
+    let fresh = Config::load().map(|(fresh, _)| fresh).ok();
+    let config = fresh.as_ref().unwrap_or(config);
 
     Voice::start(
         key,

@@ -917,6 +917,11 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
                 "send answer".into(),
                 Some(("!".into(), th.warn)),
             )),
+            Ask::Secret { .. } => items.push((
+                "enter".into(),
+                "save secret".into(),
+                Some(("!".into(), th.warn)),
+            )),
         }
     }
     match app.view {
@@ -1629,6 +1634,31 @@ fn modal(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
             } else {
                 tail.push(dim("press a number".into()));
             }
+        }
+        Ask::Secret { target, why } => {
+            title = "secret".to_string();
+            for l in wrap(&format!("enter {target}"), tw) {
+                body.push(Line::from(Span::styled(format!(" {l}"), th.bold(th.fg))));
+            }
+            if !why.trim().is_empty() {
+                body.push(Line::from(""));
+                for l in wrap(why, tw) {
+                    body.push(dim(l));
+                }
+            }
+            body.push(Line::from(""));
+            body.push(dim(
+                "it stays on this machine; the model never sees it".into()
+            ));
+            tail.push(Line::from(""));
+            // Dots, never the characters: what is typed is not drawn anywhere.
+            let dots = app.answer_text.chars().count().min(tw.saturating_sub(4));
+            tail.push(Line::from(vec![
+                Span::styled(" › ", th.bold(th.brand)),
+                Span::styled("•".repeat(dots), th.base()),
+                Span::styled("▌", th.c(th.brand)),
+            ]));
+            tail.push(dim("enter saves, esc backs out, paste works".into()));
         }
     }
     let content = (area.height as usize).saturating_sub(4).max(1);

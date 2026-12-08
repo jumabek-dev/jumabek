@@ -133,11 +133,20 @@ $env:Path = "$env:Path;$BinDir"
 # --- the LLM endpoint --------------------------------------------------------
 Write-Host ""
 Write-Host "  JumaBek needs an OpenAI-compatible endpoint to talk to." -ForegroundColor Cyan
-Write-Host "  Point [llm].base_uri in $Home_\config.toml at whichever you use:"
+Write-Host "  Pick whichever you use:"
 Write-Host "    a local runner   Ollama, LM Studio, llama.cpp  (these want no API key)"
 Write-Host "    a router         one endpoint in front of several providers"
 Write-Host "    a provider       directly, with its own key"
+Write-Host "  Tell JumaBek where it is from inside it:  /set llm.base_uri <url>  and  /set llm.model <name>"
 Write-Host ""
+
+# The key is typed hidden and goes straight into secrets.toml; nothing else sees it.
+if ([Environment]::UserInteractive -and -not $env:JUMABEK_API_KEY) {
+    $reply = Read-Host "  Does your endpoint want an API key? [y/N]"
+    if ($reply -match '^[yY]') {
+        & (Join-Path $BinDir "jumabek.exe") secret set llm
+    }
+}
 
 # --- report ------------------------------------------------------------------
 Write-Host ""
@@ -145,7 +154,7 @@ Step "checking the setup"
 & (Join-Path $BinDir "jumabek.exe") doctor
 
 Write-Host ""
-Write-Host "  Set your API key, then run:  jumabek" -ForegroundColor Cyan
-Write-Host "    An endpoint that wants an API key: setx JUMABEK_API_KEY ""your-key""" -ForegroundColor DarkGray
-Write-Host "    or put it in $Home_\secrets.toml" -ForegroundColor DarkGray
+Write-Host "  Run:  jumabek" -ForegroundColor Cyan
+Write-Host "    An API key can be entered any time (hidden):  jumabek secret set llm" -ForegroundColor DarkGray
+Write-Host "    or inside JumaBek:  /secret set llm   (the JUMABEK_API_KEY variable also works)" -ForegroundColor DarkGray
 Write-Host ""

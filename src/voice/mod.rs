@@ -319,6 +319,18 @@ impl UserInterface for Voice {
         self.say(text).await
     }
 
+    /// A secret is never spoken or heard: it is asked for on the keyboard.
+    async fn read_secret(&mut self, target: &str, _why: &str) -> JumabekResult<Option<String>> {
+        self.say("Введи ключ на клавиатуре, он не будет показан.")
+            .await?;
+        println!();
+        println!("  secret  {}  (typed hidden)", target);
+        let typed = tokio::task::spawn_blocking(|| crate::interfaces::read_hidden_line("  › "))
+            .await
+            .map_err(|e| crate::error::JumabekError::InternalError(e.to_string()))??;
+        Ok(typed)
+    }
+
     async fn ask_permission(
         &mut self,
         action: &str,
