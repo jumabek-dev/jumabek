@@ -13,7 +13,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: require a green CI run for the tagged commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          sha=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
+          echo "tag $TAG is commit $sha"
+
+          deadline=$((SECONDS + 90 * 60))
+          grace=$((SECONDS + 10 * 60))
+          while true; do
+            runs=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$sha" \
+              --json status,conclusion,databaseId --limit 50)
+
+            if [ "$(echo "$runs" | jq '[.[] | select(.conclusion == "success")] | length')" -gt 0 ]; then
+              echo "CI passed for $sha"
+              exit 0
+            fi
+
+            pending=$(echo "$runs" | jq '[.[] | select(.status != "completed")] | length')
+            total=$(echo "$runs" | jq 'length')
+            if [ "$pending" -eq 0 ] && { [ "$total" -gt 0 ] || [ "$SECONDS" -ge "$grace" ]; }; then
+              echo "::error::CI has not passed for $sha; push to main and wait for CI first"
+              exit 1
+            fi
+
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Timed out waiting for CI on $sha"
+              exit 1
+            fi
+
+            echo "CI still running for $sha, waiting..."
+            sleep 30
+          done
+
   build:
+    needs: gate
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +79,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

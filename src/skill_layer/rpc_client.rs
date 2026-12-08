@@ -388,16 +388,7 @@ mod tests {
     use std::time::Duration;
 
     fn probe_binary() -> PathBuf {
-        let mut dir = std::env::current_exe().expect("test executable has a path");
-        dir.pop();
-        if dir.ends_with("deps") {
-            dir.pop();
-        }
-        dir.join(if cfg!(windows) {
-            "shell_executor.exe"
-        } else {
-            "shell_executor"
-        })
+        crate::test_support::built_binary("shell_executor")
     }
 
     #[tokio::test]
@@ -455,16 +446,7 @@ mod orphan_tests {
     use std::time::Duration;
 
     fn probe_binary() -> PathBuf {
-        let mut dir = std::env::current_exe().expect("test executable has a path");
-        dir.pop();
-        if dir.ends_with("deps") {
-            dir.pop();
-        }
-        dir.join(if cfg!(windows) {
-            "shell_executor.exe"
-        } else {
-            "shell_executor"
-        })
+        crate::test_support::built_binary("shell_executor")
     }
 
     fn command_lines() -> Vec<String> {

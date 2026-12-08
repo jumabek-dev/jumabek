@@ -273,17 +273,7 @@ mod tests {
     }
 
     fn built(name: &str) -> std::path::PathBuf {
-        let mut dir = std::env::current_exe().expect("test executable has a path");
-        dir.pop();
-        if dir.ends_with("deps") {
-            dir.pop();
-        }
-
-        dir.join(if cfg!(windows) {
-            format!("{}.exe", name)
-        } else {
-            name.to_string()
-        })
+        crate::test_support::built_binary(name)
     }
 
     async fn report_for(name: &str, depth: Depth) -> Report {

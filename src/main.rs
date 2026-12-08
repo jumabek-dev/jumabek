@@ -8,6 +8,8 @@ mod interfaces;
 mod memory;
 mod skill_layer;
 mod supervisor;
+#[cfg(test)]
+mod test_support;
 mod token_counter;
 mod update;
 mod voice;

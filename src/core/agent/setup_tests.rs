@@ -133,6 +133,15 @@ fn home(base_uri: &str, mode: &str, secrets: Option<&str>) -> Home {
     .unwrap();
     if let Some(text) = secrets {
         std::fs::write(dir.join("secrets.toml"), text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("secrets.toml"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
     }
     Home {
         files: ConfigFiles {
@@ -214,16 +223,7 @@ async fn task_in(agent: &Agent, mode: WorkMode) -> TaskObject {
 }
 
 fn probe_binary() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test executable has a path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    dir.join(if cfg!(windows) {
-        "shell_executor.exe"
-    } else {
-        "shell_executor"
-    })
+    crate::test_support::built_binary("shell_executor")
 }
 
 #[tokio::test]
