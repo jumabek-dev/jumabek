@@ -48,11 +48,81 @@ impl ContextBuilder {
         self.build_with_profile(history, current, &Profile::default())
     }
 
+    #[cfg(test)]
     pub fn build_with_profile(
         &self,
         history: &[StoredMessage],
         current: &TaskObject,
         profile: &Profile,
+    ) -> JumabekResult<BuiltContext> {
+        self.build_with_blocks(history, current, profile, &[])
+    }
+
+    /// What the whole request may come to, in tokens.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// The oldest whole turns to summarise, when what is carried besides the
+    /// anchors (`blocks` and the history) has grown past `percent` of the
+    /// budget. The newest turns that fit in half of that stay as they are, and
+    /// the newest of all always does. `None` when there is nothing to do.
+    pub fn fold_candidate(
+        &self,
+        history: &[StoredMessage],
+        blocks: &[String],
+        percent: u32,
+    ) -> Option<Folding> {
+        if percent == 0 {
+            return None;
+        }
+
+        let threshold = self.budget * percent.min(100) as usize / 100;
+        let groups = group_by_turn(history);
+        let carried: usize = blocks
+            .iter()
+            .map(|b| token_counter::count_message("user", b))
+            .sum();
+        let total: usize = groups.iter().map(Group::cost).sum::<usize>() + carried;
+
+        if total <= threshold || groups.len() < 2 {
+            return None;
+        }
+
+        let room = (threshold / 2).saturating_sub(carried);
+        let mut kept = 0usize;
+        let mut used = 0usize;
+        for group in groups.iter().rev() {
+            if kept > 0 && used + group.cost() > room {
+                break;
+            }
+            used += group.cost();
+            kept += 1;
+        }
+
+        let folded = groups.len() - kept;
+        if folded == 0 {
+            return None;
+        }
+
+        let old = &groups[..folded];
+        Some(Folding {
+            upto_id: old.last()?.last_id,
+            messages: old.iter().map(|g| g.rows.len()).sum(),
+            transcript: old
+                .iter()
+                .flat_map(|g| g.rows.iter())
+                .map(|row| (row.role.clone(), row.content.clone()))
+                .collect(),
+        })
+    }
+
+    pub fn build_with_blocks(
+        &self,
+        history: &[StoredMessage],
+        current: &TaskObject,
+        profile: &Profile,
+        blocks: &[String],
     ) -> JumabekResult<BuiltContext> {
         let current_json = serde_json::to_string(current)
             .map_err(|e| JumabekError::ParseError(format!("cannot encode task object: {}", e)))?;
@@ -75,10 +145,27 @@ impl ContextBuilder {
             )));
         }
 
+        // Summaries and topic lists ride after the anchors. If they would not
+        // fit beside them, they go: the plain trim below is the last resort.
+        let block_tokens: usize = blocks
+            .iter()
+            .map(|b| token_counter::count_message("user", b))
+            .sum();
+        let blocks: &[String] = if anchors + block_tokens > self.budget {
+            &[]
+        } else {
+            blocks
+        };
+        let anchors = if blocks.is_empty() {
+            anchors
+        } else {
+            anchors + block_tokens
+        };
+
         let groups = group_by_task(history);
         let (kept, trimmed_messages) = fit_groups(groups, self.budget - anchors);
 
-        let mut messages = Vec::with_capacity(kept.len() + 4);
+        let mut messages = Vec::with_capacity(kept.len() + 4 + blocks.len());
         messages.push(LlmMessage::new("system", self.system_prompt.clone()).unchanging());
 
         if !profile.stable.is_empty() {
@@ -87,6 +174,10 @@ impl ContextBuilder {
 
         if !profile.volatile.is_empty() {
             messages.push(LlmMessage::new("system", profile.volatile.clone()));
+        }
+
+        for block in blocks {
+            messages.push(LlmMessage::new("user", block.clone()));
         }
 
         if trimmed_messages > 0 {
@@ -124,8 +215,45 @@ fn llm_role(stored: &StoredMessage) -> Option<&'static str> {
     }
 }
 
-fn group_by_task(history: &[StoredMessage]) -> Vec<Vec<LlmMessage>> {
-    let mut groups: Vec<Vec<LlmMessage>> = Vec::new();
+/// The oldest part of a history, as the summariser should read it.
+#[derive(Debug, Clone)]
+pub struct Folding {
+    /// The last stored message the summary will cover.
+    pub upto_id: i64,
+    pub messages: usize,
+    /// Role and text of each message, oldest first.
+    pub transcript: Vec<(String, String)>,
+}
+
+/// One task's turns, side by side.
+struct Group<'a> {
+    rows: Vec<&'a StoredMessage>,
+    messages: Vec<LlmMessage>,
+    last_id: i64,
+}
+
+impl Group<'_> {
+    fn cost(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|m| token_counter::count_message(&m.role, &m.content))
+            .sum()
+    }
+}
+
+fn group_by_task(history: &[StoredMessage]) -> Vec<Group<'_>> {
+    group_rows(history, false)
+}
+
+/// Finer than a task: an agent that works on one task for a hundred turns has
+/// only one task group, and nothing in it could ever be summarised. A turn —
+/// what was sent and what came back — is still never split.
+fn group_by_turn(history: &[StoredMessage]) -> Vec<Group<'_>> {
+    group_rows(history, true)
+}
+
+fn group_rows(history: &[StoredMessage], by_turn: bool) -> Vec<Group<'_>> {
+    let mut groups: Vec<Group<'_>> = Vec::new();
     let mut current_key: Option<String> = None;
 
     for stored in history {
@@ -140,38 +268,48 @@ fn group_by_task(history: &[StoredMessage]) -> Vec<Vec<LlmMessage>> {
 
         let message = LlmMessage::new(role, stored.llm_content());
 
+        let answered = by_turn
+            && role == "user"
+            && groups
+                .last()
+                .is_some_and(|g| g.messages.iter().any(|m| m.role == "assistant"));
+
         if current_key.as_deref() == Some(key.as_str())
+            && !answered
             && let Some(last) = groups.last_mut()
         {
-            last.push(message);
+            last.rows.push(stored);
+            last.messages.push(message);
+            last.last_id = stored.id;
             continue;
         }
 
-        groups.push(vec![message]);
+        groups.push(Group {
+            rows: vec![stored],
+            messages: vec![message],
+            last_id: stored.id,
+        });
         current_key = Some(key);
     }
 
     groups
 }
 
-fn fit_groups(groups: Vec<Vec<LlmMessage>>, budget: usize) -> (Vec<LlmMessage>, usize) {
+fn fit_groups(groups: Vec<Group<'_>>, budget: usize) -> (Vec<LlmMessage>, usize) {
     let mut kept_rev: Vec<Vec<LlmMessage>> = Vec::new();
     let mut used = 0usize;
     let mut trimmed = 0usize;
     let mut exhausted = false;
 
     for group in groups.into_iter().rev() {
-        let cost: usize = group
-            .iter()
-            .map(|m| token_counter::count_message(&m.role, &m.content))
-            .sum();
+        let cost = group.cost();
 
         if !exhausted && used + cost <= budget {
             used += cost;
-            kept_rev.push(group);
+            kept_rev.push(group.messages);
         } else {
             exhausted = true;
-            trimmed += group.len();
+            trimmed += group.messages.len();
         }
     }
 

@@ -2,8 +2,10 @@ pub mod facts;
 pub mod query;
 pub mod retrieval;
 pub mod schema;
+pub mod sessions;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::Utc;
 use rusqlite::{Connection, params};
@@ -115,7 +117,8 @@ pub struct Spending {
 
 pub struct Memory {
     conn: Mutex<Connection>,
-    session_id: i64,
+    /// The session messages are written to now. A change of topic moves it.
+    session_id: AtomicI64,
     embedder: Option<std::sync::Arc<retrieval::Embedder>>,
 }
 
@@ -138,7 +141,7 @@ impl Memory {
 
         Ok(Memory {
             conn: Mutex::new(conn),
-            session_id,
+            session_id: AtomicI64::new(session_id),
             embedder: None,
         })
     }
@@ -214,7 +217,7 @@ impl Memory {
     }
 
     pub fn session_id(&self) -> i64 {
-        self.session_id
+        self.session_id.load(Ordering::SeqCst)
     }
 
     pub async fn log(&self, message: NewMessage) -> JumabekResult<i64> {
@@ -225,7 +228,7 @@ impl Memory {
                   level_change, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                self.session_id,
+                self.session_id(),
                 message.task_id,
                 message.parent_task_id,
                 message.role.as_str(),
@@ -282,29 +285,7 @@ impl Memory {
     /// — a sub-agent, a job, an inbox run — keeps its own transcript, and none of
     /// it belongs in the root's context: only reports and notifications cross.
     pub async fn session_without_agents(&self) -> JumabekResult<Vec<StoredMessage>> {
-        let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(
-            "SELECT id, task_id, role, content, raw_json
-               FROM messages
-              WHERE session_id = ?1
-                AND (task_id IS NULL
-                     OR task_id NOT IN (SELECT task_id FROM agents WHERE kind <> 'main'))
-              ORDER BY id",
-        )?;
-
-        let rows = stmt
-            .query_map(params![self.session_id], |row| {
-                Ok(StoredMessage {
-                    id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    role: row.get(2)?,
-                    content: row.get(3)?,
-                    raw_json: row.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(rows)
+        self.root_messages_of(self.session_id()).await
     }
 
     /// Everything one task said and heard, from whichever session it started
@@ -333,50 +314,6 @@ impl Memory {
         Ok(rows)
     }
 
-    pub async fn previous_session_tail(&self, limit: u32) -> JumabekResult<Vec<StoredMessage>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let conn = self.conn.lock().await;
-
-        let previous: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(id) FROM sessions WHERE id < ?1",
-                params![self.session_id],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
-
-        let Some(previous) = previous else {
-            return Ok(Vec::new());
-        };
-
-        let mut stmt = conn.prepare(
-            "SELECT id, task_id, role, content, raw_json
-               FROM messages
-              WHERE session_id = ?1
-              ORDER BY id DESC
-              LIMIT ?2",
-        )?;
-
-        let mut rows = stmt
-            .query_map(params![previous, limit], |row| {
-                Ok(StoredMessage {
-                    id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    role: row.get(2)?,
-                    content: row.get(3)?,
-                    raw_json: row.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        rows.reverse();
-        Ok(rows)
-    }
-
     pub async fn log_usage(
         &self,
         task_id: &str,
@@ -391,7 +328,7 @@ impl Memory {
                                       counted_out, cache_read, cache_write, guessed_in, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                self.session_id,
+                self.session_id(),
                 task_id,
                 model,
                 protocol,
@@ -468,7 +405,7 @@ impl Memory {
         )?;
 
         let rows = stmt
-            .query_map(params![match_query, self.session_id, limit], |row| {
+            .query_map(params![match_query, self.session_id(), limit], |row| {
                 Ok(MemoryHit {
                     session_id: row.get(0)?,
                     created_at: row.get(1)?,
@@ -485,7 +422,7 @@ impl Memory {
         let conn = self.conn.lock().await;
         conn.execute(
             "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), self.session_id],
+            params![Utc::now().to_rfc3339(), self.session_id()],
         )?;
         Ok(())
     }
@@ -500,6 +437,7 @@ fn migrate(conn: &Connection) -> JumabekResult<()> {
         conn.execute_batch(schema::SCHEMA)?;
         add_missing_columns(conn)?;
         reindex(conn)?;
+        sessions::reindex(conn)?;
         let trimmed = trim_stored_json(conn)?;
         if trimmed > 0 {
             eprintln!(
@@ -550,6 +488,19 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
     for column in ["level", "level_change"] {
         if !existing.iter().any(|name| name == column) {
             conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {} TEXT", column))?;
+        }
+    }
+
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let have: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !have.is_empty() {
+        for column in ["title", "summary", "keywords"] {
+            if !have.iter().any(|name| name == column) {
+                conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {} TEXT", column))?;
+            }
         }
     }
 
@@ -846,6 +797,43 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, schema::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_version_ten_database_gains_session_summaries_and_keeps_what_it_had() {
+        let conn = seeded(&[ANSWER]);
+        conn.execute_batch(
+            "DROP TABLE session_summary_versions; DROP TABLE running_summaries;
+             DROP TABLE sessions_fts;
+             ALTER TABLE sessions DROP COLUMN title;
+             ALTER TABLE sessions DROP COLUMN summary;
+             ALTER TABLE sessions DROP COLUMN keywords;
+             PRAGMA user_version = 10;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        for table in [
+            "session_summary_versions",
+            "running_summaries",
+            "sessions_fts",
+        ] {
+            assert!(table_exists(&conn, table), "{table} was not created");
+        }
+        let (title, summary): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title, summary FROM sessions WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the summary columns were not added");
+        assert_eq!((title, summary), (None, None));
+        assert_eq!(stored(&conn)[0].as_deref(), Some(ANSWER));
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 11);
     }
 }

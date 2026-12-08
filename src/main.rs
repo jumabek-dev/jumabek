@@ -48,6 +48,12 @@ enum Command {
     Watch,
     /// `/stop`, `/pause`, `/resume` an agent by id.
     Steer(Steering, String),
+    /// `/sessions`: the topics so far, newest first.
+    Sessions,
+    /// `/session <id>`: what is written down about one.
+    Session(i64),
+    /// `/session edit <id> <text>`: replace its summary.
+    SessionEdit(i64, String),
     Quit,
     Unknown(String),
 }
@@ -425,11 +431,42 @@ async fn main() -> JumabekResult<()> {
                 }
             }
 
+            Command::Sessions => {
+                let listed = agent.list_sessions(20).await?;
+                if listed.is_empty() {
+                    ui.show_status("no sessions on record").await?;
+                }
+                for row in listed {
+                    ui.show_status(&format!(
+                        "#{} {} · {} · {}",
+                        row.id,
+                        row.title,
+                        row.started_at.chars().take(10).collect::<String>(),
+                        row.ended_at.map_or("active", |_| "ended")
+                    ))
+                    .await?;
+                }
+            }
+
+            Command::Session(id) => match agent.session_report(id).await? {
+                Some(report) => ui.show_response(&report).await?,
+                None => {
+                    ui.show_error(&format!("there is no session #{}", id))
+                        .await?
+                }
+            },
+
+            Command::SessionEdit(id, text) => match agent.edit_session(id, &text).await {
+                Ok(said) => ui.show_status(&said).await?,
+                Err(why) => ui.show_error(&why).await?,
+            },
+
             Command::Unknown(name) => {
                 ui.show_error(&format!(
                     "unknown command '{}'. try /mode plan|auto|manual|watch, /cli, /voice, \
                      /allow <id>, /deny <id>, /waiting, /agents, /attach <id>, /detach, \
-                     /stop <id>, /pause <id>, /resume <id>, /quit",
+                     /stop <id>, /pause <id>, /resume <id>, /sessions, /session <id>, \
+                     /session edit <id> <text>, /quit",
                     name
                 ))
                 .await?;
@@ -952,6 +989,23 @@ fn parse_command(input: &str) -> Command {
         "stop" => Command::Steer(Steering::Stop, argument.to_string()),
         "pause" => Command::Steer(Steering::Pause, argument.to_string()),
         "resume" => Command::Steer(Steering::Resume, argument.to_string()),
+        "sessions" | "topics" => Command::Sessions,
+        "session" if argument == "edit" => {
+            let mut words = rest.split_whitespace().skip(2);
+            let id = words
+                .next()
+                .and_then(|id| id.trim_start_matches('#').parse().ok());
+            let text = words.collect::<Vec<_>>().join(" ");
+
+            match id {
+                Some(id) if !text.is_empty() => Command::SessionEdit(id, text),
+                _ => Command::Unknown("session edit needs an id and the new summary".to_string()),
+            }
+        }
+        "session" => match argument.trim_start_matches('#').parse() {
+            Ok(id) => Command::Session(id),
+            Err(_) => Command::Unknown("session needs a number: /sessions lists them".to_string()),
+        },
         "mode" if argument.is_empty() => Command::Work(None),
         "mode" => match core::work_mode::WorkMode::parse(argument) {
             Some(mode) => Command::Work(Some(mode)),
@@ -1080,6 +1134,29 @@ mod tests {
     fn steering_an_agent_without_saying_which_is_reported_not_guessed() {
         assert!(matches!(parse_command("/stop"), Command::Unknown(_)));
         assert!(matches!(parse_command("/attach"), Command::Unknown(_)));
+    }
+
+    #[test]
+    fn session_commands_list_show_and_edit() {
+        assert!(matches!(parse_command("/sessions"), Command::Sessions));
+        assert!(matches!(parse_command("/session 7"), Command::Session(7)));
+        assert!(matches!(
+            parse_command("/session edit 7 the printer is at home now"),
+            Command::SessionEdit(7, text) if text == "the printer is at home now"
+        ));
+    }
+
+    #[test]
+    fn a_session_command_without_what_it_needs_is_refused() {
+        assert!(matches!(parse_command("/session"), Command::Unknown(_)));
+        assert!(matches!(
+            parse_command("/session edit 7"),
+            Command::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_command("/session edit"),
+            Command::Unknown(_)
+        ));
     }
 
     #[test]

@@ -101,6 +101,10 @@ pub struct LlmSection {
     pub system_prompt_path: String,
     #[serde(default = "default_context_limit")]
     pub context_token_limit: u32,
+    /// Once the conversation fills this much of the context budget, its oldest
+    /// part is summarised rather than dropped. 0 turns summarising off.
+    #[serde(default = "default_compress_at_percent")]
+    pub compress_at_percent: u32,
     #[serde(default = "default_retry_max_retries")]
     pub retry_max_retries: u32,
     #[serde(default = "default_retry_initial_delay_ms")]
@@ -211,8 +215,14 @@ pub struct AgentSection {
     pub voice_name: Option<String>,
     #[serde(default = "default_language")]
     pub language: String,
-    #[serde(default = "default_carry_over")]
+    /// Read and ignored. A new session used to start with the tail of the last
+    /// one; now it starts with `recent_sessions` titles and one-line summaries.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
     pub carry_over_messages: u32,
+    /// How many earlier topics a new session is told about, by title.
+    #[serde(default = "default_recent_sessions")]
+    pub recent_sessions: u32,
     /// How long the record of an agent that has ended is kept: its row, its
     /// events and the mail it read.
     #[serde(default = "default_history_days")]
@@ -223,8 +233,12 @@ fn default_history_days() -> u32 {
     30
 }
 
-fn default_carry_over() -> u32 {
-    30
+fn default_recent_sessions() -> u32 {
+    5
+}
+
+fn default_compress_at_percent() -> u32 {
+    70
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,6 +557,22 @@ max_fix_iterations = 3
         let text = OLD_FILE.replace("max_fix_iterations = 3", "mode = \"yolo\"");
 
         assert!(toml::from_str::<Config>(&text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_config_tests {
+    use super::*;
+
+    const MINIMAL: &str = "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://x'\n";
+
+    #[test]
+    fn an_old_file_that_still_carries_messages_over_loads_and_gets_the_new_defaults() {
+        let old: Config = toml::from_str(&format!("{MINIMAL}[agent]\ncarry_over_messages = 30\n"))
+            .expect("an old [agent] table no longer loads");
+
+        assert_eq!(old.llm.compress_at_percent, 70);
+        assert_eq!(old.agent.recent_sessions, 5);
     }
 }
 

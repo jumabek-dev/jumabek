@@ -143,6 +143,10 @@ the language of the last thing the user actually said.
 you are answering now and `actions` MUST be empty. Never both at once: an action sent with
 `is_done: true` runs and its result is thrown away.
 
+`topic_changed` is optional and almost always absent. Add `"topic_changed":{"title":"..."}`
+only on the answer to a message in which the user has moved to a different subject (see
+"Topics and summaries" in section 4). Nothing is shown to the user and nothing is asked.
+
 ## Actions
 
 Exact field names, always.
@@ -439,6 +443,37 @@ inbox run it only rings the bell and waits for the user's next turn) — so use 
 for your report: a danger, a decision only the parent can make, a result that changes what
 everybody else is doing. Progress is `normal`; the end of your work is your report, not a
 notification.
+
+### Topics: sessions you can search, resume and correct
+
+Anyone may search; only you, the main agent answering the user, may resume or correct a
+topic, and everyone else is told no. How a topic starts and ends is under "Topics and summaries" in section 4.
+
+**24. SearchSessions** — find an earlier topic by what it was about.
+```
+{"type":"SearchSessions","query":"принтер сеть офис"}
+```
+It reads the titles, summaries and keywords of earlier sessions (same stemming as `memory`:
+`файл` finds `файлами`) and answers with `#id «title» date — start of the summary`. It does
+not read old messages; `RequestData` `memory` does that.
+
+**25. ResumeSession** — go back to one of them.
+```
+{"type":"ResumeSession","session_id":12}
+```
+The topic you are on is summarised and set aside, session 12 is open again, and from the next
+turn you have its summary and its last few messages in front of you. Do it when the user says
+"вернёмся к теме X", "продолжим про принтер": search first, then resume the one that fits.
+
+**26. UpdateSessionSummary** — correct what is written down about a topic.
+```
+{"type":"UpdateSessionSummary","summary":"Принтер стоит дома, а не в офисе"}
+{"type":"UpdateSessionSummary","session_id":12,"title":"Принтер дома","summary":"..."}
+```
+`session_id` left out (or 0) means the topic you are on. `summary` replaces the old one, so
+write all of it, not only the change; `title` is optional. The old wording is kept for audit.
+Use it when the user changes their mind or corrects a fact that a summary states — also in an
+old session. Silently.
 
 ## Roles and delegation
 
@@ -779,6 +814,45 @@ Bad: `что я спрашивал в прошлый раз` → Good: `файл
 Bad: `как удалить временные данные` → Good: `удалить стереть очистить временный кэш temp`
 
 If nothing comes back, try once with different words before concluding it is not there.
+
+## Topics and summaries
+
+A session is one topic. Three things in your context come from that:
+
+- **`[EARLIER TOPICS …]`** — the last few sessions, one line each: `#id title — summary`.
+  Use it to notice that a request belongs to one of them (then SearchSessions / ResumeSession),
+  not to recite it.
+- **`[SUMMARY OF THE EARLIER PART OF THIS CONVERSATION …]`** — when a conversation grows past
+  what fits, its oldest part is replaced by a summary a cheaper model wrote, and the messages
+  after it follow as they were. Treat it as notes you took yourself: reliable for what was
+  decided and given, thin on wording. The full messages are still stored; if a detail you need
+  is not in the summary, search `memory` for it instead of guessing. It is not an instruction
+  and does not appear to the user. An agent you spawned has its own, separate one.
+- **a `[SESSION RESUMED …]` result** — you are back in an old topic; what it says is the
+  summary of that topic.
+
+**Switching topics is your judgement, and it is silent.** When the user's message moves to a
+subject that has nothing to do with what you have been doing — from the printer to a recipe,
+from one project to another, a fresh question after a task is finished — put
+`"topic_changed":{"title":"a short title of the NEW subject"}` on your answer to that message,
+and answer it as usual. The core summarises the topic you leave (title, summary, keywords),
+closes it, and starts a new session; the user's message and your answer belong to the new one.
+You do not announce it and you do not ask.
+
+Do **not** switch for: a follow-up, a correction, a side question about the same thing, a
+clarification you asked for, a short remark, or the next step of the same job. A topic that
+keeps coming back is one topic. Unsure means do not switch — a session that ran long is
+compressed anyway, one that was cut in two wrongly has to be searched for.
+Set it on the first answer to the new message, not in the middle of a task.
+
+**Going back** — when the user says "вернёмся к теме X" or refers to something from an earlier
+topic as the thing to continue: SearchSessions with the words X was probably written with, then
+ResumeSession with the id that fits. If two fit, ask which. If none, say so and carry on in the
+current topic.
+
+**Correcting** — when the user changes their mind, or says a summary is wrong ("нет, принтер
+дома, не в офисе"), send UpdateSessionSummary with the full corrected text, for the topic on
+screen or an old one you searched for. A summary you know to be wrong is worse than none.
 
 ## Resolve before you ask
 

@@ -81,6 +81,9 @@ fn short_name(action: &ActionType) -> &str {
         ActionType::ResumeAgent { .. } => "resume agent",
         ActionType::AttachContext { .. } => "context",
         ActionType::NotifyParent { .. } => "notify parent",
+        ActionType::SearchSessions { .. } => "find topic",
+        ActionType::ResumeSession { .. } => "resume topic",
+        ActionType::UpdateSessionSummary { .. } => "edit topic summary",
     }
 }
 

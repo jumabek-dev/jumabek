@@ -31,6 +31,39 @@ where
     })
 }
 
+fn flexible_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Number(number) => number.as_i64().unwrap_or(0),
+        serde_json::Value::String(text) => text.trim().parse().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+/// A topic change may arrive as `{"title": ...}`, as a bare title, or as
+/// `null`/`false` for none. All but a blank title are taken at their word.
+fn flexible_topic<'de, D>(deserializer: D) -> Result<Option<TopicChange>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let title = match value {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Object(fields) => match fields.get("title") {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            _ => String::new(),
+        },
+        _ => return Ok(None),
+    };
+
+    Ok(Some(TopicChange {
+        title: title.trim().to_string(),
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemInfo {
     pub os: String,
@@ -528,6 +561,36 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "flexible_string")]
         language: String,
     },
+    /// Full-text search over the titles, summaries and keywords of past topics.
+    #[serde(alias = "FindSession", alias = "FindTopic")]
+    SearchSessions {
+        #[serde(default, deserialize_with = "flexible_string")]
+        query: String,
+    },
+    /// Goes back to an earlier topic: this one is summarised and set aside.
+    #[serde(alias = "ReturnToSession", alias = "OpenSession")]
+    ResumeSession {
+        #[serde(default, deserialize_with = "flexible_i64")]
+        session_id: i64,
+    },
+    /// Corrects what is written down about a topic.
+    #[serde(alias = "EditSessionSummary", alias = "CorrectSession")]
+    UpdateSessionSummary {
+        /// 0: the current session.
+        #[serde(default, deserialize_with = "flexible_i64")]
+        session_id: i64,
+        #[serde(default, deserialize_with = "flexible_string")]
+        title: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        summary: String,
+    },
+}
+
+/// The model's own note that the user has moved to a different subject.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopicChange {
+    #[serde(default, deserialize_with = "flexible_string")]
+    pub title: String,
 }
 
 impl ActionType {
@@ -603,6 +666,16 @@ impl ActionType {
                 chunk_index + 1,
                 total_chunks
             ),
+            ActionType::SearchSessions { query } => format!("sessions · {}", query),
+            ActionType::ResumeSession { session_id } => {
+                format!("returning to session {}", session_id)
+            }
+            ActionType::UpdateSessionSummary { session_id, .. } if *session_id > 0 => {
+                format!("correcting the summary of session {}", session_id)
+            }
+            ActionType::UpdateSessionSummary { .. } => {
+                "correcting this session's summary".to_string()
+            }
         }
     }
 }
@@ -623,6 +696,13 @@ pub struct AgentResponse {
     pub is_done: bool,
     #[serde(default)]
     pub actions: Vec<ActionType>,
+    /// Set by the model when the user has moved on to a different subject.
+    #[serde(
+        default,
+        deserialize_with = "flexible_topic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub topic_changed: Option<TopicChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -654,7 +734,12 @@ pub fn agent_response_schema() -> serde_json::Value {
         "properties": {
             "message": { "type": "string" },
             "is_done": { "type": "boolean" },
-            "actions": { "type": "array", "items": { "oneOf": action_type_schemas() } }
+            "actions": { "type": "array", "items": { "oneOf": action_type_schemas() } },
+            "topic_changed": {
+                "type": "object",
+                "properties": { "title": { "type": "string" } },
+                "required": ["title"]
+            }
         },
         "required": ["message", "is_done", "actions"]
     })
@@ -844,6 +929,26 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
             },
             "required": ["type", "module_name", "chunk_index", "total_chunks"]
         }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "SearchSessions" }, "query": { "type": "string" } },
+            "required": ["type", "query"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "ResumeSession" }, "session_id": { "type": "integer" } },
+            "required": ["type", "session_id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "UpdateSessionSummary" },
+                "session_id": { "type": "integer" },
+                "title": { "type": "string" },
+                "summary": { "type": "string" }
+            },
+            "required": ["type", "summary"]
+        }),
     ]
 }
 
@@ -851,7 +956,7 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
 mod schema_tests {
     use super::*;
 
-    const CANONICAL_TYPES: [&str; 19] = [
+    const CANONICAL_TYPES: [&str; 22] = [
         "ExecuteModule",
         "RespondToUser",
         "PermissionRequest",
@@ -871,6 +976,9 @@ mod schema_tests {
         "AttachContext",
         "NotifyParent",
         "GenerateChunk",
+        "SearchSessions",
+        "ResumeSession",
+        "UpdateSessionSummary",
     ];
 
     #[test]

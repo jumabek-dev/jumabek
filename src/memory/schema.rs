@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 pub const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -8,7 +8,31 @@ CREATE TABLE IF NOT EXISTS sessions (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
     ended_at   TEXT,
-    interface  TEXT NOT NULL
+    interface  TEXT NOT NULL,
+    title      TEXT,
+    summary    TEXT,
+    keywords   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS session_summary_versions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    title      TEXT,
+    summary    TEXT,
+    keywords   TEXT,
+    replaced_at TEXT NOT NULL,
+    replaced_by TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_summary_versions ON session_summary_versions(session_id, id);
+
+CREATE TABLE IF NOT EXISTS running_summaries (
+    scope      TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    upto_id    INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -189,6 +213,11 @@ CREATE TABLE IF NOT EXISTS agent_notes (
 CREATE INDEX IF NOT EXISTS idx_notes_target ON agent_notes(target, id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
     content,
     tokenize='unicode61 remove_diacritics 2'
 );

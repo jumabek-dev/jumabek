@@ -61,7 +61,7 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 24] = [
+pub const CAPABILITIES: [&str; 27] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
@@ -86,6 +86,9 @@ pub const CAPABILITIES: [&str; 24] = [
     "ManageJobs",
     "GenerateChunk",
     "RespondToUser",
+    "SearchSessions",
+    "ResumeSession",
+    "UpdateSessionSummary",
 ];
 
 const MAX_DEPTH: u32 = 2;
@@ -338,10 +341,16 @@ impl Agent {
                     current.agent.max_fix_iterations, fresh.agent.max_fix_iterations
                 ));
             }
-            if current.agent.carry_over_messages != fresh.agent.carry_over_messages {
+            if current.agent.recent_sessions != fresh.agent.recent_sessions {
                 changed.push(format!(
-                    "carry_over_messages {} -> {}",
-                    current.agent.carry_over_messages, fresh.agent.carry_over_messages
+                    "recent_sessions {} -> {}",
+                    current.agent.recent_sessions, fresh.agent.recent_sessions
+                ));
+            }
+            if current.llm.compress_at_percent != fresh.llm.compress_at_percent {
+                changed.push(format!(
+                    "compress_at_percent {} -> {}",
+                    current.llm.compress_at_percent, fresh.llm.compress_at_percent
                 ));
             }
             if current.llm.model != fresh.llm.model {
@@ -667,7 +676,6 @@ impl Agent {
 
             self.count_group_iteration(&task).await;
 
-            let history = self.history_for(&task).await?;
             let profile = self.profile_block(&task).await;
             let role = self.role_of(&task).await;
             let level = role.level;
@@ -685,7 +693,7 @@ impl Agent {
                 let limit = context_limit_for(&config, level);
                 (self.context.read().await.rescaled(limit), limit)
             };
-            let built = context.build_with_profile(&history, &task, &profile)?;
+            let built = self.build_context(ui, &task, &context, &profile).await?;
 
             if built.trimmed_messages > 0 {
                 ui.show_status(&format!(
@@ -711,6 +719,16 @@ impl Agent {
                     }
                 } => return Ok(Ended::stopped(STOPPED.to_string())),
             };
+            // The user moved to another subject: the topic so far is written up
+            // and closed before this turn is logged, so that what they just said
+            // belongs to the new session. Nobody is asked and nothing is shown.
+            if let Some(change) = &reply.response.topic_changed
+                && sessions::owns_topics(&task)
+                && let Err(e) = self.change_topic(&change.title).await
+            {
+                self.tell(format!("  x topic · not switched: {}", e));
+            }
+
             self.log_turn(&task, &reply.response, &reply.raw_content)
                 .await?;
             if !reply.response.message.trim().is_empty() {
@@ -807,20 +825,7 @@ impl Agent {
         }
 
         if reads_the_whole_session(task) {
-            let history = self.memory.session_without_agents().await?;
-
-            let carried = self
-                .memory
-                .previous_session_tail(self.config.read().await.agent.carry_over_messages)
-                .await?;
-
-            if carried.is_empty() {
-                return Ok(history);
-            }
-
-            let mut all = carried;
-            all.extend(history);
-            return Ok(all);
+            return self.memory.session_without_agents().await;
         }
 
         Ok(own_messages(
@@ -2767,6 +2772,26 @@ impl Agent {
                         }
                     }
                 }
+
+                ActionType::SearchSessions { query } => {
+                    ui.show_status(&format!("sessions · {}", query)).await?;
+                    results.push(self.search_sessions_text(query).await);
+                }
+
+                ActionType::ResumeSession { session_id } => {
+                    results.push(self.resume_session(task, *session_id).await);
+                }
+
+                ActionType::UpdateSessionSummary {
+                    session_id,
+                    title,
+                    summary,
+                } => {
+                    results.push(
+                        self.update_session_summary(task, *session_id, title, summary)
+                            .await,
+                    );
+                }
             }
         }
 
@@ -4265,12 +4290,16 @@ mod subagent_tests {
 }
 
 mod control;
+mod sessions;
 
 #[cfg(test)]
 mod mode_tests;
 
 #[cfg(test)]
 mod control_tests;
+
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod expansion_tests {
@@ -4581,6 +4610,7 @@ mod expansion_tests {
             message: String::new(),
             is_done: false,
             actions,
+            topic_changed: None,
         }
     }
 
@@ -4595,6 +4625,7 @@ mod expansion_tests {
             message: String::new(),
             is_done: true,
             actions: Vec::new(),
+            topic_changed: None,
         };
         assert!(execute_fingerprint(&finished).is_none());
     }
@@ -4614,6 +4645,7 @@ mod expansion_tests {
             message: "Let me check that for you.".to_string(),
             is_done: false,
             actions: Vec::new(),
+            topic_changed: None,
         };
         assert!(
             is_stall(&stalled),
@@ -4624,11 +4656,13 @@ mod expansion_tests {
             message: "Let me check that for you.".to_string(),
             is_done: true,
             actions: Vec::new(),
+            topic_changed: None,
         };
         let working = AgentResponse {
             message: "Let me check that for you.".to_string(),
             is_done: false,
             actions: vec![execute("shell_executor", "execute_command", "ls")],
+            topic_changed: None,
         };
         assert!(!is_stall(&answered), "a finished answer was withheld");
         assert!(

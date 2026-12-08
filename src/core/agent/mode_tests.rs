@@ -289,6 +289,7 @@ pub(super) fn response(actions: Vec<ActionType>) -> AgentResponse {
         message: String::new(),
         is_done: false,
         actions,
+        topic_changed: None,
     }
 }
 
