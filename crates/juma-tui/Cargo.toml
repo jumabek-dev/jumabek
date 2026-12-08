@@ -8,8 +8,6 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-# Same ratatui as the agent: one copy in the build, no second backend.
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
-# Wall-clock time of the lines in the activity log.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

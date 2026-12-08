@@ -45,16 +45,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 cron = "0.12"
 fastembed = { version = "6.0.2", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"], optional = true }
 
-# Semantic fact retrieval pulls in the ONNX runtime, and `ort` has no prebuilt
-# binary for x86_64-apple-darwin, which is in the release matrix. Leaving it out
-# of the default features keeps every shipped build working; anyone who wants
-# retrieval builds with --features retrieval and `jumabek doctor` says plainly
-# when the config asks for it and the binary cannot do it.
 [features]
 default = []
 retrieval = ["dep:fastembed"]
 
-# A paused clock lets a test wait out a five-minute patience in no time.
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 
@@ -64,7 +58,5 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Cargo ignores a `[profile]` in a workspace member, so the skills' own
-# `strip = true` was silently doing nothing once they joined the workspace.
 [profile.release]
 strip = true

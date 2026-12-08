@@ -37,34 +37,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      # Release builds a different profile, so it gets its own cache rather than
-      # evicting the one CI relies on. Keyed by target too, since the two macOS
-      # slices now share a runner and would otherwise overwrite each other.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
           cache-on-failure: true
 
-      # Only what the archive ships. The workspace now also holds telegram,
-      # telegram_bot and searxng_search, which are not in the archive — building
-      # them here would add a full MTProto stack to four release targets to
-      # produce binaries nobody downloads. That they compile is CI's job, and CI
-      # does it on all three platforms.
       - name: build
         run: >
           cargo build --release --locked --target ${{ matrix.target }}
           -p jumabek -p shell_executor
 
-      # The archive carries everything a fresh machine needs: the agent, the one
-      # built-in skill, and the files a first run seeds itself from.
       - name: stage
         shell: bash
         run: |
           name="jumabek-${{ matrix.target }}"
           mkdir -p "dist/$name"
 
-          # --target moves the output even when it matches the host, so the
-          # triple is always in the path.
           built="target/${{ matrix.target }}/release"
 
           if [ "${{ runner.os }}" = "Windows" ]; then

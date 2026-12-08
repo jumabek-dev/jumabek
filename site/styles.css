@@ -16,7 +16,6 @@ code{font-family:var(--mono);font-size:.92em}
 .muted{color:var(--dim)}
 :focus-visible{outline:3px solid var(--red);outline-offset:2px}
 
-/* nav: links scroll sideways on phones instead of wrapping into a mess */
 .nav{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:16px;padding:10px var(--pad);background:color-mix(in srgb,var(--paper) 92%,transparent);backdrop-filter:blur(6px);border-bottom:2px solid var(--ink)}
 .brand{display:flex;align-items:center;gap:10px;font:700 20px var(--serif);text-decoration:none;flex:none}
 .mark{display:inline-flex;gap:3px;align-items:flex-end;height:20px}
@@ -49,19 +48,16 @@ h1 em{font-style:italic;color:var(--red)}
 .session figcaption{font:400 12px var(--mono);color:var(--dim);padding:6px 10px;border-top:1px solid var(--line)}
 .quote{font:italic 500 clamp(18px,2.6vw,24px) var(--serif);color:var(--dim);margin:32px 0 0}
 
-/* HUD */
 .hud{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-bottom:14px}
 .prog{flex:1 1 220px;min-width:0;font:500 12px var(--mono)}
 .prog>span{display:block;margin-bottom:4px}
 .bar{height:12px;border:2px solid var(--ink);background:var(--paper2)}
 .bar i{display:block;height:100%;width:0;background:var(--teal);transition:width .4s}
 
-/* TREE: fan (wide) */
 .tree-wrap{container-type:inline-size;position:relative}
 .fan{position:relative;width:100%;aspect-ratio:1500/840;background:
   radial-gradient(circle at 50% 92%,var(--paper2),transparent 62%);border:2px solid var(--ink);overflow:hidden;
   }
-/* The camera only translates (never scales) and tree.js lands it on whole device pixels. No will-change anywhere. */
 .fan .stage{position:absolute;inset:0;transition:transform .9s cubic-bezier(.2,.8,.2,1)}
 .fan svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .fan .ln{stroke-width:2.5;stroke-linecap:round;opacity:.28;transition:opacity .4s,stroke-width .4s}
@@ -78,7 +74,6 @@ h1 em{font-style:italic;color:var(--red)}
 @keyframes fa{0%,100%{translate:0 0}50%{translate:3px -7px}}
 @keyframes fb{0%,100%{translate:0 0}50%{translate:-4px 6px}}
 
-/* TREE: tabs + list (narrow) */
 .tabs{display:none;gap:8px;overflow-x:auto;padding:4px 2px 10px;margin:0 -2px;scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{flex:none;scroll-snap-align:start;font:500 13px var(--mono);padding:8px 12px;min-height:40px;border:2px solid var(--c);background:var(--paper2);color:var(--ink);cursor:pointer}
@@ -100,7 +95,6 @@ h1 em{font-style:italic;color:var(--red)}
 .detail p{margin:6px 0 0;max-width:70ch}
 @media (max-width:880px){.detail{display:none}}
 
-/* how */
 .steps{list-style:none;counter-reset:s;margin:0 0 24px;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
 .steps li{counter-increment:s;border:2px solid var(--ink);background:var(--paper2);padding:14px 16px;display:flex;flex-direction:column;gap:4px}
 .steps li::before{content:"0" counter(s);font:500 12px var(--mono);color:var(--red)}
@@ -108,14 +102,12 @@ h1 em{font-style:italic;color:var(--red)}
 .steps span{font-size:14px;color:var(--dim)}
 .code{margin:0;padding:16px 18px;background:var(--ink);color:#e9e2cf;font:400 14px/1.7 var(--mono);overflow-x:auto;border:2px solid var(--ink);white-space:pre}
 
-/* install */
 .os{display:flex;gap:0;margin-bottom:-2px;flex-wrap:wrap}
 .os button{font:500 14px var(--mono);padding:10px 16px;min-height:44px;border:2px solid var(--ink);background:var(--paper);cursor:pointer}
 .os button[aria-selected="true"]{background:var(--ink);color:var(--paper)}
 .cmds{position:relative}
 .copy{position:absolute;right:10px;top:10px}
 
-/* safety */
 .two{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:24px}
 .two>div{border:2px solid var(--ink);padding:16px 20px;background:var(--paper2)}
 .two .warn{border-color:var(--red);box-shadow:inset 6px 0 0 var(--red)}
@@ -127,7 +119,6 @@ h1 em{font-style:italic;color:var(--red)}
 
 .foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;padding:20px var(--pad);border-top:2px solid var(--ink);font:400 13px var(--mono);color:var(--dim)}
 
-/* breakpoints */
 @media (max-width:900px){.steps{grid-template-columns:repeat(2,1fr)}}
 @media (max-width:640px){
   .two{grid-template-columns:1fr}

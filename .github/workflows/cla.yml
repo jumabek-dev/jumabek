@@ -16,7 +16,6 @@ jobs:
       statuses: write
     steps:
       - name: check or record the signature
-        # Only acts on PRs and on the one comment that signs; every other comment is ignored.
         if: >
           (github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')
           || github.event_name == 'pull_request_target'
@@ -24,8 +23,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          # Signatures live on a branch of this repository, so there is no second
-          # repo to keep in sync and no personal token to leak.
           branch: cla-signatures
           path-to-signatures: signatures/version1/cla.json
           path-to-document: https://github.com/jumabek-dev/jumabek/blob/main/CONTRIBUTING.md
@@ -34,7 +31,6 @@ jobs:
             Agreement before it can merge — it is what keeps the option of adjusting
             the license split later without tracking down every past contributor.
             The reasoning is in CONTRIBUTING.md.
-
 
             To sign, comment on this pull request with exactly:
           custom-pr-sign-comment: "I have read the CLA Document and I hereby sign the CLA"

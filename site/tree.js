@@ -50,8 +50,6 @@
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`); stage.appendChild(svg);
 
-  // Start from an ellipse (labels are wide), then let boxes push each other apart
-  // so no two labels overlap at any branch or radius. Lines follow the final spots.
   const P = B.map((b, bi) => b.n.map((nd, ni) => {
     const a = ANG[bi] * Math.PI / 180, r = RAD[ni];
     return { x: CX + r * 1.15 * Math.cos(a), y: CY - r * 1.1 * Math.sin(a), w: nd[0].length * 9.6 + 30, h: 42 };
@@ -75,7 +73,6 @@
   }
   const pos = (bi, ni) => [P[bi][ni].x, P[bi][ni].y];
 
-  // root
   const root = document.createElement('button');
   root.className = 'nd root'; root.textContent = 'JUMA'; root.type = 'button';
   root.style.left = CX / W * 100 + '%'; root.style.top = CY / H * 100 + '%';
@@ -103,7 +100,6 @@
     lines.push(ls);
   });
 
-  // tabs + list (narrow layout)
   B.forEach((b, bi) => {
     const t = document.createElement('button');
     t.type = 'button'; t.role = 'tab'; t.textContent = b.tag; t.style.setProperty('--c', b.col);
@@ -135,7 +131,6 @@
       el.classList.toggle('seen', seen.has(el.dataset.b + ':' + el.dataset.n));
     });
     lines.forEach((ls, i) => ls.forEach((l, k) => l.classList.toggle('on', i === bi && k <= ni)));
-    // camera: pan toward the branch (no scaling, no transform)
     const [x, y] = pos(bi, 2);
     pan(((W / 2) - (x + CX) / 2) * 0.12, ((H / 2) - (y + CY) / 2) * 0.12);
     const nd = B[bi].n[ni];
@@ -169,7 +164,6 @@
   };
   $('#reset').onclick = () => { stopTour(); reset(); };
 
-  // keyboard: arrows move along a branch
   document.addEventListener('keydown', (e) => {
     if (!picked || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
     if (!e.target.closest || !e.target.closest('#treewrap')) return;
@@ -180,7 +174,6 @@
     choose(bi, ni);
   });
 
-  // install tabs
   document.querySelectorAll('.os button').forEach((b) => b.onclick = () => {
     document.querySelectorAll('.os button').forEach((x) => x.setAttribute('aria-selected', x === b));
     document.querySelectorAll('.cmds pre').forEach((p) => p.hidden = p.dataset.for !== b.dataset.os);
@@ -191,12 +184,9 @@
     setTimeout(() => (e.target.textContent = 'Copy'), 1500);
   };
 
-  // Whole-pixel base positions: left/top and integer margins centre each node (no translate(-50%)).
-  // The idle drift is a CSS keyframe animation (smooth, compositor-driven); the camera is a
-  // translate-only pan that settles on whole device pixels. Nothing is ever scaled.
   const dpr = () => window.devicePixelRatio || 1;
   const snap = (v) => Math.round(v * dpr()) / dpr();
-  let camT = null; // pan target in design units, or null
+  let camT = null;
   function camPx() {
     const f = fan.clientWidth / W;
     return camT ? `translate(${snap(camT[0] * f)}px,${snap(camT[1] * f)}px)` : '';
@@ -212,7 +202,7 @@
   }
   function pan(tx, ty) {
     camT = tx || ty ? [tx, ty] : null;
-    stage.style.transform = camPx(); // target is already on whole device pixels; the CSS transition eases there
+    stage.style.transform = camPx();
   }
   root.dataset.fx = CX / W; root.dataset.fy = CY / H;
   fanNodes.forEach((el) => {
