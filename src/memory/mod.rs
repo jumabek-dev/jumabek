@@ -11,6 +11,7 @@ use chrono::Utc;
 use rusqlite::{Connection, params};
 use tokio::sync::Mutex;
 
+use crate::core::usage::{Composition, Usage};
 use crate::error::{JumabekError, JumabekResult};
 
 const EMBED_BATCH: usize = 64;
@@ -113,6 +114,53 @@ pub struct Spending {
     pub cache_write: u32,
     pub turns_that_reported_caching: u32,
     pub guessed_in: u32,
+    pub estimated_turns: u32,
+}
+
+pub struct TurnUsage<'a> {
+    pub agent_id: &'a str,
+    pub task_id: &'a str,
+    pub role: &'a str,
+    pub model: &'a str,
+    pub protocol: &'a str,
+    pub reported: Option<&'a Usage>,
+    pub estimated_in: u32,
+    pub estimated_out: u32,
+    pub composition: Composition,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleUsage {
+    pub role: String,
+    pub turns: u32,
+    pub input: u32,
+    pub output: u32,
+    pub cache_read: u32,
+    pub cache_input: u32,
+    pub estimated_turns: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentUsage {
+    pub agent_id: String,
+    pub role: String,
+    pub turns: u32,
+    pub input: u32,
+    pub output: u32,
+    pub estimated_turns: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageReport {
+    pub turns: u32,
+    pub input: u32,
+    pub output: u32,
+    pub cache_read: u32,
+    pub cache_input: u32,
+    pub estimated_turns: u32,
+    pub roles: Vec<RoleUsage>,
+    pub last: Option<Composition>,
+    pub average: Option<Composition>,
 }
 
 pub struct Memory {
@@ -308,58 +356,182 @@ impl Memory {
         Ok(rows)
     }
 
-    pub async fn log_usage(
-        &self,
-        task_id: &str,
-        model: &str,
-        protocol: &str,
-        usage: &crate::core::usage::Usage,
-        guessed_in: u32,
-    ) -> JumabekResult<()> {
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "INSERT INTO token_usage (session_id, task_id, model, protocol, counted_in,
-                                      counted_out, cache_read, cache_write, guessed_in, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                self.session_id(),
-                task_id,
-                model,
-                protocol,
+    pub async fn log_usage(&self, turn: &TurnUsage<'_>) -> JumabekResult<()> {
+        let (input, output, cache_read, cache_write, reported) = match turn.reported {
+            Some(usage) => (
                 usage.billed_input(),
                 usage.output,
                 usage.cache_read,
                 usage.cache_write,
-                guessed_in,
+                1,
+            ),
+            None => (turn.estimated_in, turn.estimated_out, None, None, 0),
+        };
+
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO token_usage (session_id, task_id, agent_id, role, model, protocol,
+                                      counted_in, counted_out, cache_read, cache_write,
+                                      guessed_in, reported, c_prompt, c_skills, c_context,
+                                      c_other, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                self.session_id(),
+                turn.task_id,
+                turn.agent_id,
+                turn.role,
+                turn.model,
+                turn.protocol,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                turn.estimated_in,
+                reported,
+                turn.composition.prompt,
+                turn.composition.skills,
+                turn.composition.context,
+                turn.composition.other,
                 Utc::now().to_rfc3339(),
             ],
         )?;
         Ok(())
     }
 
-    pub async fn usage_since(&self, since: &str) -> JumabekResult<(u32, u32, u32)> {
+    pub async fn usage_report(&self, since: &str) -> JumabekResult<UsageReport> {
         let conn = self.conn.lock().await;
-        let row = conn.query_row(
-            "SELECT count(*), coalesce(sum(counted_in), 0), coalesce(sum(counted_out), 0)
-               FROM token_usage WHERE created_at >= ?1",
+
+        let columns = "count(*), coalesce(sum(counted_in), 0), coalesce(sum(counted_out), 0),
+                       coalesce(sum(coalesce(cache_read, 0)), 0),
+                       coalesce(sum(CASE WHEN cache_read IS NOT NULL THEN counted_in ELSE 0 END), 0),
+                       coalesce(sum(reported = 0), 0)";
+        let read = |row: &rusqlite::Row<'_>, from: usize| -> rusqlite::Result<[u32; 6]> {
+            let mut figures = [0u32; 6];
+            for (at, figure) in figures.iter_mut().enumerate() {
+                *figure = row.get::<_, i64>(from + at)? as u32;
+            }
+            Ok(figures)
+        };
+
+        let [
+            turns,
+            input,
+            output,
+            cache_read,
+            cache_input,
+            estimated_turns,
+        ] = conn.query_row(
+            &format!("SELECT {columns} FROM token_usage WHERE created_at >= ?1"),
             params![since],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u32,
-                    row.get::<_, i64>(1)? as u32,
-                    row.get::<_, i64>(2)? as u32,
-                ))
-            },
+            |row| read(row, 0),
         )?;
-        Ok(row)
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT role, {columns} FROM token_usage WHERE created_at >= ?1
+              GROUP BY role ORDER BY sum(counted_in) DESC, role"
+        ))?;
+        let roles = stmt
+            .query_map(params![since], |row| {
+                let [
+                    turns,
+                    input,
+                    output,
+                    cache_read,
+                    cache_input,
+                    estimated_turns,
+                ] = read(row, 1)?;
+                Ok(RoleUsage {
+                    role: row.get(0)?,
+                    turns,
+                    input,
+                    output,
+                    cache_read,
+                    cache_input,
+                    estimated_turns,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let composition = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Composition> {
+            Ok(Composition {
+                prompt: row.get::<_, f64>(0)? as u32,
+                skills: row.get::<_, f64>(1)? as u32,
+                context: row.get::<_, f64>(2)? as u32,
+                other: row.get::<_, f64>(3)? as u32,
+            })
+        };
+        let measured = "c_prompt + c_skills + c_context + c_other > 0";
+
+        let last = conn
+            .query_row(
+                &format!(
+                    "SELECT c_prompt, c_skills, c_context, c_other FROM token_usage
+                      WHERE created_at >= ?1 AND {measured} ORDER BY id DESC LIMIT 1"
+                ),
+                params![since],
+                composition,
+            )
+            .ok();
+        let average = conn
+            .query_row(
+                &format!(
+                    "SELECT avg(c_prompt), avg(c_skills), avg(c_context), avg(c_other)
+                       FROM token_usage WHERE created_at >= ?1 AND {measured}"
+                ),
+                params![since],
+                composition,
+            )
+            .ok();
+
+        Ok(UsageReport {
+            turns,
+            input,
+            output,
+            cache_read,
+            cache_input,
+            estimated_turns,
+            roles,
+            last,
+            average,
+        })
+    }
+
+    pub async fn agent_spending(&self, limit: u32) -> JumabekResult<Vec<AgentUsage>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, role, count(*), sum(counted_in), sum(counted_out), sum(reported = 0)
+               FROM token_usage
+              WHERE agent_id != ''
+              GROUP BY agent_id, role
+              ORDER BY sum(counted_in) DESC
+              LIMIT ?1",
+        )?;
+
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok(AgentUsage {
+                    agent_id: row.get(0)?,
+                    role: row.get(1)?,
+                    turns: row.get::<_, i64>(2)? as u32,
+                    input: row.get::<_, i64>(3)? as u32,
+                    output: row.get::<_, i64>(4)? as u32,
+                    estimated_turns: row.get::<_, i64>(5)? as u32,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows)
     }
 
     pub async fn spending(&self) -> JumabekResult<Vec<Spending>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT model, protocol, count(*), sum(counted_in), sum(counted_out),
+            "SELECT model, protocol, count(*),
+                    sum(CASE WHEN reported = 1 THEN counted_in ELSE 0 END),
+                    sum(CASE WHEN reported = 1 THEN counted_out ELSE 0 END),
                     sum(coalesce(cache_read, 0)), sum(coalesce(cache_write, 0)),
-                    sum(cache_read IS NOT NULL), sum(guessed_in)
+                    sum(cache_read IS NOT NULL), sum(guessed_in), sum(reported = 0)
                FROM token_usage
               GROUP BY model, protocol
               ORDER BY sum(counted_in) DESC",
@@ -377,6 +549,7 @@ impl Memory {
                     cache_write: row.get::<_, i64>(6)? as u32,
                     turns_that_reported_caching: row.get::<_, i64>(7)? as u32,
                     guessed_in: row.get::<_, i64>(8)? as u32,
+                    estimated_turns: row.get::<_, i64>(9)? as u32,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -518,6 +691,30 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
         for column in ["title", "summary", "keywords"] {
             if !have.iter().any(|name| name == column) {
                 conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {} TEXT", column))?;
+            }
+        }
+    }
+
+    let mut stmt = conn.prepare("PRAGMA table_info(token_usage)")?;
+    let have: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !have.is_empty() {
+        for (column, definition) in [
+            ("agent_id", "TEXT NOT NULL DEFAULT ''"),
+            ("role", "TEXT NOT NULL DEFAULT ''"),
+            ("reported", "INTEGER NOT NULL DEFAULT 1"),
+            ("c_prompt", "INTEGER NOT NULL DEFAULT 0"),
+            ("c_skills", "INTEGER NOT NULL DEFAULT 0"),
+            ("c_context", "INTEGER NOT NULL DEFAULT 0"),
+            ("c_other", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !have.iter().any(|name| name == column) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE token_usage ADD COLUMN {} {}",
+                    column, definition
+                ))?;
             }
         }
     }
@@ -877,5 +1074,131 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(hidden, vec![0, 1]);
+    }
+
+    async fn opened(name: &str) -> (Memory, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "jumabek-usage-{}-{}.db",
+            name,
+            uuid::Uuid::new_v4()
+        ));
+        (Memory::open(&path, "cli").await.expect("memory"), path)
+    }
+
+    fn turn<'a>(role: &'a str, reported: Option<&'a Usage>) -> TurnUsage<'a> {
+        TurnUsage {
+            agent_id: "agent-1",
+            task_id: "task-1",
+            role,
+            model: "m",
+            protocol: "openai",
+            reported,
+            estimated_in: 1_000,
+            estimated_out: 40,
+            composition: Composition {
+                prompt: 600,
+                skills: 100,
+                context: 200,
+                other: 100,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_input_tokens_are_recorded_when_the_provider_reports_them() {
+        let (memory, path) = opened("cached").await;
+        let usage = crate::core::usage::parse(
+            r#"{"usage":{"prompt_tokens":1024,"completion_tokens":8,
+                         "prompt_tokens_details":{"cached_tokens":900}}}"#,
+        )
+        .unwrap();
+
+        memory
+            .log_usage(&turn("reader", Some(&usage)))
+            .await
+            .unwrap();
+        let report = memory.usage_report("").await.unwrap();
+
+        assert_eq!(report.cache_read, 900);
+        assert_eq!(report.input, 1024);
+        assert_eq!(
+            report.cache_input, 1024,
+            "the share cached needs what was sent"
+        );
+        assert_eq!(report.roles[0].cache_read, 900);
+        assert_eq!(report.estimated_turns, 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_turn_the_provider_did_not_count_is_kept_as_an_estimate_and_says_so() {
+        let (memory, path) = opened("estimated").await;
+
+        memory.log_usage(&turn("doer", None)).await.unwrap();
+        let report = memory.usage_report("").await.unwrap();
+
+        assert_eq!((report.turns, report.input, report.output), (1, 1_000, 40));
+        assert_eq!(report.estimated_turns, 1);
+        assert_eq!(report.roles[0].estimated_turns, 1);
+        assert_eq!(
+            report.cache_input, 0,
+            "a guess was offered as a cache figure"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_report_splits_tokens_by_role_and_keeps_the_last_turns_composition() {
+        let (memory, path) = opened("roles").await;
+        let usage = Usage {
+            input: 500,
+            output: 20,
+            cache_read: None,
+            cache_write: None,
+        };
+
+        memory
+            .log_usage(&turn("reader", Some(&usage)))
+            .await
+            .unwrap();
+        memory.log_usage(&turn("doer", Some(&usage))).await.unwrap();
+        memory.log_usage(&turn("doer", Some(&usage))).await.unwrap();
+        let report = memory.usage_report("").await.unwrap();
+
+        let doer = report.roles.iter().find(|r| r.role == "doer").unwrap();
+        assert_eq!((doer.turns, doer.input, doer.output), (2, 1_000, 40));
+        assert_eq!(report.roles.len(), 2);
+        assert_eq!(report.last.unwrap().prompt, 600);
+        assert_eq!(report.average.unwrap().context, 200);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_database_from_before_roles_were_tracked_keeps_its_rows_and_gains_the_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE token_usage (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
+                 task_id TEXT, model TEXT NOT NULL, protocol TEXT NOT NULL,
+                 counted_in INTEGER NOT NULL, counted_out INTEGER NOT NULL,
+                 cache_read INTEGER, cache_write INTEGER, guessed_in INTEGER NOT NULL,
+                 created_at TEXT NOT NULL);
+             INSERT INTO token_usage (session_id, model, protocol, counted_in, counted_out,
+                                      guessed_in, created_at)
+                 VALUES (1, 'm', 'openai', 700, 30, 650, 'then');
+             PRAGMA user_version = 12;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let (role, reported, counted): (String, i64, i64) = conn
+            .query_row(
+                "SELECT role, reported, counted_in FROM token_usage",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((role.as_str(), reported, counted), ("", 1, 700));
     }
 }

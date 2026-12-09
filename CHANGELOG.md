@@ -1,5 +1,37 @@
 # Changelog
 
+## 3.0.1
+
+### Changed
+
+- Every agent no longer reads the whole `prompt.md` on every turn. Sections of the file are marked
+  for the roles that need them (`<!-- roles: builder -->`, `<!-- actions: SpawnAgent -->`,
+  `<!-- all -->`; the notes at the top of `prompt.md` explain them), and each role is sent only its
+  own. The parts about writing skills go to the builder alone, scheduling to the orchestrator, and
+  a thinker gets little more than the answer format. The actions a role is told about follow from
+  its powers, so they stay correct when a role changes. A role you define yourself
+  still gets the whole file, and a `prompt.md` with no markers is sent whole to everyone, so an
+  edited copy keeps working. Upgrades still never overwrite a `prompt.md` you have edited.
+- The skills sent to an agent are only the ones it may call: a reader and the orchestrator see
+  every skill's name and its read-only methods, a thinker none, and a job or sub-agent under a grant
+  only the skills the grant names. Skills are listed in a fixed order, and a method with no argument
+  text no longer carries an empty field.
+- The `capabilities` an agent receives each turn list only the actions its role may use, and the
+  core now refuses any other action from a built-in role with a `[ROLE ...]` result. A doer and a
+  builder may spawn and message sub-agents and use the session topics; a reader and a thinker may
+  use the board. Only the orchestrator and a doer may Remember.
+- A provider that rejects structured output (`response_format`, as Ollama Cloud does) is no longer
+  an error: the request is repeated without it, and the endpoint is not asked with it again for the
+  rest of the session. A fallback no longer uses up one of the `retry_max_retries` attempts.
+
+### Added
+
+- Token use by role. `/status` in the cockpit and `jumabek tokens` show, per role, the turns and
+  input and output tokens, the share of input the provider served from its cache, and the makeup of
+  the last turn and of the average one: system prompt, skills, conversation and summaries, other. A
+  figure the provider did not report is estimated here and marked `~`. Older databases gain the
+  columns on first start (schema 13).
+
 ## 3.0.0
 
 ### Breaking changes

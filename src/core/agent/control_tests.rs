@@ -778,7 +778,7 @@ async fn a_job_can_tell_the_root_something_without_ending() {
     let rig = rig(vec![]).await;
     let root_task = rig.agent.new_task("t", "x".to_string()).await;
 
-    let mut job = rig.agent.new_task("job-run", "do it".to_string()).await;
+    let mut job = task_as(&rig.agent, roles::DOER).await;
     job.agent_id = "job:5".to_string();
     rig.agent
         .register_task(&job, None, AgentState::Running)
@@ -809,7 +809,7 @@ async fn a_job_can_tell_the_root_something_without_ending() {
 #[tokio::test]
 async fn the_root_has_nobody_to_notify() {
     let rig = rig(vec![]).await;
-    let root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
+    let root = task_as(&rig.agent, roles::DOER).await;
 
     let said = told(
         &rig.agent,

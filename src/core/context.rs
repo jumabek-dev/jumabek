@@ -1,4 +1,7 @@
+use crate::core::prompt_sections;
+use crate::core::roles::Role;
 use crate::core::task::{LlmMessage, TaskObject};
+use crate::core::usage::Composition;
 use crate::error::{JumabekError, JumabekResult};
 use crate::memory::StoredMessage;
 use crate::token_counter;
@@ -22,6 +25,7 @@ pub struct BuiltContext {
     pub messages: Vec<LlmMessage>,
     pub total_tokens: usize,
     pub trimmed_messages: usize,
+    pub composition: Composition,
 }
 
 impl ContextBuilder {
@@ -32,9 +36,9 @@ impl ContextBuilder {
         }
     }
 
-    pub fn rescaled(&self, context_token_limit: u32) -> Self {
+    pub fn for_turn(&self, context_token_limit: u32, role: &Role) -> Self {
         ContextBuilder {
-            system_prompt: self.system_prompt.clone(),
+            system_prompt: prompt_sections::render(&self.system_prompt, role),
             budget: context_token_limit as usize * BUDGET_PERCENT / 100,
         }
     }
@@ -169,6 +173,8 @@ impl ContextBuilder {
             messages.push(LlmMessage::new("system", profile.volatile.clone()));
         }
 
+        let preamble = messages.len();
+
         for block in blocks {
             messages.push(LlmMessage::new("user", block.clone()));
         }
@@ -185,17 +191,35 @@ impl ContextBuilder {
         }
 
         messages.extend(kept);
+        let carried = messages.len();
         messages.push(LlmMessage::new("user", current_json));
 
-        let total_tokens = messages
-            .iter()
-            .map(|m| token_counter::count_message(&m.role, &m.content))
-            .sum();
+        let cost = |m: &LlmMessage| token_counter::count_message(&m.role, &m.content);
+        let total_tokens: usize = messages.iter().map(cost).sum();
+
+        let prompt = cost(&messages[0]);
+        let skills = serde_json::to_string(&current.skills)
+            .map(|json| token_counter::count_message("user", &json))
+            .unwrap_or(0);
+        let context = messages[preamble..carried].iter().map(cost).sum::<usize>()
+            + token_counter::count_message("user", &current.message)
+            + current
+                .system_response
+                .as_deref()
+                .map(|text| token_counter::count_message("user", text))
+                .unwrap_or(0);
+        let other = total_tokens.saturating_sub(prompt + skills + context);
 
         Ok(BuiltContext {
             messages,
             total_tokens,
             trimmed_messages,
+            composition: Composition {
+                prompt: prompt as u32,
+                skills: skills as u32,
+                context: context as u32,
+                other: other as u32,
+            },
         })
     }
 }
@@ -397,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn rescaled_changes_the_budget_but_keeps_the_prompt() {
+    fn a_turn_changes_the_budget_but_keeps_a_prompt_without_markers() {
         let huge = "fact ".repeat(20_000);
         let narrow = ContextBuilder::new("short", 1_000);
         assert!(
@@ -406,13 +430,78 @@ mod tests {
                 .is_err()
         );
 
-        let widened = narrow.rescaled(200_000);
+        let widened = narrow.for_turn(200_000, &role("doer"));
         assert!(
             widened
                 .build_with_profile(&[], &task_object(), &stable(&huge))
                 .is_ok()
         );
         assert_eq!(widened.system_prompt, narrow.system_prompt);
+    }
+
+    fn role(name: &str) -> Role {
+        let config: crate::configs::Config =
+            toml::from_str("[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://x'\n[agent]\n")
+                .expect("the test config did not parse");
+        crate::core::roles::resolve(&config, name).expect("the role does not exist")
+    }
+
+    #[test]
+    fn the_system_prompt_is_byte_identical_across_turns() {
+        let builder = ContextBuilder::new(crate::core::prompt_version::RELEASE, 200_000);
+        let history = vec![
+            stored(1, "t-1", "user", "открой файл"),
+            stored(2, "t-1", "assistant", "открываю"),
+        ];
+        let profile = stable("олжас — alias: балык");
+        let mut later = task_object();
+        later.iteration = 7;
+        later.fix_iteration = 2;
+        later.system_info.current_time = "2026-07-28T09:41:17+05:00".to_string();
+        later.system_response = Some("[SUBAGENT] done, 41 files".to_string());
+
+        for name in ["orchestrator", "reader", "thinker", "doer", "builder"] {
+            let role = role(name);
+            let first = builder
+                .for_turn(100_000, &role)
+                .build_with_profile(&history, &task_object(), &profile)
+                .unwrap();
+            let second = builder
+                .for_turn(100_000, &role)
+                .build_with_profile(&history, &later, &profile)
+                .unwrap();
+
+            let (fixed_first, last_first) = first.messages.split_at(first.messages.len() - 1);
+            let (fixed_second, last_second) = second.messages.split_at(second.messages.len() - 1);
+            assert_eq!(
+                fixed_first, fixed_second,
+                "the {name}'s cacheable prefix moved between turns"
+            );
+            assert_ne!(last_first, last_second, "the test proved nothing");
+        }
+    }
+
+    #[test]
+    fn the_measured_parts_of_a_turn_add_up_to_the_whole() {
+        let mut task = task_object();
+        task.skills = vec![crate::core::task::TaskObjectSkill {
+            name: "shell_executor".to_string(),
+            description: "runs commands".to_string(),
+            available_methods: Vec::new(),
+        }];
+        task.system_response = Some("a long result ".repeat(40));
+        let history = vec![stored(1, "t-1", "user", "открой файл")];
+
+        let built = ContextBuilder::new("the system prompt", 10_000)
+            .build_with_profile(&history, &task, &stable("a pinned fact"))
+            .unwrap();
+        let parts = built.composition;
+
+        assert_eq!(
+            (parts.prompt + parts.skills + parts.context + parts.other) as usize,
+            built.total_tokens
+        );
+        assert!(parts.skills > 0 && parts.context > 0 && parts.prompt > 0);
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub struct LlmClient {
     initial_delay_ms: u64,
     cache_markers: std::sync::Arc<std::sync::atomic::AtomicBool>,
     streaming: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    unstructured: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +99,21 @@ impl LlmClient {
             initial_delay_ms: config.llm.retry_initial_delay_ms,
             cache_markers: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             streaming: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            unstructured: std::sync::Arc::default(),
         })
+    }
+
+    fn lacks_structured_output(&self, target: &RequestTarget) -> bool {
+        self.unstructured
+            .lock()
+            .map(|seen| seen.contains(&structured_key(target)))
+            .unwrap_or(false)
+    }
+
+    fn note_no_structured_output(&self, target: &RequestTarget) {
+        if let Ok(mut seen) = self.unstructured.lock() {
+            seen.insert(structured_key(target));
+        }
     }
 
     pub async fn ask_as(
@@ -147,25 +162,32 @@ impl LlmClient {
             .cache_markers
             .load(std::sync::atomic::Ordering::Relaxed);
         let mut flowing = self.streaming.load(std::sync::atomic::Ordering::Relaxed);
-        let mut body = self.body_for(messages, target, marking, flowing);
+        let mut target = target.clone();
+        if target.structured_output && self.lacks_structured_output(&target) {
+            target.structured_output = false;
+        }
+        let mut body = self.body_for(messages, &target, marking, flowing);
 
         let mut last_error = JumabekError::LlmUnavailable("no attempt was made".to_string());
+        let mut attempt = 0;
 
-        for attempt in 0..self.max_retries {
+        while attempt < self.max_retries {
             let outcome = if flowing {
-                self.attempt_streaming(&body, target, watcher.as_ref())
+                self.attempt_streaming(&body, &target, watcher.as_ref())
                     .await
             } else {
-                self.attempt(&body, target).await
+                self.attempt(&body, &target).await
             };
 
             match outcome {
                 Ok(answer) => return Ok(answer),
-                Err(AttemptError::Fatal(e)) if marking && refused_the_marker(&e) => {
+                Err(AttemptError::Fatal(e))
+                    if marking && refused_the_marker(&e) && !refused_structured_output(&e) =>
+                {
                     self.cache_markers
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     marking = false;
-                    body = self.body_for(messages, target, false, flowing);
+                    body = self.body_for(messages, &target, false, flowing);
                     last_error = e;
                     continue;
                 }
@@ -173,7 +195,16 @@ impl LlmClient {
                     self.streaming
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     flowing = false;
-                    body = self.body_for(messages, target, marking, false);
+                    body = self.body_for(messages, &target, marking, false);
+                    last_error = e;
+                    continue;
+                }
+                Err(AttemptError::Fatal(e))
+                    if target.structured_output && refused_structured_output(&e) =>
+                {
+                    self.note_no_structured_output(&target);
+                    target.structured_output = false;
+                    body = self.body_for(messages, &target, marking, flowing);
                     last_error = e;
                     continue;
                 }
@@ -181,8 +212,9 @@ impl LlmClient {
                 Err(AttemptError::Retryable(e)) => last_error = e,
             }
 
-            if attempt + 1 < self.max_retries {
-                let delay = Duration::from_millis(self.initial_delay_ms * (attempt as u64 + 1));
+            attempt += 1;
+            if attempt < self.max_retries {
+                let delay = Duration::from_millis(self.initial_delay_ms * attempt as u64);
                 tokio::time::sleep(delay).await;
             }
         }
@@ -502,6 +534,23 @@ fn build_anthropic_body(
     }
 
     body
+}
+
+fn structured_key(target: &RequestTarget) -> String {
+    format!("{}|{}", target.endpoint, target.model)
+}
+
+fn refused_structured_output(error: &JumabekError) -> bool {
+    let text = error.to_string().to_lowercase();
+    [
+        "response_format",
+        "json_schema",
+        "structured output",
+        "structured_output",
+        "tool_choice",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
 }
 
 fn refused_the_flow(error: &JumabekError) -> bool {
@@ -1073,6 +1122,118 @@ mod tests {
 
         assert_eq!(body["tool_choice"]["name"], "agent_response");
         assert_eq!(body["tools"][0]["name"], "agent_response");
+    }
+
+    #[test]
+    fn an_error_naming_the_response_format_is_a_structured_output_refusal() {
+        assert!(refused_structured_output(&JumabekError::LlmUnavailable(
+            "400 Bad Request: response_format is not supported".to_string()
+        )));
+        assert!(refused_structured_output(&JumabekError::LlmUnavailable(
+            "422: Structured Output is unavailable for this model".to_string()
+        )));
+        assert!(!refused_structured_output(&JumabekError::LlmUnavailable(
+            "401 — bad api key".to_string()
+        )));
+    }
+
+    async fn serving_no_structured_output() -> (String, std::sync::Arc<std::sync::Mutex<Vec<bool>>>)
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+        let noted = std::sync::Arc::clone(&seen);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let noted = std::sync::Arc::clone(&noted);
+
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut chunk = [0u8; 4096];
+
+                    loop {
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        received.extend_from_slice(&chunk[..read]);
+
+                        let text = String::from_utf8_lossy(&received).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let length = head
+                                .to_lowercase()
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if body.len() >= length {
+                                break;
+                            }
+                        }
+                    }
+
+                    let structured = String::from_utf8_lossy(&received).contains("response_format");
+                    noted.lock().unwrap().push(structured);
+
+                    let (status, body) = if structured {
+                        (
+                            "400 Bad Request",
+                            serde_json::json!({"error": {"message":
+                                "response_format is not supported by this provider"}}),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            serde_json::json!({"choices": [{"message": {"role": "assistant",
+                                "content": "{\"message\":\"hi\",\"is_done\":true,\"actions\":[]}"}}]}),
+                        )
+                    };
+                    let body = body.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}/v1/chat/completions"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_rejected_structured_output_request_is_retried_without_it() {
+        let (endpoint, seen) = serving_no_structured_output().await;
+        let config: Config = toml::from_str(
+            "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://x'\nretry_max_retries = 1\n[agent]\n",
+        )
+        .expect("the test config did not parse");
+        let client = LlmClient::new(&config).unwrap();
+        let mut asking = target(Protocol::OpenAi);
+        asking.endpoint = endpoint;
+        asking.structured_output = true;
+        let messages = vec![LlmMessage::new("user", "hi")];
+
+        let answer = client
+            .request(&messages, &asking, None)
+            .await
+            .expect("the refusal was passed on instead of being worked around");
+        assert!(answer.content.contains("\"is_done\":true"));
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
+
+        client.request(&messages, &asking, None).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![true, false, false],
+            "an endpoint that refused the schema was asked with it again"
+        );
     }
 
     #[test]

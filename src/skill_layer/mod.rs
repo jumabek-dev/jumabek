@@ -13,18 +13,18 @@ pub fn current_caller() -> Option<String> {
     CALLER.try_with(|id| id.clone()).ok()
 }
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use jumabek_sdk::{ModuleMetadata, SkillModule};
 
 pub struct SkillRegistry {
-    skills: HashMap<String, Box<dyn SkillModule>>,
+    skills: BTreeMap<String, Box<dyn SkillModule>>,
 }
 
 impl SkillRegistry {
     pub fn new() -> Self {
         SkillRegistry {
-            skills: HashMap::new(),
+            skills: BTreeMap::new(),
         }
     }
 

@@ -39,11 +39,38 @@ impl Powers {
     }
 }
 
+type Group = &'static [&'static str];
+
+const BASICS: Group = &[
+    "RespondToUser",
+    "RequestData",
+    "PromptToUser",
+    "AnswerAgent",
+];
+const REPORTING: Group = &["NotifyParent"];
+const MEMORY: Group = &["Remember", "Forget"];
+const ACTING: Group = &["PermissionRequest", "RequestSecret", "SetSetting"];
+const GRANTED: Group = &["RequestGrant"];
+const SPAWNING: Group = &[
+    "SpawnAgent",
+    "MessageAgent",
+    "AgentStatus",
+    "StopAgent",
+    "PauseAgent",
+    "ResumeAgent",
+    "AttachContext",
+    "Decide",
+];
+const BOARD: Group = &["PostToBoard", "AskAgent"];
+const SCHEDULING: Group = &["ScheduleJob", "ManageJobs", "RequestInboxKey"];
+const TOPICS: Group = &["SearchSessions", "ResumeSession", "UpdateSessionSummary"];
+
 struct BuiltIn {
     name: &'static str,
     level: Level,
     powers: Powers,
     prompt: &'static str,
+    groups: &'static [Group],
 }
 
 const BUILT_INS: [BuiltIn; 5] = [
@@ -54,6 +81,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::ReadOnly,
             may_build: false,
         },
+        groups: &[BASICS, MEMORY, ACTING, SPAWNING, BOARD, SCHEDULING, TOPICS],
         prompt: "You plan, talk to the user and delegate. You may look things up with read-only \
                  methods, but anything that changes something goes to a doer, and a new skill \
                  goes to a builder. Pass each helper everything it needs: it knows nothing else.",
@@ -65,6 +93,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::ReadOnly,
             may_build: false,
         },
+        groups: &[BASICS, REPORTING, BOARD],
         prompt: "You only read and watch: fetch, list, search, look. You change nothing. \
                  Report what you found, briefly and exactly.",
     },
@@ -75,6 +104,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::None,
             may_build: false,
         },
+        groups: &[BASICS, REPORTING, BOARD],
         prompt: "You only think and write: draft, summarise, compare, review. You run no skills. \
                  Answer with the finished text, or with a review that lists concrete fixes.",
     },
@@ -82,6 +112,9 @@ const BUILT_INS: [BuiltIn; 5] = [
         name: DOER,
         level: Level::Medium,
         powers: Powers::DOER,
+        groups: &[
+            BASICS, REPORTING, MEMORY, ACTING, GRANTED, SPAWNING, BOARD, TOPICS,
+        ],
         prompt: "You carry out one concrete task with the skills you have, then report what you \
                  did and what came of it. If a review sends you fixes, apply them.",
     },
@@ -92,6 +125,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::Any,
             may_build: true,
         },
+        groups: &[BASICS, REPORTING, ACTING, GRANTED, SPAWNING, BOARD, TOPICS],
         prompt: "You write a new skill (GenerateChunk), get it built and checked, and report its \
                  name and methods. Nobody else may write skills.",
     },
@@ -109,6 +143,25 @@ pub struct Role {
     pub prompt: String,
     pub powers: Powers,
     pub grant: Option<Grant>,
+    pub built_in: bool,
+}
+
+impl Role {
+    pub fn actions(&self) -> Vec<&'static str> {
+        let Some(base) = built_in(&self.name).filter(|_| self.built_in) else {
+            return crate::core::agent::CAPABILITIES.to_vec();
+        };
+
+        crate::core::agent::CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|action| match *action {
+                "ExecuteModule" => self.powers.calls != Calls::None,
+                "GenerateChunk" => self.powers.may_build,
+                other => base.groups.iter().any(|group| group.contains(&other)),
+            })
+            .collect()
+    }
 }
 
 pub fn resolve(config: &Config, name: &str) -> Option<Role> {
@@ -145,6 +198,7 @@ pub fn resolve(config: &Config, name: &str) -> Option<Role> {
         prompt,
         powers: base.map(|b| b.powers).unwrap_or(Powers::DOER),
         grant,
+        built_in: base.is_some(),
     })
 }
 
@@ -204,13 +258,40 @@ pub fn refusal(role: &Role, action: &ActionType, method_read_only: Option<bool>)
             }
         )),
 
-        _ => None,
+        other => {
+            let kind = other.type_name();
+            if role.actions().contains(&kind.as_str()) {
+                None
+            } else {
+                Some(format!(
+                    "[ROLE {}] {} is not allowed: a {} has no such action. Use one of the \
+                     actions you were shown, or report what needs doing instead.",
+                    name.to_uppercase(),
+                    kind,
+                    name
+                ))
+            }
+        }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_action(kind: &str) -> ActionType {
+    serde_json::from_value(serde_json::json!({
+        "type": kind,
+        "module": "tool",
+        "method": "m",
+        "module_name": "x",
+        "chunk_index": 1,
+        "total_chunks": 1,
+    }))
+    .expect("the sample action did not parse")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::agent::CAPABILITIES;
 
     fn config(extra: &str) -> Config {
         let text = format!(
@@ -288,6 +369,73 @@ mod tests {
             assert!(refusal(&role, &chunk(), None).is_some(), "{name} wrote one");
         }
         assert!(refusal(&resolve(&config, BUILDER).unwrap(), &chunk(), None).is_none());
+    }
+
+    #[test]
+    fn every_capability_has_an_action_that_names_itself() {
+        for kind in CAPABILITIES {
+            assert_eq!(sample_action(kind).type_name(), kind);
+        }
+    }
+
+    #[test]
+    fn a_built_in_role_refuses_exactly_the_actions_it_was_not_given() {
+        let config = config("");
+        for name in [ORCHESTRATOR, READER, THINKER, DOER, BUILDER] {
+            let role = resolve(&config, name).unwrap();
+            let allowed = role.actions();
+
+            for kind in CAPABILITIES {
+                let told = refusal(&role, &sample_action(kind), Some(true));
+                assert_eq!(
+                    told.is_none(),
+                    allowed.contains(&kind),
+                    "the {name} and {kind} disagree: {told:?}"
+                );
+                if let Some(told) = told {
+                    assert!(told.starts_with(&format!("[ROLE {}]", name.to_uppercase())));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_may_not_spawn_and_a_doer_may_report_to_the_board() {
+        let config = config("");
+        let spawn = sample_action("SpawnAgent");
+        let post = sample_action("PostToBoard");
+
+        let reader = resolve(&config, READER).unwrap();
+        assert!(refusal(&reader, &spawn, None).is_some());
+        assert!(refusal(&reader, &post, None).is_none());
+
+        let doer = resolve(&config, DOER).unwrap();
+        assert!(refusal(&doer, &spawn, None).is_none());
+    }
+
+    #[test]
+    fn a_role_of_the_users_own_is_refused_no_action_but_writing_a_skill() {
+        let config = config("\n[roles.cook]\nprompt = 'cook'\n");
+        let cook = resolve(&config, "cook").unwrap();
+
+        for kind in CAPABILITIES.iter().filter(|kind| **kind != "GenerateChunk") {
+            assert!(refusal(&cook, &sample_action(kind), Some(true)).is_none());
+        }
+    }
+
+    #[test]
+    fn only_the_orchestrator_and_the_doer_may_remember() {
+        let config = config("");
+        let remember = sample_action("Remember");
+
+        for name in [ORCHESTRATOR, DOER] {
+            let role = resolve(&config, name).unwrap();
+            assert!(refusal(&role, &remember, None).is_none(), "{name}");
+        }
+        for name in [READER, THINKER, BUILDER] {
+            let role = resolve(&config, name).unwrap();
+            assert!(refusal(&role, &remember, None).is_some(), "{name}");
+        }
     }
 
     #[test]

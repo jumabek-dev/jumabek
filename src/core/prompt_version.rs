@@ -153,6 +153,59 @@ mod tests {
     }
 
     #[test]
+    fn a_user_edited_prompt_with_role_markers_is_not_overwritten_on_upgrade() {
+        let sandbox = Sandbox::new("markers-edited");
+        let old = "<!-- all -->\nYou are JumaBek.\n<!-- roles: builder -->\nhow to build";
+        let mine = format!("{old}\n<!-- roles: reader -->\nmy own rule for readers");
+        sandbox.write("prompt.md", &mine);
+        sandbox.write("prompt.md.release", old);
+
+        let status = reconcile_against(
+            &sandbox.prompt(),
+            "<!-- all -->\nYou are JumaBek.\n<!-- roles: doer -->\nhow to do",
+        );
+
+        assert!(matches!(status, Status::NeedsMerge { .. }), "{status:?}");
+        assert_eq!(
+            sandbox.read("prompt.md"),
+            mine,
+            "an edit under a role marker was thrown away"
+        );
+    }
+
+    #[test]
+    fn an_untouched_prompt_is_upgraded_with_its_role_markers_intact() {
+        let sandbox = Sandbox::new("markers-upgraded");
+        sandbox.write("prompt.md", "<!-- all -->\nold");
+        sandbox.write("prompt.md.release", "<!-- all -->\nold");
+        let new = "<!-- all -->\nnew\n<!-- roles: reader, thinker -->\nonly them";
+
+        assert_eq!(reconcile_against(&sandbox.prompt(), new), Status::Updated);
+        assert_eq!(sandbox.read("prompt.md"), new);
+    }
+
+    #[test]
+    fn the_shipped_prompt_marks_which_roles_each_part_is_for() {
+        for marker in [
+            "<!-- roles: orchestrator, builder -->",
+            "<!-- actions: GenerateChunk -->",
+            "<!-- all -->",
+        ] {
+            assert!(
+                RELEASE.contains(marker),
+                "{marker} is missing from prompt.md"
+            );
+        }
+        assert!(
+            RELEASE
+                .lines()
+                .next()
+                .is_some_and(|line| line.trim() == "<!-- doc -->"),
+            "the notes on the markers are not at the top"
+        );
+    }
+
+    #[test]
     fn edits_alone_are_not_worth_a_word() {
         let sandbox = Sandbox::new("local");
         sandbox.write("prompt.md", "the release plus my own rules");

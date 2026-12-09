@@ -8,6 +8,14 @@ pub struct Usage {
     pub cache_write: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Composition {
+    pub prompt: u32,
+    pub skills: u32,
+    pub context: u32,
+    pub other: u32,
+}
+
 impl Usage {
     pub fn billed_input(&self) -> u32 {
         self.input + self.cache_read.unwrap_or(0) + self.cache_write.unwrap_or(0)

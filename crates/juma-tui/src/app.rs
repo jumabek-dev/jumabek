@@ -224,6 +224,34 @@ pub struct UsageView {
     pub input: u32,
     pub output: u32,
     pub cache_pct: Option<u32>,
+    pub cache_read: u32,
+    pub estimated_turns: u32,
+    pub roles: Vec<RoleTokens>,
+    pub last: Option<Breakdown>,
+    pub average: Option<Breakdown>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoleTokens {
+    pub role: String,
+    pub turns: u32,
+    pub input: u32,
+    pub output: u32,
+    pub estimated_turns: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Breakdown {
+    pub prompt: u32,
+    pub skills: u32,
+    pub context: u32,
+    pub other: u32,
+}
+
+impl Breakdown {
+    pub fn total(&self) -> u32 {
+        self.prompt + self.skills + self.context + self.other
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -520,6 +548,8 @@ impl App {
                 input: 1000,
                 output: 200,
                 cache_pct: Some(62),
+                cache_read: 620,
+                ..UsageView::default()
             }),
             work_mode: "manual".into(),
             backups: vec![],

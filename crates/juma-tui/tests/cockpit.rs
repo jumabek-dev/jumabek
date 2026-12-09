@@ -1,7 +1,10 @@
 use juma_tui::app::{
     ActivityLine, AgentRow, FeedKind, FeedLine, Request, RoleLine, SessionRow, Tone,
 };
-use juma_tui::app::{Answer, App, Ask, Cockpit, Effect, Event, Msg, UsageView, View, VoicePhase};
+use juma_tui::app::{
+    Answer, App, Ask, Breakdown, Cockpit, Effect, Event, Msg, RoleTokens, UsageView, View,
+    VoicePhase,
+};
 use juma_tui::commands::{self, Scope, Surface};
 use juma_tui::{theme, view};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -303,6 +306,7 @@ fn the_real_header_shows_the_version_and_only_counted_numbers() {
             input: 1500,
             output: 320,
             cache_pct: None,
+            ..UsageView::default()
         }),
         roles: vec![
             RoleLine {
@@ -330,6 +334,86 @@ fn the_real_header_shows_the_version_and_only_counted_numbers() {
         header.contains("roles low 1 · medium 0 · high 1"),
         "{header}"
     );
+}
+
+#[test]
+fn status_shows_tokens_per_role_and_the_last_turn_breakdown() {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::Cockpit(Cockpit {
+        usage: Some(UsageView {
+            turns: 5,
+            input: 42_000,
+            output: 900,
+            cache_pct: Some(40),
+            cache_read: 16_800,
+            estimated_turns: 2,
+            roles: vec![
+                RoleTokens {
+                    role: "orchestrator".into(),
+                    turns: 3,
+                    input: 36_000,
+                    output: 700,
+                    estimated_turns: 0,
+                },
+                RoleTokens {
+                    role: "reader".into(),
+                    turns: 2,
+                    input: 6_000,
+                    output: 200,
+                    estimated_turns: 2,
+                },
+            ],
+            last: Some(Breakdown {
+                prompt: 9_000,
+                skills: 400,
+                context: 2_100,
+                other: 500,
+            }),
+            average: Some(Breakdown {
+                prompt: 8_000,
+                skills: 300,
+                context: 3_000,
+                other: 400,
+            }),
+        }),
+        ..Cockpit::default()
+    }));
+    app.open(View::Status);
+    let shown = text(&app, 110, 40);
+
+    let orchestrator = shown
+        .lines()
+        .find(|l| l.contains("orchestrator") && l.contains("turn(s)"))
+        .unwrap_or_else(|| panic!("no row for the orchestrator:\n{shown}"));
+    assert!(
+        orchestrator.contains("36.0k in") && orchestrator.contains("700 out"),
+        "{orchestrator}"
+    );
+    let reader = shown
+        .lines()
+        .find(|l| l.contains("reader") && l.contains("turn(s)"))
+        .unwrap_or_else(|| panic!("no row for the reader:\n{shown}"));
+    assert!(
+        reader.contains("~6.0k in"),
+        "an estimate was shown as a count: {reader}"
+    );
+
+    let last = shown
+        .lines()
+        .find(|l| l.contains("last turn"))
+        .unwrap_or_else(|| panic!("no last turn:\n{shown}"));
+    for part in [
+        "12.0k in",
+        "prompt 9.0k",
+        "skills 400",
+        "context 2.1k",
+        "other 500",
+    ] {
+        assert!(last.contains(part), "{part} missing from {last}");
+    }
+    assert!(shown.contains("average"), "{shown}");
+    assert!(shown.contains("40% of input"), "{shown}");
+    assert!(shown.contains("2 estimated here"), "{shown}");
 }
 
 #[test]

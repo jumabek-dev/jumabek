@@ -17,6 +17,7 @@ pub mod narrate;
 pub mod planner;
 pub mod preflight;
 pub mod profile;
+pub mod prompt_sections;
 pub mod prompt_version;
 pub mod questions;
 pub mod reload;

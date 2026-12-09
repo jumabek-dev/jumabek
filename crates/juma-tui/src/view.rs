@@ -280,7 +280,12 @@ fn roles_summary(c: &Cockpit) -> Option<String> {
 
 fn tokens_summary(c: &Cockpit) -> Option<String> {
     let u = c.usage.as_ref().filter(|u| u.turns > 0)?;
-    let mut s = format!("tokens {} in / {} out", count(u.input), count(u.output));
+    let approx = if u.estimated_turns > 0 { "~" } else { "" };
+    let mut s = format!(
+        "tokens {approx}{} in / {approx}{} out",
+        count(u.input),
+        count(u.output)
+    );
     if let Some(p) = u.cache_pct {
         s.push_str(&format!("  ·  cache {p}%"));
     }
@@ -1089,18 +1094,66 @@ fn status(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     }
     match d.usage.as_ref().filter(|u| u.turns > 0) {
         Some(u) => {
+            let source = match u.estimated_turns {
+                0 => "counted by the provider".to_string(),
+                n if n >= u.turns => "estimated here, the provider counted none".to_string(),
+                n => format!("{n} estimated here, the rest counted by the provider"),
+            };
+            let approx = if u.estimated_turns > 0 { "~" } else { "" };
             lines.push(kv(
                 "tokens",
                 format!(
-                    "{} in, {} out over {} turn(s), counted by the provider",
+                    "{approx}{} in, {approx}{} out over {} turn(s), {source}",
                     count(u.input),
                     count(u.output),
                     u.turns
                 ),
                 th.fg,
             ));
-            if let Some(p) = u.cache_pct {
-                lines.push(kv("cache", format!("{p}% (demo)"), th.fg));
+            match u.cache_pct {
+                Some(p) => lines.push(kv(
+                    "cached",
+                    format!(
+                        "{p}% of input ({} tokens) read from the cache",
+                        count(u.cache_read)
+                    ),
+                    th.fg,
+                )),
+                None => lines.push(kv(
+                    "cached",
+                    "the provider reports no cache figures".into(),
+                    th.dim,
+                )),
+            }
+            for (i, r) in u.roles.iter().enumerate() {
+                let approx = if r.estimated_turns > 0 { "~" } else { "" };
+                lines.push(kv(
+                    if i == 0 { "by role" } else { "" },
+                    format!(
+                        "{:<13}{:>4} turn(s) {:>8} in {:>8} out",
+                        r.role,
+                        r.turns,
+                        format!("{approx}{}", count(r.input)),
+                        format!("{approx}{}", count(r.output)),
+                    ),
+                    th.fg,
+                ));
+            }
+            for (name, part) in [("last turn", &u.last), ("average", &u.average)] {
+                if let Some(b) = part {
+                    lines.push(kv(
+                        name,
+                        format!(
+                            "{} in: prompt {} · skills {} · context {} · other {} (estimate)",
+                            count(b.total()),
+                            count(b.prompt),
+                            count(b.skills),
+                            count(b.context),
+                            count(b.other)
+                        ),
+                        th.fg,
+                    ));
+                }
             }
         }
         None => lines.push(kv("tokens", "none counted yet".into(), th.dim)),

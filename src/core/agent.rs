@@ -23,7 +23,7 @@ use crate::core::task::{
 use crate::core::work_mode::{self, WorkMode};
 use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
-use crate::memory::{Memory, NewMessage, Role};
+use crate::memory::{Memory, NewMessage, Role, TurnUsage};
 use crate::skill_layer::SkillRegistry;
 use crate::skill_layer::rpc_client::SkillRpcClient;
 use control::{Flow, STOPPED, kind_of, run_stoppably};
@@ -135,18 +135,33 @@ fn is_circling(recent: &std::collections::VecDeque<String>) -> bool {
     recent.len() >= CIRCLING_REPEATS && recent.iter().all(|call| call == &recent[0])
 }
 
-fn methods_size(skill: &dyn SkillModule) -> usize {
+fn callable_methods(skill: &dyn SkillModule, calls: roles::Calls) -> Vec<jumabek_sdk::MethodInfo> {
     skill
         .available_methods()
+        .into_iter()
+        .filter(|m| calls != roles::Calls::ReadOnly || m.read_only)
+        .collect()
+}
+
+fn methods_size(skill: &dyn SkillModule, calls: roles::Calls) -> usize {
+    callable_methods(skill, calls)
         .iter()
         .map(|m| m.method.len() + m.description.len() + m.args_description.len())
         .sum()
 }
 
-fn within_budget(registry: &SkillRegistry) -> std::collections::HashSet<String> {
+fn within_budget(
+    registry: &SkillRegistry,
+    calls: roles::Calls,
+) -> std::collections::HashSet<String> {
     let mut sized: Vec<(String, usize)> = registry
         .all()
-        .map(|skill| (skill.get_metadata().name.clone(), methods_size(skill)))
+        .map(|skill| {
+            (
+                skill.get_metadata().name.clone(),
+                methods_size(skill, calls),
+            )
+        })
         .collect();
 
     sized.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
@@ -163,6 +178,52 @@ fn within_budget(registry: &SkillRegistry) -> std::collections::HashSet<String> 
     }
 
     chosen
+}
+
+fn catalog(
+    registry: &SkillRegistry,
+    expanded: &std::collections::HashSet<String>,
+    calls: roles::Calls,
+    grant: Option<&Grant>,
+) -> Vec<TaskObjectSkill> {
+    if calls == roles::Calls::None {
+        return Vec::new();
+    }
+
+    let affordable = within_budget(registry, calls);
+
+    registry
+        .all()
+        .filter_map(|skill| {
+            let metadata = skill.get_metadata();
+            let methods = callable_methods(skill, calls);
+
+            if grant.is_some_and(|grant| !grant.allows(&metadata.name)) {
+                return None;
+            }
+
+            let show_methods =
+                affordable.contains(&metadata.name) || expanded.contains(&metadata.name);
+
+            Some(TaskObjectSkill {
+                name: metadata.name.clone(),
+                description: metadata.description.clone(),
+                available_methods: if show_methods {
+                    methods
+                        .into_iter()
+                        .map(|m| TaskObjectSkillMethod {
+                            method: m.method,
+                            description: m.description,
+                            args_description: m.args_description,
+                            read_only: m.read_only,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            })
+        })
+        .collect()
 }
 
 fn model_for(config: &Config, level: Level, role_model: Option<&str>) -> String {
@@ -712,10 +773,12 @@ impl Agent {
             } else {
                 None
             };
+            task.capabilities = role.actions().iter().map(|a| a.to_string()).collect();
+            task.skills = self.skills_for(&task, &role).await;
             let (context, token_limit) = {
                 let config = self.config.read().await;
                 let limit = context_limit_for(&config, level);
-                (self.context.read().await.rescaled(limit), limit)
+                (self.context.read().await.for_turn(limit, &role), limit)
             };
             let built = self.build_context(ui, &task, &context, &profile).await?;
 
@@ -757,21 +820,28 @@ impl Agent {
                     .await;
             }
 
-            if let Some(counted) = reply.usage {
-                if let Err(e) = self
-                    .memory
-                    .log_usage(
-                        &task.task_id,
-                        &target.model,
-                        target.protocol.id(),
-                        &counted,
-                        built.total_tokens as u32,
-                    )
-                    .await
-                {
-                    self.tell(format!("  x tokens · not recorded: {}", e));
-                }
+            if let Err(e) = self
+                .memory
+                .log_usage(&TurnUsage {
+                    agent_id: &task.agent_id,
+                    task_id: &task.task_id,
+                    role: &role.name,
+                    model: &target.model,
+                    protocol: target.protocol.id(),
+                    reported: reply.usage.as_ref(),
+                    estimated_in: built.total_tokens as u32,
+                    estimated_out: crate::token_counter::count_message(
+                        "assistant",
+                        &reply.raw_content,
+                    ) as u32,
+                    composition: built.composition,
+                })
+                .await
+            {
+                self.tell(format!("  x tokens · not recorded: {}", e));
+            }
 
+            if let Some(counted) = reply.usage {
                 let far_off = counted.billed_input().abs_diff(built.total_tokens as u32)
                     > built.total_tokens as u32 / 4;
                 let cached = counted.cache_read.unwrap_or(0) > 0;
@@ -1863,35 +1933,14 @@ impl Agent {
         let registry = self.registry.read().await;
         let expanded = self.expanded.read().await;
 
-        let affordable = within_budget(&registry);
+        catalog(&registry, &expanded, roles::Calls::Any, None)
+    }
 
-        registry
-            .all()
-            .map(|skill| {
-                let metadata = skill.get_metadata();
-                let show_methods =
-                    affordable.contains(&metadata.name) || expanded.contains(&metadata.name);
+    async fn skills_for(&self, task: &TaskObject, role: &roles::Role) -> Vec<TaskObjectSkill> {
+        let registry = self.registry.read().await;
+        let expanded = self.expanded.read().await;
 
-                TaskObjectSkill {
-                    name: metadata.name.clone(),
-                    description: metadata.description.clone(),
-                    available_methods: if show_methods {
-                        skill
-                            .available_methods()
-                            .into_iter()
-                            .map(|m| TaskObjectSkillMethod {
-                                method: m.method,
-                                description: m.description,
-                                args_description: m.args_description,
-                                read_only: m.read_only,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
-                }
-            })
-            .collect()
+        catalog(&registry, &expanded, role.powers.calls, task.grant.as_ref())
     }
 
     async fn expand_skill(&self, name: &str) -> bool {
@@ -4500,7 +4549,7 @@ mod expansion_tests {
     fn describe(registry: SkillRegistry, expanded: &[&str]) -> Vec<TaskObjectSkill> {
         let asked: std::collections::HashSet<String> =
             expanded.iter().map(|s| s.to_string()).collect();
-        let affordable = within_budget(&registry);
+        let affordable = within_budget(&registry, roles::Calls::Any);
 
         registry
             .all()
@@ -4527,6 +4576,160 @@ mod expansion_tests {
                 }
             })
             .collect()
+    }
+
+    struct Mixed {
+        metadata: ModuleMetadata,
+    }
+
+    #[async_trait::async_trait]
+    impl SkillModule for Mixed {
+        fn get_metadata(&self) -> &ModuleMetadata {
+            &self.metadata
+        }
+        fn health_check(&self) -> bool {
+            true
+        }
+        fn available_methods(&self) -> Vec<MethodInfo> {
+            [("look", true), ("change", false)]
+                .into_iter()
+                .map(|(method, read_only)| MethodInfo {
+                    method: method.to_string(),
+                    description: format!("{method} something"),
+                    args_description: "a path".to_string(),
+                    read_only,
+                })
+                .collect()
+        }
+        async fn execute(&self, _: &str, _: &str) -> Result<SkillOutput, SkillError> {
+            Ok(SkillOutput::Empty)
+        }
+    }
+
+    fn mixed_registry() -> SkillRegistry {
+        let mut registry = SkillRegistry::new();
+        registry.register(Box::new(Mixed {
+            metadata: ModuleMetadata {
+                name: "files".to_string(),
+                version: "1.0.0".to_string(),
+                description: "files".to_string(),
+                settings: Vec::new(),
+            },
+        }) as Box<dyn SkillModule>);
+        registry.register(Box::new(Stub::new("mutator")) as Box<dyn SkillModule>);
+        registry
+    }
+
+    fn nothing_expanded() -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
+    }
+
+    #[test]
+    fn the_skill_catalog_for_a_reader_lists_only_read_only_methods() {
+        let seen = catalog(
+            &mixed_registry(),
+            &nothing_expanded(),
+            roles::Calls::ReadOnly,
+            None,
+        );
+
+        let files = seen
+            .iter()
+            .find(|skill| skill.name == "files")
+            .expect("the skill with a read-only method was not listed");
+        let methods: Vec<&str> = files
+            .available_methods
+            .iter()
+            .map(|m| m.method.as_str())
+            .collect();
+        assert_eq!(methods, vec!["look"]);
+    }
+
+    #[test]
+    fn the_orchestrator_still_sees_the_name_of_a_skill_with_no_read_only_method() {
+        let mut registry = SkillRegistry::new();
+        registry.register(Box::new(Stub::new("mutator")) as Box<dyn SkillModule>);
+
+        let seen = catalog(&registry, &nothing_expanded(), roles::Calls::ReadOnly, None);
+
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "mutator");
+        assert!(
+            seen[0].available_methods.is_empty(),
+            "a mutating method was shown to a role that may not call it"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn how_big_is_each_roles_skill_catalog() {
+        let mut registry = SkillRegistry::new();
+        let loaded = crate::skill_layer::loader::load_default(
+            &mut registry,
+            std::time::Duration::from_secs(10),
+            &|_| Default::default(),
+        )
+        .await
+        .expect("the installed skills did not load");
+        println!("{loaded} skill(s) installed");
+
+        for (name, calls) in [
+            ("before: everybody", roles::Calls::Any),
+            ("orchestrator and reader", roles::Calls::ReadOnly),
+            ("doer and builder", roles::Calls::Any),
+            ("thinker", roles::Calls::None),
+        ] {
+            let json = serde_json::to_string(&catalog(&registry, &nothing_expanded(), calls, None))
+                .unwrap();
+            println!(
+                "{name}: {} chars, {} tokens",
+                json.len(),
+                crate::token_counter::count_message("user", &json)
+            );
+        }
+    }
+
+    #[test]
+    fn the_skill_catalog_for_a_thinker_is_empty() {
+        let seen = catalog(
+            &mixed_registry(),
+            &nothing_expanded(),
+            roles::Calls::None,
+            None,
+        );
+
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn the_skill_catalog_for_a_doer_lists_every_method_of_every_skill() {
+        let seen = catalog(
+            &mixed_registry(),
+            &nothing_expanded(),
+            roles::Calls::Any,
+            None,
+        );
+
+        let names: Vec<&str> = seen.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["files", "mutator"], "the order is not stable");
+        assert_eq!(seen[0].available_methods.len(), 2);
+    }
+
+    #[test]
+    fn the_skill_catalog_leaves_out_skills_the_grant_does_not_allow() {
+        let grant = Grant {
+            skills: vec!["mutator".to_string()],
+            new_skills: false,
+        };
+        let seen = catalog(
+            &mixed_registry(),
+            &nothing_expanded(),
+            roles::Calls::Any,
+            Some(&grant),
+        );
+
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "mutator");
     }
 
     fn stored(id: i64, task_id: Option<&str>) -> crate::memory::StoredMessage {

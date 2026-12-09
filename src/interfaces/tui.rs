@@ -887,7 +887,7 @@ impl Screen {
 
     async fn refresh(&mut self) {
         let glance = self.agent.glance().await;
-        let usage = self.agent.memory().usage_since(&self.since).await.ok();
+        let usage = self.agent.memory().usage_report(&self.since).await.ok();
         let (snapshots, choices) = tokio::task::spawn_blocking(|| {
             let backups = super::hints::backups();
             (
@@ -1144,7 +1144,49 @@ fn to_request(wanted: &Wanted) -> Request {
     }
 }
 
-fn panels(glance: Glance, usage: Option<(u32, u32, u32)>, snapshots: Option<usize>) -> Panels {
+fn breakdown(part: crate::core::usage::Composition) -> juma_tui::app::Breakdown {
+    juma_tui::app::Breakdown {
+        prompt: part.prompt,
+        skills: part.skills,
+        context: part.context,
+        other: part.other,
+    }
+}
+
+fn usage_view(report: crate::memory::UsageReport) -> UsageView {
+    UsageView {
+        turns: report.turns,
+        input: report.input,
+        output: report.output,
+        cache_pct: (report.cache_input > 0)
+            .then(|| (u64::from(report.cache_read) * 100 / u64::from(report.cache_input)) as u32),
+        cache_read: report.cache_read,
+        estimated_turns: report.estimated_turns,
+        roles: report
+            .roles
+            .into_iter()
+            .map(|r| juma_tui::app::RoleTokens {
+                role: if r.role.is_empty() {
+                    "earlier".to_string()
+                } else {
+                    r.role
+                },
+                turns: r.turns,
+                input: r.input,
+                output: r.output,
+                estimated_turns: r.estimated_turns,
+            })
+            .collect(),
+        last: report.last.map(breakdown),
+        average: report.average.map(breakdown),
+    }
+}
+
+fn panels(
+    glance: Glance,
+    usage: Option<crate::memory::UsageReport>,
+    snapshots: Option<usize>,
+) -> Panels {
     Panels {
         skills: glance.skills,
         team: glance
@@ -1169,12 +1211,7 @@ fn panels(glance: Glance, usage: Option<(u32, u32, u32)>, snapshots: Option<usiz
                 model: r.model,
             })
             .collect(),
-        usage: usage.map(|(turns, input, output)| UsageView {
-            turns,
-            input,
-            output,
-            cache_pct: None,
-        }),
+        usage: usage.map(usage_view),
         work_mode: glance.work_mode.to_string(),
         backups: vec![],
         settings: vec![],

@@ -913,8 +913,8 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             if spending.is_empty() {
                 println!("  no turns have been counted yet");
                 println!();
-                println!("  Counts appear here once a provider reports them. Everything the");
-                println!("  session prints while running is a local estimate, not a bill.");
+                println!("  Counts appear here once a turn has run. A number marked ~ is a local");
+                println!("  estimate, not a bill: the provider did not report it.");
                 println!();
                 return Ok(());
             }
@@ -923,8 +923,16 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
                 println!("  {} · {}", row.model, row.protocol);
                 println!(
                     "       {} turn(s) · {} in · {} out — counted by the provider",
-                    row.turns, row.counted_in, row.counted_out
+                    row.turns - row.estimated_turns,
+                    row.counted_in,
+                    row.counted_out
                 );
+                if row.estimated_turns > 0 {
+                    println!(
+                        "       {} turn(s) — the provider counted nothing, so these are estimates",
+                        row.estimated_turns
+                    );
+                }
                 println!(
                     "       {} in — guessed locally before sending",
                     row.guessed_in
@@ -936,6 +944,61 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
                     println!(
                         "       caching: {} read, {} written, over {} of {} turn(s)",
                         row.cache_read, row.cache_write, row.turns_that_reported_caching, row.turns
+                    );
+                }
+                println!();
+            }
+
+            let report = memory.usage_report("").await?;
+            println!("  by role");
+            for role in &report.roles {
+                let approx = if role.estimated_turns > 0 { "~" } else { "" };
+                println!(
+                    "       {:<14}{:>5} turn(s) · {}{} in · {}{} out",
+                    if role.role.is_empty() {
+                        "earlier"
+                    } else {
+                        &role.role
+                    },
+                    role.turns,
+                    approx,
+                    role.input,
+                    approx,
+                    role.output
+                );
+            }
+            println!();
+
+            if let (Some(last), Some(average)) = (report.last, report.average) {
+                let total = |part: core::usage::Composition| {
+                    part.prompt + part.skills + part.context + part.other
+                };
+                for (name, part) in [("last turn", last), ("average", average)] {
+                    println!(
+                        "  {name}: {} in = prompt {} · skills {} · context {} · other {} (estimate)",
+                        total(part),
+                        part.prompt,
+                        part.skills,
+                        part.context,
+                        part.other
+                    );
+                }
+                println!();
+            }
+
+            let agents = memory.agent_spending(10).await?;
+            if !agents.is_empty() {
+                println!("  busiest agents");
+                for agent in &agents {
+                    println!(
+                        "       {:<10}{:<14}{:>5} turn(s) · {}{} in · {}{} out",
+                        agent.agent_id.chars().take(8).collect::<String>(),
+                        agent.role,
+                        agent.turns,
+                        if agent.estimated_turns > 0 { "~" } else { "" },
+                        agent.input,
+                        if agent.estimated_turns > 0 { "~" } else { "" },
+                        agent.output
                     );
                 }
                 println!();

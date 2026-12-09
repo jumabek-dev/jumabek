@@ -103,6 +103,7 @@ pub struct SystemInfo {
 pub struct TaskObjectSkillMethod {
     pub method: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub args_description: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
@@ -623,6 +624,13 @@ pub struct TopicChange {
 }
 
 impl ActionType {
+    pub fn type_name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value.get("type")?.as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
     pub fn label(&self) -> String {
         match self {
             ActionType::ExecuteModule { module, method, .. } => {
@@ -737,7 +745,7 @@ pub struct AgentResponse {
     pub topic_changed: Option<TopicChange>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmMessage {
     pub role: String,
     pub content: String,

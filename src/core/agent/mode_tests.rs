@@ -657,7 +657,7 @@ async fn manual_still_asks_before_an_inbox_key() {
 async fn auto_widens_rights_the_agent_called_critical_without_prompting() {
     let (agent, _) = agent_with_no_model(WorkMode::Auto).await;
     let mut ui = Ui::saying(false);
-    let mut task = agent.new_task("t", "x".to_string()).await;
+    let mut task = task_as(&agent, roles::DOER).await;
     task.mode = WorkMode::Auto;
     task.grant = Some(Grant {
         skills: vec!["telegram".to_string()],
