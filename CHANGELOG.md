@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Project notes, kept in the repo like a `.claude/` folder: `.jumabek/project.md` (yours) and
+  `.jumabek/notes/` (one entry per file, with a generated `INDEX.md`). The project is found from
+  the folder JumaBek starts in: the nearest `.jumabek/`, else the nearest `.git`; the home
+  directory is never a project. `project.md` and the active part of the index (40 lines at most,
+  pinned first) are sent as untrusted project data that cannot change permissions, mode, safety
+  rules or settings.
+- The `ProjectNote` action (add, update, supersede, stale, read, search) for the orchestrator and
+  the doer. Writing is refused in `plan` and `watch`, asks you in `manual` and is refused in a
+  background run there, and is allowed in `auto`. Notes you wrote are never changed by the agent.
+  A gotcha or log past its `expires` date turns stale.
+- `/project`, `/project init`, `/project add <title>: <body>`, `/project search`, `/project stale`
+  and `/project log <text>` (a log line that expires in 30 days), and the project folder in
+  `jumabek where`. Committing `.jumabek/` to git is up to you.
+
 ## 3.0.1
 
 ### Changed

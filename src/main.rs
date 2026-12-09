@@ -65,6 +65,7 @@ enum Command {
     Backups,
     Restore(String),
     Memory(String),
+    Project(String),
     Mic,
     Update {
         check: bool,
@@ -421,6 +422,11 @@ async fn main() -> JumabekResult<()> {
 
             Command::Memory(query) => {
                 let lines = interfaces::tui::memory_lines(&agent, &query).await;
+                ui.show_response(&fenced(&lines)).await?;
+            }
+
+            Command::Project(args) => {
+                let lines = core::project::command_lines(&args);
                 ui.show_response(&fenced(&lines)).await?;
             }
 
@@ -1175,6 +1181,16 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             println!("  backups    {}", home.join("backups").display());
             println!("  workshop   {}", home.join("workshop").display());
             println!("  log        {}", home.join("supervisor.log").display());
+            match std::env::current_dir() {
+                Ok(cwd) => match core::project::find_root(&cwd) {
+                    Some(root) => println!(
+                        "  project    {}",
+                        core::project::project_dir(&root).display()
+                    ),
+                    None => println!("  project    none (no .jumabek/ or .git above here)"),
+                },
+                Err(e) => println!("  project    unknown ({})", e),
+            }
             println!();
         }
 
@@ -1414,6 +1430,12 @@ fn parse_command(input: &str) -> Command {
                 Command::Memory(query)
             }
         }
+        "project" => Command::Project(
+            rest.split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
         "mic" => Command::Mic,
         "update" => match argument {
             "" => Command::Update { check: false },
@@ -1567,6 +1589,22 @@ mod tests {
         assert!(matches!(
             parse_command("/session edit"),
             Command::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn slash_project_carries_what_follows_it_to_the_handler() {
+        assert!(matches!(
+            parse_command("/project"),
+            Command::Project(args) if args.is_empty()
+        ));
+        assert!(matches!(
+            parse_command("/project add Deploy: main only"),
+            Command::Project(args) if args == "add Deploy: main only"
+        ));
+        assert!(matches!(
+            parse_command("/project init"),
+            Command::Project(args) if args == "init"
         ));
     }
 

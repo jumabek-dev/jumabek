@@ -431,6 +431,27 @@ pub enum ActionType {
         #[serde(default)]
         also: bool,
     },
+    #[serde(alias = "Note", alias = "ProjectKnowledge")]
+    ProjectNote {
+        #[serde(default, deserialize_with = "flexible_string")]
+        op: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        id: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        title: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        kind: String,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        tags: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string")]
+        body: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        expires: String,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default, deserialize_with = "flexible_string")]
+        query: String,
+    },
     #[serde(alias = "ForgetFact")]
     Forget {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -652,6 +673,20 @@ impl ActionType {
             ActionType::Remember { subject, key, .. } => {
                 format!("remember · {} {}", subject, key)
             }
+            ActionType::ProjectNote {
+                op,
+                id,
+                title,
+                query,
+                ..
+            } => {
+                let about = [title, id, query]
+                    .into_iter()
+                    .find(|text| !text.trim().is_empty())
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                format!("project note · {} {}", op.trim().to_lowercase(), about)
+            }
             ActionType::Forget { subject, .. } => format!("forget · {}", subject),
             ActionType::ScheduleJob { name, .. } => format!("schedule · {}", name),
             ActionType::ManageJobs { operation, .. } => format!("jobs · {}", operation),
@@ -866,6 +901,28 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "type": { "const": "ProjectNote" },
+                "op": {
+                    "type": "string",
+                    "enum": ["add", "update", "supersede", "stale", "read", "search"]
+                },
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "kind": {
+                    "type": "string",
+                    "enum": ["command", "convention", "gotcha", "decision", "log"]
+                },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "body": { "type": "string" },
+                "expires": { "type": "string" },
+                "pinned": { "type": "boolean" },
+                "query": { "type": "string" }
+            },
+            "required": ["type", "op"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
                 "type": { "const": "Forget" },
                 "subject": { "type": "string" },
                 "key": { "type": "string" }
@@ -995,7 +1052,7 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
 mod schema_tests {
     use super::*;
 
-    const CANONICAL_TYPES: [&str; 22] = [
+    const CANONICAL_TYPES: [&str; 23] = [
         "ExecuteModule",
         "RespondToUser",
         "PermissionRequest",
@@ -1003,6 +1060,7 @@ mod schema_tests {
         "RequestData",
         "RequestInboxKey",
         "Remember",
+        "ProjectNote",
         "Forget",
         "ScheduleJob",
         "ManageJobs",

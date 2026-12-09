@@ -67,6 +67,7 @@ fn short_name(action: &ActionType) -> &str {
         ActionType::RequestSecret { .. } => "secret",
         ActionType::SetSetting { .. } => "setting",
         ActionType::Remember { .. } => "remember",
+        ActionType::ProjectNote { .. } => "project note",
         ActionType::Forget { .. } => "forget",
         ActionType::ScheduleJob { .. } => "job",
         ActionType::ManageJobs { .. } => "jobs",

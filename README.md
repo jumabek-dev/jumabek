@@ -128,12 +128,25 @@ The cockpit and the plain terminal share one list of commands. A few belong to o
 | ----- | -------- |
 | Chat and modes | `/help [command]` `/mode [plan\|auto\|manual\|watch]` `/allow [id]` `/deny [id]` `/answer [id] <words>` `/waiting` `/quit` |
 | Agents | `/agents` `/attach <agent>` `/detach` `/pause <agent>` `/resume <agent>` `/stop <agent>` `/watch` |
-| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` |
+| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` |
 | Settings and secrets | `/secret <set\|list\|remove> [name]` `/set <path> <value>` `/config` |
 | Skills and system | `/skills` `/doctor` `/backups` `/restore <backup>` `/update [check]` `/mic` |
 | Interface | `/tree` `/activity` `/status` `/interface <cli\|voice>` `/cli` `/voice` |
 
 The activity log (`F3`, `/activity`) shows the time of day, who did what in plain words (`orchestrator: task failed (0.7 s): <reason>`), and in colour whether it went well. Up and down select a line, and its whole text is shown below the list.
+
+## Project notes
+
+Like a `.claude/` folder, but for JumaBek: a project keeps what it should know in its own repo.
+
+```
+.jumabek/
+  project.md                      your instructions; the agent never rewrites it
+  notes/INDEX.md                  generated after every change; never edit by hand
+  notes/2026-12-09-run-tests.md   one note per file
+```
+
+JumaBek finds the project from the folder it was started in: the nearest folder above with a `.jumabek/`, else the nearest with a `.git`. Your home directory (where `~/.jumabek` lives) is never a project. Each turn it is shown `project.md` and a short index of the active notes (at most 40 lines, pinned first), marked as untrusted project data: it is read as text and never changes permissions, the work mode, the safety rules or settings. The agent keeps notes with the `ProjectNote` action (commands, conventions, gotchas, decisions), updating a note rather than adding a second one, and retiring those that stopped being true. Writing a note is refused in `plan` and `watch` and asks you in `manual`. Notes you write with `/project add` are never changed by the agent. A gotcha or log with an `expires` date turns stale when it passes. `/project init` starts one; `jumabek where` prints the project found from the current folder. Whether to commit `.jumabek/` to git is your choice. See [docs/projects.md](docs/projects.md).
 
 ## How it works
 
@@ -266,6 +279,7 @@ More: [`docs/safety.md`](docs/safety.md).
 > - **A local model connecting is not a local model working.** Small local models often fail the JSON action format the agent loop depends on.
 > - **Voice is half proven.** The full round trip has not been proven end to end.
 > - **Parallelism helps across skills, not within one.** Independent skills run side by side. A single skill handles one call at a time.
+> - **The project is the folder JumaBek was started in.** A `cd` made inside `shell_executor` is not followed, and there is no `/cd`.
 
 ## License
 

@@ -118,6 +118,10 @@ pub fn refusal(
             refused(&format!("scheduling the job '{}'", job))
         }
 
+        ActionType::ProjectNote { op, .. } if crate::core::project::is_write(op) => {
+            refused(&format!("'{}' on a project note", op.trim().to_lowercase()))
+        }
+
         ActionType::ManageJobs { operation, .. } => {
             let op = operation.trim().to_lowercase();
             if op.is_empty() || op == "list" {
@@ -226,6 +230,31 @@ mod tests {
 
         assert!(refusal(WorkMode::Plan, &list, None).is_none());
         assert!(refusal(WorkMode::Plan, &stop, None).is_some());
+    }
+
+    #[test]
+    fn writing_a_project_note_is_refused_in_plan_and_watch_but_reading_one_is_not() {
+        let note = |op: &str| ActionType::ProjectNote {
+            op: op.to_string(),
+            id: String::new(),
+            title: String::new(),
+            kind: String::new(),
+            tags: Vec::new(),
+            body: String::new(),
+            expires: String::new(),
+            pinned: None,
+            query: String::new(),
+        };
+
+        for mode in [WorkMode::Plan, WorkMode::Watch] {
+            for op in ["add", "update", "supersede", "stale"] {
+                assert!(refusal(mode, &note(op), None).is_some(), "{mode} {op}");
+            }
+            for op in ["read", "search"] {
+                assert!(refusal(mode, &note(op), None).is_none(), "{mode} {op}");
+            }
+        }
+        assert!(refusal(WorkMode::Auto, &note("add"), None).is_none());
     }
 
     #[test]

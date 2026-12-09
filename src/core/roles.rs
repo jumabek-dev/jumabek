@@ -48,7 +48,7 @@ const BASICS: Group = &[
     "AnswerAgent",
 ];
 const REPORTING: Group = &["NotifyParent"];
-const MEMORY: Group = &["Remember", "Forget"];
+const MEMORY: Group = &["Remember", "Forget", "ProjectNote"];
 const ACTING: Group = &["PermissionRequest", "RequestSecret", "SetSetting"];
 const GRANTED: Group = &["RequestGrant"];
 const SPAWNING: Group = &[

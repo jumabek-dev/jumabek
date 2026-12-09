@@ -654,6 +654,17 @@ impl Screen {
                         lines,
                     });
                 }
+                Effect::Project(args) => {
+                    let lines = tokio::task::spawn_blocking(move || {
+                        crate::core::project::command_lines(&args)
+                    })
+                    .await
+                    .unwrap_or_else(|e| vec![format!("could not read the project: {}", e)]);
+                    self.note(Event::Report {
+                        title: "project".to_string(),
+                        lines,
+                    });
+                }
                 Effect::Mic => self.mic_check(),
                 Effect::UpdateCheck { ask } => {
                     let to_screen = self.to_screen.clone();

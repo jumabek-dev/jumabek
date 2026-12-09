@@ -38,6 +38,7 @@ impl MockAgent {
                 | Effect::Backups
                 | Effect::Restore(_)
                 | Effect::Memory(_)
+                | Effect::Project(_)
                 | Effect::Mic
                 | Effect::UpdateCheck { .. }
                 | Effect::Update
@@ -906,6 +907,21 @@ fn doctor_backups_memory_and_mic_open_a_report_and_ask_the_agent_side() {
     );
     app.apply(Event::ReportLine("level 1200".into()));
     assert!(text(&app, 100, 30).contains("level 1200"));
+}
+
+#[test]
+fn project_hands_its_words_to_the_agent_side_and_opens_a_report() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/project");
+    command(&mut app, &mut mock, "/project add Deploy: main only");
+    assert_eq!(
+        mock.asked,
+        vec![
+            Effect::Project(String::new()),
+            Effect::Project("add Deploy: main only".into())
+        ]
+    );
 }
 
 #[test]

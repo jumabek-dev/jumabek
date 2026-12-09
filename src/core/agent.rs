@@ -58,12 +58,13 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 29] = [
+pub const CAPABILITIES: [&str; 30] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
     "RequestData",
     "Remember",
+    "ProjectNote",
     "Forget",
     "RequestInboxKey",
     "RequestSecret",
@@ -924,6 +925,17 @@ impl Agent {
     }
 
     async fn profile_block(&self, task: &TaskObject) -> crate::core::context::Profile {
+        let root = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| crate::core::project::find_root(&cwd));
+        self.profile_block_in(task, root.as_deref()).await
+    }
+
+    async fn profile_block_in(
+        &self,
+        task: &TaskObject,
+        root: Option<&std::path::Path>,
+    ) -> crate::core::context::Profile {
         let project = self.project.read().await.clone();
         let facts = self
             .memory
@@ -934,6 +946,17 @@ impl Agent {
         let (pinned, fetched): (Vec<_>, Vec<_>) = facts.into_iter().partition(|fact| fact.pinned);
 
         let mut stable = profile::block(&pinned, &profile::read_notes());
+
+        let knowledge = root
+            .map(crate::core::project::context_block)
+            .unwrap_or_default();
+        if !knowledge.is_empty() {
+            stable = if stable.is_empty() {
+                knowledge
+            } else {
+                format!("{}\n\n{}", stable, knowledge)
+            };
+        }
 
         let fragment = self.role_prompt(task.role.as_ref()).await;
         if !fragment.trim().is_empty() {
@@ -2474,6 +2497,32 @@ impl Agent {
                         also: *also,
                     };
                     let text = self.remember(ui, &wanted).await?;
+                    results.push(text);
+                }
+
+                ActionType::ProjectNote {
+                    op,
+                    id,
+                    title,
+                    kind,
+                    tags,
+                    body,
+                    expires,
+                    pinned,
+                    query,
+                } => {
+                    let note = crate::core::project::Note {
+                        op: op.clone(),
+                        id: id.clone(),
+                        title: title.clone(),
+                        kind: kind.clone(),
+                        tags: tags.clone(),
+                        body: body.clone(),
+                        expires: expires.clone(),
+                        pinned: *pinned,
+                        query: query.clone(),
+                    };
+                    let text = self.project_note(ui, task, &note).await?;
                     results.push(text);
                 }
 
@@ -4472,6 +4521,7 @@ mod subagent_tests {
 
 mod cockpit;
 mod control;
+mod notes;
 mod sessions;
 mod setup;
 
@@ -4488,6 +4538,9 @@ mod session_tests;
 
 #[cfg(test)]
 mod setup_tests;
+
+#[cfg(test)]
+mod notes_tests;
 
 #[cfg(test)]
 mod expansion_tests {

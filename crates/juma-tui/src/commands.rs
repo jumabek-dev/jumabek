@@ -361,6 +361,22 @@ pub const COMMANDS: &[Command] = &[
         NONE,
     ),
     command!(
+        "project",
+        &[],
+        "[init|add|search|stale|log] [text]",
+        "this folder's project notes (.jumabek/)",
+        "`/project` shows the project found from the folder JumaBek was started in, the size of \
+         its project.md, the notes by status and the index. `/project init` creates .jumabek/ \
+         with a project.md to fill in. `/project add <title>: <body>` keeps a note of yours \
+         (the agent never rewrites it). `/project search <words>` looks through the notes. \
+         `/project stale <entry>` retires one. `/project log <text>` keeps a log line for 30 \
+         days. The project is the folder JumaBek was started in.",
+        "init, add, search, stale or log; /project alone shows the notes",
+        Group::Sessions,
+        Scope::Both,
+        &[Source::Words(&["init", "add", "search", "stale", "log"])],
+    ),
+    command!(
         "secret",
         &[],
         "<set|list|remove|answer> [name]",

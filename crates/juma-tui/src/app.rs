@@ -356,6 +356,7 @@ pub enum Effect {
     UpdateCheck { ask: bool },
     Update,
     Memory(String),
+    Project(String),
     Mic,
     Core(String),
 }
@@ -1583,6 +1584,10 @@ impl App {
                 }
                 self.open_report("memory", "searching...");
                 return vec![Effect::Memory(query)];
+            }
+            "project" => {
+                self.open_report("project", "reading the project...");
+                return vec![Effect::Project(arg.join(" "))];
             }
             "update" => {
                 let ask = match arg.as_slice() {

@@ -42,7 +42,7 @@ impl SkillModule for Tool {
 
 pub(super) struct Ui {
     says_yes: bool,
-    permissions: Vec<String>,
+    pub(super) permissions: Vec<String>,
     choices: usize,
 }
 
@@ -267,7 +267,7 @@ async fn agent_with(mode: WorkMode, base_uri: &str, extra: &str) -> (Arc<Agent>,
     (agent, runs)
 }
 
-async fn agent_with_no_model(mode: WorkMode) -> (Arc<Agent>, Arc<AtomicUsize>) {
+pub(super) async fn agent_with_no_model(mode: WorkMode) -> (Arc<Agent>, Arc<AtomicUsize>) {
     agent_in(mode, "http://127.0.0.1:1").await
 }
 
