@@ -1,3 +1,4 @@
+pub mod attached;
 pub mod facts;
 pub mod query;
 pub mod retrieval;
@@ -619,6 +620,7 @@ fn migrate(conn: &Connection) -> JumabekResult<()> {
         conn.execute_batch(schema::DROP_LEGACY_INDEX)?;
         rebuild_facts(conn)?;
         conn.execute_batch(schema::SCHEMA)?;
+        conn.execute_batch(schema::KB_SCHEMA)?;
         add_missing_columns(conn)?;
         reindex(conn)?;
         sessions::reindex(conn)?;

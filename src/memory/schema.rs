@@ -1,4 +1,48 @@
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 15;
+
+pub const KB_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS kb_scopes (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    depth       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_scope_parents (
+    scope_id  TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    PRIMARY KEY (scope_id, parent_id)
+);
+
+CREATE TABLE IF NOT EXISTS kb_entries (
+    id          TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    provenance  TEXT NOT NULL,
+    created     TEXT NOT NULL,
+    updated     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_entry_scopes (
+    entry_id TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    PRIMARY KEY (entry_id, scope_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_entry_scopes_scope ON kb_entry_scopes(scope_id);
+
+CREATE TABLE IF NOT EXISTS kb_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
+    entry_id UNINDEXED,
+    content,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"#;
 
 pub const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -25,6 +69,13 @@ CREATE TABLE IF NOT EXISTS session_summary_versions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_summary_versions ON session_summary_versions(session_id, id);
+
+CREATE TABLE IF NOT EXISTS session_kb (
+    session_id  INTEGER NOT NULL,
+    scope_id    TEXT NOT NULL,
+    attached_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, scope_id)
+);
 
 CREATE TABLE IF NOT EXISTS running_summaries (
     scope      TEXT NOT NULL,

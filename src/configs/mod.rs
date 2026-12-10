@@ -17,6 +17,8 @@ pub struct Config {
     #[serde(default)]
     pub preflight: PreflightSection,
     #[serde(default)]
+    pub knowledge: KnowledgeSection,
+    #[serde(default)]
     pub inbox: InboxSection,
     #[serde(default)]
     pub skills: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
@@ -316,6 +318,36 @@ impl PreflightSection {
         }
         language.default_image()
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeSection {
+    #[serde(default = "default_kb_max_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_kb_max_parents")]
+    pub max_parents: usize,
+    #[serde(default = "default_kb_max_scopes_per_entry")]
+    pub max_scopes_per_entry: usize,
+}
+
+impl Default for KnowledgeSection {
+    fn default() -> Self {
+        KnowledgeSection {
+            max_depth: default_kb_max_depth(),
+            max_parents: default_kb_max_parents(),
+            max_scopes_per_entry: default_kb_max_scopes_per_entry(),
+        }
+    }
+}
+
+fn default_kb_max_depth() -> usize {
+    5
+}
+fn default_kb_max_parents() -> usize {
+    3
+}
+fn default_kb_max_scopes_per_entry() -> usize {
+    4
 }
 
 fn default_true() -> bool {

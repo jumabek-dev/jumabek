@@ -308,6 +308,8 @@ pub struct TaskObject {
     pub mode: crate::core::work_mode::WorkMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +453,72 @@ pub enum ActionType {
         pinned: Option<bool>,
         #[serde(default, deserialize_with = "flexible_string")]
         query: String,
+    },
+    #[serde(alias = "KbSearch", alias = "SearchKnowledge")]
+    KnowledgeSearch {
+        #[serde(default, deserialize_with = "flexible_string")]
+        query: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        scope: String,
+    },
+    #[serde(alias = "KbRead", alias = "ReadKnowledge")]
+    KnowledgeRead {
+        #[serde(default, deserialize_with = "flexible_string")]
+        id: String,
+    },
+    #[serde(alias = "KbWrite", alias = "WriteKnowledge", alias = "KnowledgeAdd")]
+    KnowledgeWrite {
+        #[serde(default, deserialize_with = "flexible_string")]
+        title: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        kind: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        body: String,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        scopes: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        sources: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string")]
+        provenance: String,
+    },
+    #[serde(alias = "KbUpdate", alias = "UpdateKnowledge")]
+    KnowledgeUpdate {
+        #[serde(default, deserialize_with = "flexible_string")]
+        id: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        title: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        kind: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        body: String,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        scopes: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        sources: Vec<String>,
+    },
+    #[serde(alias = "KbDelete", alias = "DeleteKnowledge")]
+    KnowledgeDelete {
+        #[serde(default, deserialize_with = "flexible_string")]
+        id: String,
+    },
+    #[serde(alias = "KbScope", alias = "KnowledgeTaxonomy")]
+    KnowledgeScope {
+        #[serde(default, deserialize_with = "flexible_string")]
+        op: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        scope: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        name: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        description: String,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        parents: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        children: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        entries: Vec<String>,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        from: Vec<String>,
     },
     #[serde(alias = "ForgetFact")]
     Forget {
@@ -687,6 +755,25 @@ impl ActionType {
                     .unwrap_or_default();
                 format!("project note · {} {}", op.trim().to_lowercase(), about)
             }
+            ActionType::KnowledgeSearch { query, scope } => {
+                format!("knowledge · search {} {}", scope, query)
+            }
+            ActionType::KnowledgeRead { id } => format!("knowledge · read {}", id),
+            ActionType::KnowledgeWrite { title, .. } => format!("knowledge · write {}", title),
+            ActionType::KnowledgeUpdate { id, title, .. } => {
+                format!(
+                    "knowledge · update {}",
+                    if id.is_empty() { title } else { id }
+                )
+            }
+            ActionType::KnowledgeDelete { id } => format!("knowledge · delete {}", id),
+            ActionType::KnowledgeScope {
+                op, scope, name, ..
+            } => format!(
+                "knowledge · scope {} {}",
+                op.trim().to_lowercase(),
+                if scope.is_empty() { name } else { scope }
+            ),
             ActionType::Forget { subject, .. } => format!("forget · {}", subject),
             ActionType::ScheduleJob { name, .. } => format!("schedule · {}", name),
             ActionType::ManageJobs { operation, .. } => format!("jobs · {}", operation),
@@ -923,6 +1010,69 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "type": { "const": "KnowledgeSearch" },
+                "query": { "type": "string" },
+                "scope": { "type": "string" }
+            },
+            "required": ["type"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "KnowledgeRead" }, "id": { "type": "string" } },
+            "required": ["type", "id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "KnowledgeWrite" },
+                "title": { "type": "string" },
+                "kind": { "type": "string" },
+                "body": { "type": "string" },
+                "scopes": { "type": "array", "items": { "type": "string" } },
+                "sources": { "type": "array", "items": { "type": "string" } },
+                "provenance": { "type": "string", "enum": ["agent-web", "agent-derived"] }
+            },
+            "required": ["type", "title", "scopes"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "KnowledgeUpdate" },
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "kind": { "type": "string" },
+                "body": { "type": "string" },
+                "scopes": { "type": "array", "items": { "type": "string" } },
+                "sources": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["type", "id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "type": { "const": "KnowledgeDelete" }, "id": { "type": "string" } },
+            "required": ["type", "id"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "KnowledgeScope" },
+                "op": {
+                    "type": "string",
+                    "enum": ["create", "rename", "reparent", "insert_between", "merge", "delete"]
+                },
+                "scope": { "type": "string" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "parents": { "type": "array", "items": { "type": "string" } },
+                "children": { "type": "array", "items": { "type": "string" } },
+                "entries": { "type": "array", "items": { "type": "string" } },
+                "from": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["type", "op"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
                 "type": { "const": "Forget" },
                 "subject": { "type": "string" },
                 "key": { "type": "string" }
@@ -1052,7 +1202,7 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
 mod schema_tests {
     use super::*;
 
-    const CANONICAL_TYPES: [&str; 23] = [
+    const CANONICAL_TYPES: [&str; 29] = [
         "ExecuteModule",
         "RespondToUser",
         "PermissionRequest",
@@ -1061,6 +1211,12 @@ mod schema_tests {
         "RequestInboxKey",
         "Remember",
         "ProjectNote",
+        "KnowledgeSearch",
+        "KnowledgeRead",
+        "KnowledgeWrite",
+        "KnowledgeUpdate",
+        "KnowledgeDelete",
+        "KnowledgeScope",
         "Forget",
         "ScheduleJob",
         "ManageJobs",
@@ -1144,5 +1300,101 @@ mod schema_tests {
         for field in ["message", "is_done", "actions"] {
             assert!(required.iter().any(|v| v == field), "missing {field}");
         }
+    }
+}
+
+#[cfg(test)]
+mod knowledge_action_tests {
+    use super::*;
+
+    fn parsed(text: &str) -> ActionType {
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    #[test]
+    fn a_knowledge_search_with_a_scope_and_words_parses() {
+        assert_eq!(
+            parsed(r#"{"type":"KnowledgeSearch","query":"plutarch","scope":"learning.rust"}"#),
+            ActionType::KnowledgeSearch {
+                query: "plutarch".to_string(),
+                scope: "learning.rust".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_knowledge_read_parses_with_the_entry_id() {
+        assert_eq!(
+            parsed(r#"{"type":"KnowledgeRead","id":"e_1234abcd"}"#),
+            ActionType::KnowledgeRead {
+                id: "e_1234abcd".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_knowledge_write_parses_with_scopes_sources_and_provenance() {
+        let action = parsed(
+            r#"{"type":"KnowledgeWrite","title":"Plutarch","kind":"method","body":"retell it",
+                "scopes":["learning.rust"],"sources":["https://example.org"],
+                "provenance":"agent-web"}"#,
+        );
+        let ActionType::KnowledgeWrite {
+            title,
+            scopes,
+            sources,
+            provenance,
+            ..
+        } = action
+        else {
+            panic!("not a KnowledgeWrite");
+        };
+        assert_eq!(title, "Plutarch");
+        assert_eq!(scopes, vec!["learning.rust"]);
+        assert_eq!(sources, vec!["https://example.org"]);
+        assert_eq!(provenance, "agent-web");
+    }
+
+    #[test]
+    fn a_knowledge_update_parses_and_leaves_the_fields_it_omits_empty() {
+        let ActionType::KnowledgeUpdate {
+            id, body, scopes, ..
+        } = parsed(r#"{"type":"KnowledgeUpdate","id":"e_1","body":"new"}"#)
+        else {
+            panic!("not a KnowledgeUpdate");
+        };
+        assert_eq!((id.as_str(), body.as_str()), ("e_1", "new"));
+        assert!(scopes.is_empty());
+    }
+
+    #[test]
+    fn a_knowledge_delete_parses_with_the_entry_id() {
+        assert_eq!(
+            parsed(r#"{"type":"KnowledgeDelete","id":"e_1"}"#),
+            ActionType::KnowledgeDelete {
+                id: "e_1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_knowledge_scope_operation_parses_with_its_lists() {
+        let ActionType::KnowledgeScope {
+            op,
+            scope,
+            children,
+            entries,
+            ..
+        } = parsed(
+            r#"{"type":"KnowledgeScope","op":"insert_between","scope":"learning","name":"analytical",
+                "description":"x","children":["rust","math"],"entries":"Plutarch"}"#,
+        )
+        else {
+            panic!("not a KnowledgeScope");
+        };
+        assert_eq!(op, "insert_between");
+        assert_eq!(scope, "learning");
+        assert_eq!(children, vec!["rust", "math"]);
+        assert_eq!(entries, vec!["Plutarch"]);
     }
 }

@@ -357,6 +357,7 @@ pub enum Effect {
     Update,
     Memory(String),
     Project(String),
+    Kb(String),
     Mic,
     Core(String),
 }
@@ -1588,6 +1589,10 @@ impl App {
             "project" => {
                 self.open_report("project", "reading the project...");
                 return vec![Effect::Project(arg.join(" "))];
+            }
+            "kb" => {
+                self.open_report("kb", "reading the knowledge base...");
+                return vec![Effect::Kb(arg.join(" "))];
             }
             "update" => {
                 let ask = match arg.as_slice() {

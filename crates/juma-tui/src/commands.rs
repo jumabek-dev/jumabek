@@ -377,6 +377,35 @@ pub const COMMANDS: &[Command] = &[
         &[Source::Words(&["init", "add", "search", "stale", "log"])],
     ),
     command!(
+        "kb",
+        &["knowledge"],
+        "[list|show|search|new|edit|rm|restore|trash|move|link|unlink|scope|attach|detach|attached|tree|doctor|reindex] [text]",
+        "the knowledge base: scopes and entries",
+        "The knowledge base keeps what was learned about a domain, as files in \
+         ~/.jumabek/knowledge, filed under scopes that form a tree (a scope can have several \
+         parents). Attaching a scope sees the entries of its ancestors too. `/kb` shows the \
+         counts. `/kb list [scope]` lists entries; `/kb show <entry>` reads one; `/kb search \
+         <words>` looks through them. `/kb new <scope> [kind=<k>] <title>: <body>` adds one; \
+         `/kb edit <entry> title|body|kind|source <text>` changes it; `/kb rm <entry>` moves it \
+         to the trash and `/kb restore <entry>` brings it back. `/kb move <entry> <scopes>` \
+         refiles it, `/kb link` and `/kb unlink` add or drop one scope. `/kb scope new|show|\
+         rename|parent|link|between|merge|rm` reshapes the tree and keeps old paths working. \
+         `/kb attach <scope>` puts that scope's table of contents (titles and one-liners, with \
+         what it inherits) in front of the model for this conversation, `/kb detach <scope>` \
+         takes it away, `/kb attached` lists them; a resumed session gets its attachments back. \
+         `/kb tree [scope]` draws the tree, or one scope with what it inherits. `/kb doctor` \
+         reports broken files and tangled knowledge; `/kb reindex` rebuilds the search index \
+         from the files.",
+        "list, show, search, new, edit, rm, restore, trash, move, link, unlink, scope, attach, \
+         detach, attached, tree, doctor or reindex; /kb alone shows the counts and the usage",
+        Group::Sessions,
+        Scope::Both,
+        &[Source::Words(&[
+            "list", "show", "search", "new", "edit", "rm", "restore", "trash", "move", "link",
+            "unlink", "scope", "attach", "detach", "attached", "tree", "doctor", "reindex"
+        ])],
+    ),
+    command!(
         "secret",
         &[],
         "<set|list|remove|answer> [name]",

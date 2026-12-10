@@ -665,6 +665,13 @@ impl Screen {
                         lines,
                     });
                 }
+                Effect::Kb(args) => {
+                    let lines = self.agent.kb_command(&args).await;
+                    self.note(Event::Report {
+                        title: "kb".to_string(),
+                        lines,
+                    });
+                }
                 Effect::Mic => self.mic_check(),
                 Effect::UpdateCheck { ask } => {
                     let to_screen = self.to_screen.clone();

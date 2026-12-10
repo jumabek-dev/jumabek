@@ -39,6 +39,7 @@ impl MockAgent {
                 | Effect::Restore(_)
                 | Effect::Memory(_)
                 | Effect::Project(_)
+                | Effect::Kb(_)
                 | Effect::Mic
                 | Effect::UpdateCheck { .. }
                 | Effect::Update
@@ -922,6 +923,41 @@ fn project_hands_its_words_to_the_agent_side_and_opens_a_report() {
             Effect::Project("add Deploy: main only".into())
         ]
     );
+}
+
+#[test]
+fn kb_hands_its_words_to_the_agent_side_and_opens_a_report() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/kb");
+    command(&mut app, &mut mock, "/kb tree learning.rust");
+    assert_eq!(
+        mock.asked,
+        vec![
+            Effect::Kb(String::new()),
+            Effect::Kb("tree learning.rust".into())
+        ]
+    );
+}
+
+#[test]
+fn kb_attach_and_detach_reach_the_agent_side_and_complete_with_tab() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/kb attach learning.rust");
+    command(&mut app, &mut mock, "/kb detach learning.rust");
+    assert_eq!(
+        mock.asked,
+        vec![
+            Effect::Kb("attach learning.rust".into()),
+            Effect::Kb("detach learning.rust".into())
+        ]
+    );
+
+    type_text(&mut app, &mut mock, "/kb att");
+    assert_eq!(names(&app), vec!["attach", "attached"]);
+    press(&mut app, &mut mock, KeyCode::Tab);
+    assert_eq!(app.typing, "/kb attach ");
 }
 
 #[test]

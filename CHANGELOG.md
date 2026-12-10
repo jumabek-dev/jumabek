@@ -17,6 +17,23 @@
 - `/project`, `/project init`, `/project add <title>: <body>`, `/project search`, `/project stale`
   and `/project log <text>` (a log line that expires in 30 days), and the project folder in
   `jumabek where`. Committing `.jumabek/` to git is up to you.
+- Knowledge base, phase 1 (see `docs/knowledge-base.md`): files under `~/.jumabek/knowledge/`
+  (`entries/`, `scopes/`, `trash/`) with a rebuildable SQLite index and Russian and English search.
+  Scopes form a graph with several parents, a cycle check and limits under `[knowledge]`
+  (`max_depth` 5, `max_parents` 3, `max_scopes_per_entry` 4). `/kb` (and `jumabek kb ...`) lists,
+  shows, searches, adds, edits, soft-deletes, restores, moves and links entries, reshapes the scope
+  tree (new, rename, parent, between, merge, rm; old paths keep resolving), draws `/kb tree`
+  and runs `/kb doctor`.
+- Knowledge base, phase 2: the model gets `KnowledgeSearch` and `KnowledgeRead` (orchestrator,
+  reader, doer, builder, your own roles) and `KnowledgeWrite`, `KnowledgeUpdate`,
+  `KnowledgeDelete` and `KnowledgeScope` (create, rename, reparent, insert_between, merge, delete;
+  doer, builder, your own roles). The thinker has none. Writing is refused in `plan` and `watch`,
+  asks you in `manual` (a web-sourced entry says so) and is refused in a background run there, and
+  is free in `auto`, where a web-sourced entry is flagged unreviewed. Delete moves the entry to
+  the trash. `/kb attach <scope>`, `/kb detach <scope>` and `/kb attached` keep scopes on the
+  conversation; a resumed session gets them back. The table of contents of attached scopes and
+  their ancestors (titles and one-liners, at most 2000 characters) goes in the last message as
+  quoted data, never instructions; nothing is sent when nothing is attached. Database schema 15.
 
 ## 3.0.1
 

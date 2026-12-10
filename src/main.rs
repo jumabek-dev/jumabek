@@ -5,6 +5,7 @@ mod diag;
 mod doctor;
 mod error;
 mod interfaces;
+mod knowledge;
 mod memory;
 mod skill_layer;
 mod supervisor;
@@ -66,6 +67,7 @@ enum Command {
     Restore(String),
     Memory(String),
     Project(String),
+    Kb(String),
     Mic,
     Update {
         check: bool,
@@ -427,6 +429,11 @@ async fn main() -> JumabekResult<()> {
 
             Command::Project(args) => {
                 let lines = core::project::command_lines(&args);
+                ui.show_response(&fenced(&lines)).await?;
+            }
+
+            Command::Kb(args) => {
+                let lines = agent.kb_command(&args).await;
                 ui.show_response(&fenced(&lines)).await?;
             }
 
@@ -1178,6 +1185,7 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             println!("  secrets    {}", home.join("secrets.toml").display());
             println!("  database   {}", home.join("jumabek.db").display());
             println!("  skills     {}", home.join("skills").display());
+            println!("  knowledge  {}", home.join("knowledge").display());
             println!("  backups    {}", home.join("backups").display());
             println!("  workshop   {}", home.join("workshop").display());
             println!("  log        {}", home.join("supervisor.log").display());
@@ -1192,6 +1200,14 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
                 Err(e) => println!("  project    unknown ({})", e),
             }
             println!();
+        }
+
+        Manage::Kb { args } => {
+            let lines = knowledge::command::command_result(&args.join(" "))
+                .map_err(JumabekError::ConfigError)?;
+            for line in lines {
+                println!("  {}", line);
+            }
         }
 
         Manage::Backups => {
@@ -1435,6 +1451,11 @@ fn parse_command(input: &str) -> Command {
                 .skip(1)
                 .collect::<Vec<_>>()
                 .join(" "),
+        ),
+        "kb" => Command::Kb(
+            rest.split_once(char::is_whitespace)
+                .map(|(_, args)| args.trim().to_string())
+                .unwrap_or_default(),
         ),
         "mic" => Command::Mic,
         "update" => match argument {

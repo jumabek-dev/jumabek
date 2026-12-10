@@ -122,6 +122,23 @@ pub fn refusal(
             refused(&format!("'{}' on a project note", op.trim().to_lowercase()))
         }
 
+        ActionType::KnowledgeWrite { title, .. } => {
+            refused(&format!("writing the knowledge entry '{}'", title))
+        }
+
+        ActionType::KnowledgeUpdate { id, .. } => {
+            refused(&format!("changing the knowledge entry '{}'", id))
+        }
+
+        ActionType::KnowledgeDelete { id } => {
+            refused(&format!("deleting the knowledge entry '{}'", id))
+        }
+
+        ActionType::KnowledgeScope { op, .. } => refused(&format!(
+            "'{}' on a knowledge scope",
+            op.trim().to_lowercase()
+        )),
+
         ActionType::ManageJobs { operation, .. } => {
             let op = operation.trim().to_lowercase();
             if op.is_empty() || op == "list" {
@@ -255,6 +272,36 @@ mod tests {
             }
         }
         assert!(refusal(WorkMode::Auto, &note("add"), None).is_none());
+    }
+
+    #[test]
+    fn writing_to_the_knowledge_base_is_refused_in_plan_and_watch_but_searching_is_not() {
+        let writes = [
+            r#"{"type":"KnowledgeWrite","title":"t","scopes":["a"]}"#,
+            r#"{"type":"KnowledgeUpdate","id":"e_1","body":"b"}"#,
+            r#"{"type":"KnowledgeDelete","id":"e_1"}"#,
+            r#"{"type":"KnowledgeScope","op":"create","name":"a","description":"d"}"#,
+        ];
+        let reads = [
+            r#"{"type":"KnowledgeSearch","query":"q"}"#,
+            r#"{"type":"KnowledgeRead","id":"e_1"}"#,
+        ];
+        let parse = |text: &str| serde_json::from_str::<ActionType>(text).unwrap();
+
+        for mode in [WorkMode::Plan, WorkMode::Watch] {
+            for text in writes {
+                assert!(refusal(mode, &parse(text), None).is_some(), "{mode} {text}");
+            }
+            for text in reads {
+                assert!(refusal(mode, &parse(text), None).is_none(), "{mode} {text}");
+            }
+        }
+        for text in writes {
+            assert!(
+                refusal(WorkMode::Auto, &parse(text), None).is_none(),
+                "{text}"
+            );
+        }
     }
 
     #[test]

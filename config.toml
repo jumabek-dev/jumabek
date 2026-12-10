@@ -108,6 +108,11 @@ run_memory = "256m"
 build_timeout_sec = 600
 allow_without_docker = false
 
+[knowledge]
+max_depth = 5
+max_parents = 3
+max_scopes_per_entry = 4
+
 [inbox]
 enabled = true
 port = 20129

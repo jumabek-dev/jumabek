@@ -204,6 +204,11 @@ impl ContextBuilder {
         let context = messages[preamble..carried].iter().map(cost).sum::<usize>()
             + token_counter::count_message("user", &current.message)
             + current
+                .knowledge
+                .as_deref()
+                .map(|text| token_counter::count_message("user", text))
+                .unwrap_or(0)
+            + current
                 .system_response
                 .as_deref()
                 .map(|text| token_counter::count_message("user", text))
@@ -372,6 +377,7 @@ mod tests {
             interface_mode: InterfaceMode::Cli,
             mode: Default::default(),
             unattended: false,
+            knowledge: None,
         }
     }
 
@@ -502,6 +508,43 @@ mod tests {
             built.total_tokens
         );
         assert!(parts.skills > 0 && parts.context > 0 && parts.prompt > 0);
+    }
+
+    #[test]
+    fn the_attached_knowledge_is_counted_as_context_and_leaves_the_prefix_alone() {
+        let history = vec![stored(1, "t-1", "user", "открой файл")];
+        let builder = ContextBuilder::new("the system prompt", 20_000);
+        let plain = builder
+            .build_with_profile(&history, &task_object(), &stable("a pinned fact"))
+            .unwrap();
+
+        let mut attached = task_object();
+        attached.knowledge = Some("scope learning.rust ".repeat(60));
+        let with = builder
+            .build_with_profile(&history, &attached, &stable("a pinned fact"))
+            .unwrap();
+
+        assert!(with.composition.context > plain.composition.context);
+        assert!(
+            with.composition.other.abs_diff(plain.composition.other) <= 12,
+            "the knowledge was counted as other overhead"
+        );
+        let prefix = |built: &BuiltContext| {
+            built
+                .messages
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prefix(&plain), prefix(&with));
+        assert!(
+            with.messages
+                .last()
+                .unwrap()
+                .content
+                .contains("scope learning.rust")
+        );
     }
 
     #[test]

@@ -128,7 +128,7 @@ The cockpit and the plain terminal share one list of commands. A few belong to o
 | ----- | -------- |
 | Chat and modes | `/help [command]` `/mode [plan\|auto\|manual\|watch]` `/allow [id]` `/deny [id]` `/answer [id] <words>` `/waiting` `/quit` |
 | Agents | `/agents` `/attach <agent>` `/detach` `/pause <agent>` `/resume <agent>` `/stop <agent>` `/watch` |
-| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` |
+| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` `/kb [list\|show\|new\|scope\|attach\|detach\|tree\|doctor\|...]` |
 | Settings and secrets | `/secret <set\|list\|remove> [name]` `/set <path> <value>` `/config` |
 | Skills and system | `/skills` `/doctor` `/backups` `/restore <backup>` `/update [check]` `/mic` |
 | Interface | `/tree` `/activity` `/status` `/interface <cli\|voice>` `/cli` `/voice` |

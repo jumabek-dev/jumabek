@@ -173,6 +173,34 @@ mod tests {
     }
 
     #[test]
+    fn the_knowledge_sections_reach_only_the_roles_that_have_the_actions() {
+        let shown = |name: &str, needle: &str| render(RELEASE, &role(name)).contains(needle);
+
+        for name in [ORCHESTRATOR, READER, DOER, BUILDER, "cook"] {
+            assert!(
+                shown(name, "\"type\":\"KnowledgeSearch\""),
+                "{name} cannot read"
+            );
+        }
+        for name in [DOER, BUILDER, "cook"] {
+            assert!(
+                shown(name, "\"type\":\"KnowledgeWrite\""),
+                "{name} cannot write"
+            );
+        }
+        for name in [ORCHESTRATOR, READER] {
+            assert!(
+                !shown(name, "\"type\":\"KnowledgeWrite\""),
+                "the {name} was shown how to write knowledge"
+            );
+        }
+        assert!(
+            !shown(THINKER, "knowledge base"),
+            "a thinker was told about the knowledge base"
+        );
+    }
+
+    #[test]
     fn every_role_is_told_how_to_write_a_memory_query() {
         for name in [ORCHESTRATOR, READER, THINKER, DOER, BUILDER, "cook"] {
             let prompt = render(RELEASE, &role(name));

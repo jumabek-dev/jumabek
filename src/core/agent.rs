@@ -36,6 +36,8 @@ const INDEXED_CONTENT_LIMIT: usize = 2_000;
 
 const SKILL_METHOD_BUDGET: usize = 2_000;
 
+const KB_BUDGET: usize = 2_000;
+
 const THREAD_MESSAGES: u32 = 60;
 
 const BOARD_PAGE_MAX: usize = 50;
@@ -58,13 +60,19 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 30] = [
+pub const CAPABILITIES: [&str; 36] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
     "RequestData",
     "Remember",
     "ProjectNote",
+    "KnowledgeSearch",
+    "KnowledgeRead",
+    "KnowledgeWrite",
+    "KnowledgeUpdate",
+    "KnowledgeDelete",
+    "KnowledgeScope",
     "Forget",
     "RequestInboxKey",
     "RequestSecret",
@@ -301,6 +309,7 @@ pub struct Agent {
     questions: crate::core::questions::Questions,
     memberships: RwLock<std::collections::HashMap<String, String>>,
     project: RwLock<Option<String>>,
+    knowledge: RwLock<Option<crate::knowledge::Settings>>,
     waiting: crate::core::asking::Waiting,
     applied: RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>,
 }
@@ -361,6 +370,7 @@ impl Agent {
             questions,
             memberships: RwLock::new(std::collections::HashMap::new()),
             project: RwLock::new(None),
+            knowledge: RwLock::new(None),
             waiting: crate::core::asking::Waiting::new(),
             applied: RwLock::new(applied),
         });
@@ -776,6 +786,7 @@ impl Agent {
             };
             task.capabilities = role.actions().iter().map(|a| a.to_string()).collect();
             task.skills = self.skills_for(&task, &role).await;
+            task.knowledge = self.knowledge_block(&role).await;
             let (context, token_limit) = {
                 let config = self.config.read().await;
                 let limit = context_limit_for(&config, level);
@@ -1081,6 +1092,7 @@ impl Agent {
             interface_mode: *self.mode.read().await,
             mode: self.work_mode().await,
             unattended: false,
+            knowledge: None,
         }
     }
 
@@ -2523,6 +2535,16 @@ impl Agent {
                         query: query.clone(),
                     };
                     let text = self.project_note(ui, task, &note).await?;
+                    results.push(text);
+                }
+
+                ActionType::KnowledgeSearch { .. }
+                | ActionType::KnowledgeRead { .. }
+                | ActionType::KnowledgeWrite { .. }
+                | ActionType::KnowledgeUpdate { .. }
+                | ActionType::KnowledgeDelete { .. }
+                | ActionType::KnowledgeScope { .. } => {
+                    let text = self.knowledge(ui, task, action).await?;
                     results.push(text);
                 }
 
@@ -4222,6 +4244,7 @@ mod subagent_tests {
             interface_mode: InterfaceMode::Cli,
             mode: WorkMode::Manual,
             unattended: false,
+            knowledge: None,
         }
     }
 
@@ -4521,6 +4544,7 @@ mod subagent_tests {
 
 mod cockpit;
 mod control;
+mod knowledge;
 mod notes;
 mod sessions;
 mod setup;
@@ -4541,6 +4565,9 @@ mod setup_tests;
 
 #[cfg(test)]
 mod notes_tests;
+
+#[cfg(test)]
+mod knowledge_tests;
 
 #[cfg(test)]
 mod expansion_tests {
@@ -4819,6 +4846,7 @@ mod expansion_tests {
             interface_mode: InterfaceMode::Cli,
             mode: WorkMode::Manual,
             unattended: false,
+            knowledge: None,
         }
     }
 

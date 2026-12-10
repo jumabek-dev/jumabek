@@ -49,6 +49,13 @@ const BASICS: Group = &[
 ];
 const REPORTING: Group = &["NotifyParent"];
 const MEMORY: Group = &["Remember", "Forget", "ProjectNote"];
+const KNOWLEDGE_READ: Group = &["KnowledgeSearch", "KnowledgeRead"];
+const KNOWLEDGE_WRITE: Group = &[
+    "KnowledgeWrite",
+    "KnowledgeUpdate",
+    "KnowledgeDelete",
+    "KnowledgeScope",
+];
 const ACTING: Group = &["PermissionRequest", "RequestSecret", "SetSetting"];
 const GRANTED: Group = &["RequestGrant"];
 const SPAWNING: Group = &[
@@ -81,7 +88,16 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::ReadOnly,
             may_build: false,
         },
-        groups: &[BASICS, MEMORY, ACTING, SPAWNING, BOARD, SCHEDULING, TOPICS],
+        groups: &[
+            BASICS,
+            MEMORY,
+            KNOWLEDGE_READ,
+            ACTING,
+            SPAWNING,
+            BOARD,
+            SCHEDULING,
+            TOPICS,
+        ],
         prompt: "You plan, talk to the user and delegate. You may look things up with read-only \
                  methods, but anything that changes something goes to a doer, and a new skill \
                  goes to a builder. Pass each helper everything it needs: it knows nothing else.",
@@ -93,7 +109,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::ReadOnly,
             may_build: false,
         },
-        groups: &[BASICS, REPORTING, BOARD],
+        groups: &[BASICS, REPORTING, KNOWLEDGE_READ, BOARD],
         prompt: "You only read and watch: fetch, list, search, look. You change nothing. \
                  Report what you found, briefly and exactly.",
     },
@@ -113,7 +129,16 @@ const BUILT_INS: [BuiltIn; 5] = [
         level: Level::Medium,
         powers: Powers::DOER,
         groups: &[
-            BASICS, REPORTING, MEMORY, ACTING, GRANTED, SPAWNING, BOARD, TOPICS,
+            BASICS,
+            REPORTING,
+            MEMORY,
+            KNOWLEDGE_READ,
+            KNOWLEDGE_WRITE,
+            ACTING,
+            GRANTED,
+            SPAWNING,
+            BOARD,
+            TOPICS,
         ],
         prompt: "You carry out one concrete task with the skills you have, then report what you \
                  did and what came of it. If a review sends you fixes, apply them.",
@@ -125,7 +150,17 @@ const BUILT_INS: [BuiltIn; 5] = [
             calls: Calls::Any,
             may_build: true,
         },
-        groups: &[BASICS, REPORTING, ACTING, GRANTED, SPAWNING, BOARD, TOPICS],
+        groups: &[
+            BASICS,
+            REPORTING,
+            KNOWLEDGE_READ,
+            KNOWLEDGE_WRITE,
+            ACTING,
+            GRANTED,
+            SPAWNING,
+            BOARD,
+            TOPICS,
+        ],
         prompt: "You write a new skill (GenerateChunk), get it built and checked, and report its \
                  name and methods. Nobody else may write skills.",
     },
@@ -369,6 +404,64 @@ mod tests {
             assert!(refusal(&role, &chunk(), None).is_some(), "{name} wrote one");
         }
         assert!(refusal(&resolve(&config, BUILDER).unwrap(), &chunk(), None).is_none());
+    }
+
+    #[test]
+    fn a_reader_and_the_orchestrator_may_search_and_read_knowledge_but_not_write_it() {
+        let config = config("");
+        for name in [READER, ORCHESTRATOR] {
+            let role = resolve(&config, name).unwrap();
+            for kind in ["KnowledgeSearch", "KnowledgeRead"] {
+                assert!(
+                    refusal(&role, &sample_action(kind), None).is_none(),
+                    "{name} {kind}"
+                );
+            }
+            for kind in [
+                "KnowledgeWrite",
+                "KnowledgeUpdate",
+                "KnowledgeDelete",
+                "KnowledgeScope",
+            ] {
+                let told = refusal(&role, &sample_action(kind), None);
+                assert!(
+                    told.is_some_and(|text| text.contains("[ROLE")),
+                    "{name} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_doer_a_builder_and_a_role_of_the_users_own_may_write_knowledge() {
+        let config = config("\n[roles.cook]\nprompt = 'cook'\n");
+        for name in [DOER, BUILDER, "cook"] {
+            let role = resolve(&config, name).unwrap();
+            for kind in [
+                "KnowledgeSearch",
+                "KnowledgeRead",
+                "KnowledgeWrite",
+                "KnowledgeUpdate",
+                "KnowledgeDelete",
+                "KnowledgeScope",
+            ] {
+                assert!(
+                    refusal(&role, &sample_action(kind), None).is_none(),
+                    "{name} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_thinker_has_no_knowledge_actions_at_all() {
+        let thinker = resolve(&config(""), THINKER).unwrap();
+        assert!(
+            thinker
+                .actions()
+                .iter()
+                .all(|action| !action.starts_with("Knowledge"))
+        );
     }
 
     #[test]

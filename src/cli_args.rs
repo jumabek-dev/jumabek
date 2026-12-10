@@ -87,6 +87,14 @@ pub enum Manage {
     },
     Doctor,
     Where,
+    Kb {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
     Update {
         #[arg(long, conflicts_with_all = ["yes", "rollback"])]
         check: bool,
