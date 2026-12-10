@@ -124,6 +124,54 @@ impl Index {
         tx.commit().map_err(failed)
     }
 
+    pub fn record_usage(&self, entry: &str, scope: &str, outcome: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO kb_usage (entry_id, scope_id, outcome, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![entry, scope, outcome, chrono::Utc::now().to_rfc3339()],
+            )
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    pub fn usage(&self, entry: &str) -> Result<Vec<(String, String, usize)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT scope_id, outcome, count(*) FROM kb_usage WHERE entry_id = ?1 \
+                 GROUP BY scope_id, outcome ORDER BY scope_id, outcome",
+            )
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map(params![entry], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as usize))
+            })
+            .map_err(failed)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(failed)
+    }
+
+    pub fn all_usage(&self) -> Result<Vec<(String, String, String, usize)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT entry_id, scope_id, outcome, count(*) FROM kb_usage \
+                 GROUP BY entry_id, scope_id, outcome ORDER BY entry_id, scope_id, outcome",
+            )
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? as usize,
+                ))
+            })
+            .map_err(failed)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(failed)
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<String>, String> {
         let Some(matching) = build_match_query(query) else {
             return Ok(Vec::new());

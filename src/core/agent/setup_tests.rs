@@ -153,7 +153,8 @@ fn home(base_uri: &str, mode: &str, secrets: Option<&str>) -> Home {
 }
 
 async fn agent_in(home: &Home, settings: Vec<SettingSpec>) -> (Arc<Agent>, Arc<AtomicUsize>) {
-    let (config, _) = Config::load_from(&home.files).expect("the test config did not load");
+    let (mut config, _) = Config::load_from(&home.files).expect("the test config did not load");
+    config.knowledge.suggest = false;
     let memory = Memory::open(&home.db, "cli").await.expect("memory");
     let runs = Arc::new(AtomicUsize::new(0));
 

@@ -50,11 +50,14 @@ const BASICS: Group = &[
 const REPORTING: Group = &["NotifyParent"];
 const MEMORY: Group = &["Remember", "Forget", "ProjectNote"];
 const KNOWLEDGE_READ: Group = &["KnowledgeSearch", "KnowledgeRead"];
+const KNOWLEDGE_USE: Group = &["KnowledgeUsage"];
 const KNOWLEDGE_WRITE: Group = &[
     "KnowledgeWrite",
     "KnowledgeUpdate",
     "KnowledgeDelete",
     "KnowledgeScope",
+    "KnowledgePlaybook",
+    "KnowledgeRefactor",
 ];
 const ACTING: Group = &["PermissionRequest", "RequestSecret", "SetSetting"];
 const GRANTED: Group = &["RequestGrant"];
@@ -92,6 +95,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             BASICS,
             MEMORY,
             KNOWLEDGE_READ,
+            KNOWLEDGE_USE,
             ACTING,
             SPAWNING,
             BOARD,
@@ -133,6 +137,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             REPORTING,
             MEMORY,
             KNOWLEDGE_READ,
+            KNOWLEDGE_USE,
             KNOWLEDGE_WRITE,
             ACTING,
             GRANTED,
@@ -154,6 +159,7 @@ const BUILT_INS: [BuiltIn; 5] = [
             BASICS,
             REPORTING,
             KNOWLEDGE_READ,
+            KNOWLEDGE_USE,
             KNOWLEDGE_WRITE,
             ACTING,
             GRANTED,
@@ -422,6 +428,8 @@ mod tests {
                 "KnowledgeUpdate",
                 "KnowledgeDelete",
                 "KnowledgeScope",
+                "KnowledgePlaybook",
+                "KnowledgeRefactor",
             ] {
                 let told = refusal(&role, &sample_action(kind), None);
                 assert!(
@@ -444,6 +452,8 @@ mod tests {
                 "KnowledgeUpdate",
                 "KnowledgeDelete",
                 "KnowledgeScope",
+                "KnowledgePlaybook",
+                "KnowledgeRefactor",
             ] {
                 assert!(
                     refusal(&role, &sample_action(kind), None).is_none(),

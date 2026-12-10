@@ -1203,8 +1203,13 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
         }
 
         Manage::Kb { args } => {
-            let lines = knowledge::command::command_result(&args.join(" "))
-                .map_err(JumabekError::ConfigError)?;
+            let lines = match knowledge::command::command_result(&args.join(" ")) {
+                Ok(lines) => lines,
+                Err(why) => {
+                    eprintln!("  {}", why);
+                    std::process::exit(1);
+                }
+            };
             for line in lines {
                 println!("  {}", line);
             }

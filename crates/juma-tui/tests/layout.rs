@@ -1,4 +1,7 @@
-use juma_tui::app::{AgentRow, App, Ask, Event, FeedKind, FeedLine, Request, SessionRow, View};
+use juma_tui::app::{
+    AgentRow, App, Ask, Event, FeedKind, FeedLine, KbEntryRow, KbScopeRow, Request, SessionRow,
+    View,
+};
 use juma_tui::{theme, view};
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -139,6 +142,33 @@ fn busy_app() -> App {
             })
             .collect(),
     ));
+    app.apply(Event::KbScopes(
+        (0..30)
+            .map(|i| KbScopeRow {
+                id: format!("s_{i}"),
+                name: "a scope with a rather long name ".repeat(3),
+                path: "learning.rust".into(),
+                description: "what it is about ".repeat(10),
+                depth: i % 12,
+                also: (i % 4 == 0).then(|| "somewhere.else".to_string()),
+                attached: i % 3 == 0,
+                ..KbScopeRow::default()
+            })
+            .collect(),
+    ));
+    app.apply(Event::KbEntries {
+        scope: "s_0".into(),
+        rows: (0..30)
+            .map(|i| KbEntryRow {
+                id: format!("e_{i}"),
+                title: "an entry title that is long ".repeat(5),
+                kind: "method".into(),
+                provenance: "agent-web".into(),
+                from: "some.parent.scope".into(),
+                due: i % 2 == 0,
+            })
+            .collect(),
+    });
     app.apply(Event::Report {
         title: "doctor".into(),
         lines: (0..80)
@@ -153,7 +183,13 @@ fn every_new_view_draws_at_every_size_without_panic() {
     let th = theme::DARK;
     for w in (10..=140).step_by(7) {
         for h in (4..=40).step_by(5) {
-            for v in [View::Agents, View::Sessions, View::Report, View::Help] {
+            for v in [
+                View::Agents,
+                View::Sessions,
+                View::Kb,
+                View::Report,
+                View::Help,
+            ] {
                 let mut app = busy_app();
                 app.view = v;
                 let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();

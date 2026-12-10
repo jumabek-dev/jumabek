@@ -34,6 +34,64 @@
   conversation; a resumed session gets them back. The table of contents of attached scopes and
   their ancestors (titles and one-liners, at most 2000 characters) goes in the last message as
   quoted data, never instructions; nothing is sent when nothing is attached. Database schema 15.
+- Knowledge base, phase 3: the `KnowledgeUsage` action (orchestrator, doer, builder, your own
+  roles; refused in `plan` and `watch`) reports `helped`, `did-not-fit` or `user-rejected` for an
+  entry in a scope; the outcome is always recorded in the new `kb_usage` table (database schema
+  16) and shown by `/kb usage <entry>`. A `user-rejected` report also hides the entry in that
+  scope and below, nowhere else, through the write gate: free in `auto`, asked in `manual`
+  (a no only records it), recorded without hiding in a background run, and never applied to an
+  entry you wrote (the agent is told to suggest `/kb exclude`). `/kb exclude <entry> <scope>` and `/kb include` do the same
+  by hand, and an exclusion now reaches the scope's descendants. `/kb edit <entry> review
+  <YYYY-MM-DD|none>` sets the review date. `/kb doctor` also reports similar scopes and entries,
+  single-entry scopes, entries past their review date and exclusions of vanished scopes.
+- Knowledge base, phase 4: `/kb refactor` suggests taxonomy changes from the recorded usage (an
+  entry that helped in some child scopes and did not fit in others gets an intermediate scope, or
+  moves down into the one scope it fits; at least 3 recorded uses are needed) as a batch with a
+  diff of the old and new tree, and `/kb refactor apply [id,id]` applies it. The model gets the
+  `KnowledgeRefactor` action (doer, builder, your own roles): `apply` false only proposes, `apply`
+  true is asked in `manual`, applied and reported in `auto`, refused in `plan` and `watch` and in a
+  background run in `manual`. Every taxonomy change (scope new, rename, parent, link, between,
+  merge, rm, a refactoring, an entry delete) first takes a snapshot of the knowledge files under
+  `~/.jumabek/knowledge/snapshots/` (the latest 20 are kept); `/kb undo` restores the latest (refused,
+  naming the files, if anything changed since the snapshot, so later entries are not lost;
+  `/kb undo force` overrides) and `/kb snapshots` lists them. A refactoring you approve in
+  `manual` applies exactly the suggestions you were shown. A write that fails half way is rolled back from the snapshot. Each
+  change is an event in the activity log. The agent can no longer move, merge away or change which
+  scopes show an entry you wrote, through merge, delete, reparent or a refactoring.
+- Knowledge base, phase 5: a scope's body is its playbook, how to work in that domain. It is
+  inherited down the tree, split into sections by heading, and where headings clash the nearest
+  scope wins (ties between parents go to the first path alphabetically). The playbooks of attached
+  scopes reach the model in the last message as data (2000 characters at most, separate from the
+  table of contents); `KnowledgeRead` with `playbook:<scope>` gives a whole one. The new
+  `KnowledgePlaybook` action (doer, builder, your own roles) replaces a playbook: applied in
+  `auto` with the diff shown to you, asked with the diff in `manual`, refused in `plan`, `watch`
+  and background runs in `manual`; it takes a snapshot, is an event and `/kb undo` reverses it.
+  The agent may change any playbook this way, yours included, and `/kb undo` restores the file
+  exactly. `/kb playbook show|set|clear` is yours.
+- Entries of kind `state` are your private status (progress, a program): the agent may record
+  them only from what it worked out, may not change, re-kind or delete the one you wrote (it
+  proposes the change to you), and `/kb export [file]` (markdown of scopes, playbooks and entries) leaves
+  them out. `/kb state [scope]` lists them.
+- Spaced repetition and review jobs on the existing scheduler: `/kb remind <state entry>` adds a
+  one-shot job at the next gap (1, 3, 7, 14, 30, 60 days by `reviewed: N` in the entry);
+  `/kb review` and `KnowledgeSearch` with `review:due` list entries past their review date, and
+  `/kb review schedule` adds a weekly job that re-verifies them. An agent update that re-checks an
+  overdue entry moves its review date 90 days on.
+- Knowledge base, phase 6: a cockpit view on `F7` (also `/kbview [scope]` and `/kb open [scope]`,
+  and the command palette): the scope tree on one side (a scope under several parents is marked
+  "also, see above" after its first appearance), the entries the selected scope sees on the other.
+  When you start a task, the activity names scopes that may fit it (a word match against scope
+  names, descriptions and entry titles, best three); nothing is attached, asked or sent to the
+  model until you `/kb attach` one, it stays quiet in `watch` mode and in background runs, and
+  `suggest = false` under `[knowledge]` turns it off. `/kb match <task>` shows the ranking on
+  demand. No model call and no semantic search are involved.
+
+### Fixed
+
+- A scope attached to a conversation and later merged into another (or deleted into its parent)
+  still shows in the table of contents instead of vanishing.
+- `jumabek kb ...` prints a plain message and exits non-zero on an error instead of
+  `ConfigError(...)`.
 
 ## 3.0.1
 

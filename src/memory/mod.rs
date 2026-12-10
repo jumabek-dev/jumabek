@@ -931,6 +931,17 @@ mod tests {
         assert_eq!(version, schema::SCHEMA_VERSION);
     }
 
+    #[test]
+    fn a_database_from_before_the_usage_table_gets_it_on_migration() {
+        let conn = seeded(&[]);
+        conn.execute_batch("DROP TABLE IF EXISTS kb_usage; PRAGMA user_version = 15;")
+            .unwrap();
+
+        migrate(&conn).unwrap();
+
+        assert!(table_exists(&conn, "kb_usage"));
+    }
+
     fn table_exists(conn: &Connection, name: &str) -> bool {
         conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",

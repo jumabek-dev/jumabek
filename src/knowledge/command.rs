@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
+use super::actions;
 use super::library::{Library, NewEntry};
-use super::model::{DEFAULT_KIND, Entry, Scope};
-use super::{Kb, Settings};
+use super::model::{BY_USER, DEFAULT_KIND, Entry, STATE_KIND, Scope, today};
+use super::{Kb, Settings, export, playbook, schedule, suggest};
 
 type Lines = Result<Vec<String>, String>;
 
@@ -13,7 +14,10 @@ fn usage() -> Vec<String> {
         "/kb show <entry>                     one entry in full",
         "/kb search <words>                   look through the entries",
         "/kb new <scope[,scope]> [kind=<k>] [source=<url>] <title>[: body]",
-        "/kb edit <entry> title|body|kind|source <text>",
+        "/kb edit <entry> title|body|kind|source|review <text>   (review: YYYY-MM-DD or none)",
+        "/kb exclude <entry> <scope>          hide the entry in that scope and below, nowhere else",
+        "/kb include <entry> <scope>          show it there again",
+        "/kb usage <entry>                    how often it helped, did not fit or was rejected",
         "/kb rm <entry>                       soft delete: moves it to the trash",
         "/kb restore <entry> [scope[,scope]]  bring one back from the trash",
         "/kb trash                            what is in the trash",
@@ -27,10 +31,22 @@ fn usage() -> Vec<String> {
         "/kb scope link <scope> <parent>         add a parent",
         "/kb scope between <parent> <name> [children=a,b] [entries=e1,e2]: <description>",
         "/kb scope merge <into> <scope[,scope]>",
+        "/kb playbook show <scope>            the playbook a scope works by: its own and inherited, the nearest wins",
+        "/kb playbook set <scope>: <text>     replace a scope's playbook (\\n makes a new line)",
+        "/kb playbook clear <scope>           empty it",
+        "/kb state [scope]                    your private state entries (kind=state: progress, program, status); never exported",
+        "/kb remind <state entry>             a background job for the next spaced-repetition review of a state entry",
+        "/kb review [schedule]                entries whose review date passed; schedule makes the weekly re-check job",
+        "/kb export [file]                    the knowledge as markdown, playbooks included, state left out",
         "/kb attach <scope>                   put the scope's table of contents in front of the model",
         "/kb detach <scope>                   take it away again",
         "/kb attached                         what this conversation has attached",
         "/kb tree [scope]                     the scopes, or one scope with what it inherits",
+        "/kb match <task>                     scopes that fit a task, best first; attaches nothing",
+        "/kb open [scope]                     the scope tree and its entries, a cockpit view (F7)",
+        "/kb refactor [apply [id,id]]         suggestions from how entries were used, with a diff; apply them",
+        "/kb undo [force]                     restore the files as they were before the last taxonomy change; refused if files changed since, force overrides",
+        "/kb snapshots                        what /kb undo can go back to (the last 20 are kept)",
         "/kb doctor                           broken files and tangled knowledge",
         "/kb reindex                          rebuild the index from the files",
     ]
@@ -49,8 +65,17 @@ pub fn run(settings: &Settings, args: &str) -> Vec<String> {
 }
 
 pub fn execute(settings: &Settings, args: &str) -> Lines {
-    let mut kb = Kb::open(settings)?;
-    dispatch(&mut kb, args)
+    execute_logged(settings, args).0
+}
+
+pub fn execute_logged(settings: &Settings, args: &str) -> (Lines, Vec<String>) {
+    match Kb::open(settings) {
+        Ok(mut kb) => {
+            let outcome = dispatch(&mut kb, args);
+            (outcome, kb.take_journal())
+        }
+        Err(why) => (Err(why), Vec::new()),
+    }
 }
 
 pub fn lines_of(outcome: Lines) -> Vec<String> {
@@ -148,6 +173,9 @@ fn dispatch(kb: &mut Kb, args: &str) -> Lines {
         "search" => search(kb, rest),
         "new" | "add" => new_entry(kb, rest),
         "edit" => edit(kb, rest),
+        "exclude" => exclude(kb, rest),
+        "include" => include(kb, rest),
+        "usage" => usage_of(kb, rest),
         "rm" | "delete" => remove(kb, rest),
         "restore" => restore(kb, rest),
         "trash" => trash(kb),
@@ -156,8 +184,26 @@ fn dispatch(kb: &mut Kb, args: &str) -> Lines {
         "unlink" => unlink(kb, rest),
         "scope" => scope(kb, rest),
         "tree" => tree(kb, rest),
+        "match" => matching(kb, rest, &[]),
+        "open" => Err(
+            "the scope tree with its entries is a cockpit view (F7 or /kb open); /kb tree and \
+             /kb list draw it here"
+                .to_string(),
+        ),
+        "refactor" | "suggest" => refactor(kb, rest),
+        "undo" => undo(kb, rest),
+        "snapshots" => snapshots(kb),
         "doctor" => doctor(kb),
         "reindex" => reindex(kb),
+        "playbook" => playbook_command(kb, rest),
+        "state" => state(kb, rest),
+        "export" => export(kb, rest),
+        "review" if rest.is_empty() => review(kb),
+        "review" | "remind" => Err(
+            "scheduling belongs to a session: use /kb remind <state entry> and /kb review \
+             schedule inside one"
+                .to_string(),
+        ),
         "attach" | "detach" | "attached" => Err(
             "attaching belongs to a conversation: use /kb attach, /kb detach and /kb attached \
              inside a session"
@@ -347,7 +393,7 @@ fn edit(kb: &mut Kb, rest: &str) -> Lines {
     let (reference, after) = entry_ref(kb, rest, 2);
     let (field, text) = split_word(after);
     if reference.is_empty() || text.is_empty() {
-        return Err("/kb edit <entry> title|body|kind|source <text>".to_string());
+        return Err("/kb edit <entry> title|body|kind|source|review <text>".to_string());
     }
     let id = kb.change(|library, _| {
         library.edit_entry(&reference, |entry| {
@@ -356,9 +402,16 @@ fn edit(kb: &mut Kb, rest: &str) -> Lines {
                 "body" => entry.body = text.to_string(),
                 "kind" => entry.kind = super::model::one_line(text).to_lowercase(),
                 "source" => entry.sources.push(text.to_string()),
+                "review" if text == "none" => entry.review_after = None,
+                "review" => {
+                    chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| {
+                        format!("'{}' is not a date: write it as YYYY-MM-DD, or none", text)
+                    })?;
+                    entry.review_after = Some(text.to_string());
+                }
                 other => {
                     return Err(format!(
-                        "'{}' cannot be edited this way: title, body, kind or source",
+                        "'{}' cannot be edited this way: title, body, kind, source or review",
                         other
                     ));
                 }
@@ -369,8 +422,54 @@ fn edit(kb: &mut Kb, rest: &str) -> Lines {
     Ok(vec![format!("updated {}", id)])
 }
 
+fn exclude(kb: &mut Kb, rest: &str) -> Lines {
+    let (reference, scope) = entry_ref(kb, rest, 1);
+    if reference.is_empty() || scope.is_empty() {
+        return Err("/kb exclude <entry> <scope>".to_string());
+    }
+    let id = kb.change(|library, _| library.exclude_entry(&reference, scope))?;
+    let entry = &kb.library().entries[&id];
+    Ok(vec![format!(
+        "{} is hidden in {} and below; excluded in {}",
+        id,
+        scope,
+        scope_paths(kb.library(), &entry.exclude)
+    )])
+}
+
+fn include(kb: &mut Kb, rest: &str) -> Lines {
+    let (reference, scope) = entry_ref(kb, rest, 1);
+    if reference.is_empty() || scope.is_empty() {
+        return Err("/kb include <entry> <scope>".to_string());
+    }
+    let id = kb.change(|library, _| library.include_entry(&reference, scope))?;
+    Ok(vec![format!("{} is shown in {} again", id, scope)])
+}
+
+fn usage_of(kb: &Kb, rest: &str) -> Lines {
+    let library = kb.library();
+    let id = library.resolve_entry(unquote(rest))?;
+    let rows = kb.usage(&id)?;
+    if rows.is_empty() {
+        return Ok(vec![format!("{} has not been used yet", id)]);
+    }
+    Ok(rows
+        .iter()
+        .map(|(scope, outcome, count)| {
+            format!(
+                "{}  {:<13} {}",
+                scope_paths(library, std::slice::from_ref(scope)),
+                outcome,
+                count
+            )
+        })
+        .collect())
+}
+
 fn remove(kb: &mut Kb, rest: &str) -> Lines {
-    let removed = kb.change(|library, _| library.remove_entry(unquote(rest)))?;
+    let removed = kb.restructure(&format!("delete entry {}", unquote(rest)), |library, _| {
+        library.remove_entry(unquote(rest))
+    })?;
     Ok(vec![format!(
         "moved {} ({}) to the trash; /kb restore {} brings it back",
         removed.id, removed.title, removed.id
@@ -487,8 +586,9 @@ fn scope_new(kb: &mut Kb, rest: &str) -> Lines {
         }
     };
 
-    let id =
-        kb.change(|library, limits| library.graph.create(&name, description, &parents, limits))?;
+    let id = kb.restructure(&format!("scope new {}", name), |library, limits| {
+        library.graph.create(&name, description, &parents, limits)
+    })?;
     Ok(vec![format!(
         "created {} ({})",
         kb.library().graph.path(&id),
@@ -543,7 +643,10 @@ fn scope_rename(kb: &mut Kb, rest: &str) -> Lines {
     }
     let id = kb.library().graph.resolve(reference)?;
     let before = kb.library().graph.path(&id);
-    kb.change(|library, _| library.graph.rename(&id, name))?;
+    kb.restructure(
+        &format!("scope rename {} to {}", before, name),
+        |library, _| library.graph.rename(&id, name),
+    )?;
     Ok(vec![format!(
         "renamed {} to {}; the old path still resolves",
         before,
@@ -563,7 +666,9 @@ fn scope_parent(kb: &mut Kb, rest: &str) -> Lines {
     } else {
         csv(parents)
     };
-    kb.change(|library, limits| library.graph.reparent(&id, &parents, limits))?;
+    kb.restructure(&format!("scope parent {}", before), |library, limits| {
+        library.graph.reparent(&id, &parents, limits)
+    })?;
     Ok(vec![format!(
         "{} is now {}",
         before,
@@ -578,7 +683,9 @@ fn scope_link(kb: &mut Kb, rest: &str) -> Lines {
     }
     let id = kb.library().graph.resolve(reference)?;
     let parent = kb.library().graph.resolve(parent)?;
-    kb.change(|library, limits| library.graph.add_parent(&id, &parent, limits))?;
+    kb.restructure(&format!("scope link {}", reference), |library, limits| {
+        library.graph.add_parent(&id, &parent, limits)
+    })?;
     Ok(vec![format!(
         "{} now has the paths {}",
         kb.library()
@@ -619,9 +726,12 @@ fn scope_between(kb: &mut Kb, rest: &str) -> Lines {
         }
     }
 
-    let id = kb.change(|library, limits| {
-        library.insert_between(parent, name, description, &children, &entries, limits)
-    })?;
+    let id = kb.restructure(
+        &format!("scope between {} {}", parent, name),
+        |library, limits| {
+            library.insert_between(parent, name, description, &children, &entries, limits)
+        },
+    )?;
     Ok(vec![format!(
         "inserted {} ({}); moved {} and {} beneath it; the old paths still resolve",
         kb.library().graph.path(&id),
@@ -637,7 +747,10 @@ fn scope_merge(kb: &mut Kb, rest: &str) -> Lines {
     if into.is_empty() || from.is_empty() {
         return Err("/kb scope merge <into> <scope[,scope]>".to_string());
     }
-    kb.change(|library, limits| library.merge_scopes(into, &from, limits))?;
+    kb.restructure(
+        &format!("scope merge {} into {}", from.join(", "), into),
+        |library, limits| library.merge_scopes(into, &from, limits),
+    )?;
     let target = kb.library().graph.resolve(into)?;
     Ok(vec![format!(
         "merged {} into {}; their old paths still resolve",
@@ -652,12 +765,143 @@ fn scope_delete(kb: &mut Kb, rest: &str) -> Lines {
     }
     let id = kb.library().graph.resolve(rest)?;
     let path = kb.library().graph.path(&id);
-    let moved = kb.change(|library, limits| library.delete_scope(&id, limits))?;
+    let moved = kb.restructure(&format!("scope delete {}", path), |library, limits| {
+        library.delete_scope(&id, limits)
+    })?;
     Ok(vec![format!(
         "deleted {}; its children and {} went to its parent",
         path,
         plural(moved.len(), "entry", "entries")
     )])
+}
+
+fn playbook_command(kb: &mut Kb, rest: &str) -> Lines {
+    let (word, after) = split_word(rest);
+    match word {
+        "show" if !after.is_empty() => {
+            let found = playbook::full(kb.library(), after)?;
+            let id = kb.library().graph.resolve(after)?;
+            let mut lines: Vec<String> = found.lines().map(str::to_string).collect();
+            if let Some(scope) = kb.library().graph.get(&id)
+                && !scope.playbook.trim().is_empty()
+            {
+                lines.push(format!(
+                    "(its own text was written by {})",
+                    scope.playbook_by
+                ));
+            }
+            Ok(lines)
+        }
+        "set" => {
+            let Some((reference, text)) = after.split_once(':') else {
+                return Err("/kb playbook set <scope>: <text>".to_string());
+            };
+            let text = text.trim().replace("\\n", "\n");
+            if text.trim().is_empty() {
+                return Err(
+                    "the playbook is empty: /kb playbook clear <scope> removes it".to_string(),
+                );
+            }
+            set_playbook(kb, reference.trim(), &text)
+        }
+        "clear" if !after.is_empty() => set_playbook(kb, after, ""),
+        _ => Err("/kb playbook show <scope> | set <scope>: <text> | clear <scope>".to_string()),
+    }
+}
+
+fn set_playbook(kb: &mut Kb, reference: &str, text: &str) -> Lines {
+    if text.chars().count() > playbook::PLAYBOOK_MAX_CHARS {
+        return Err(format!(
+            "a playbook is at most {} characters",
+            playbook::PLAYBOOK_MAX_CHARS
+        ));
+    }
+    let id = kb.library().graph.resolve(reference)?;
+    let path = kb.library().graph.path(&id);
+    let old = kb
+        .library()
+        .graph
+        .get(&id)
+        .map(|scope| scope.playbook.clone())
+        .unwrap_or_default();
+    kb.restructure(&format!("playbook {}", path), |library, _| {
+        library.graph.set_playbook(&id, text, BY_USER)
+    })?;
+    let mut lines = vec![format!(
+        "the playbook of {} is changed; /kb undo takes it back",
+        path
+    )];
+    lines.extend(playbook::shown_diff(&old, text));
+    Ok(lines)
+}
+
+fn state(kb: &Kb, rest: &str) -> Lines {
+    let library = kb.library();
+    let found: Vec<&Entry> = if rest.is_empty() {
+        library
+            .entries
+            .values()
+            .filter(|entry| entry.kind == STATE_KIND)
+            .collect()
+    } else {
+        let id = library.graph.resolve(rest)?;
+        library
+            .inherited(&id)
+            .into_iter()
+            .map(|hit| hit.entry)
+            .filter(|entry| entry.kind == STATE_KIND)
+            .collect()
+    };
+    if found.is_empty() {
+        return Ok(vec![
+            "no state entries: /kb new <scope> kind=state <title>: reviewed: 0".to_string(),
+        ]);
+    }
+    let mut lines = Vec::new();
+    for entry in found {
+        lines.push(entry_line(library, entry));
+        lines.extend(entry.body.lines().map(|line| format!("    {}", line)));
+    }
+    Ok(lines)
+}
+
+fn export(kb: &Kb, rest: &str) -> Lines {
+    let text = export::render(kb.library());
+    if rest.is_empty() {
+        return Ok(text.lines().map(str::to_string).collect());
+    }
+    let path = std::path::Path::new(unquote(rest));
+    if path.exists() {
+        return Err(format!(
+            "{} already exists: /kb export never overwrites a file",
+            path.display()
+        ));
+    }
+    std::fs::write(path, &text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(vec![format!(
+        "exported to {}; state entries are not in it",
+        path.display()
+    )])
+}
+
+fn review(kb: &Kb) -> Lines {
+    let library = kb.library();
+    let due = schedule::due_reviews(library, &today());
+    if due.is_empty() {
+        return Ok(vec!["no entry is due for review".to_string()]);
+    }
+    let mut lines: Vec<String> = due
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}  review was due {}",
+                entry_line(library, entry),
+                entry.review_after.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    lines.push(plural(due.len(), "entry is due", "entries are due"));
+    Ok(lines)
 }
 
 fn tree_lines(
@@ -707,6 +951,14 @@ fn tree_lines(
         };
         tree_lines(library, child, &next_prefix, branch, shown, lines);
     }
+}
+
+pub fn matching(kb: &Kb, task: &str, attached: &[String]) -> Lines {
+    if task.trim().is_empty() {
+        return Err("/kb match <the task in words>".to_string());
+    }
+    let found = suggest::suggest(kb.library(), task, attached, suggest::SUGGEST_LIMIT);
+    Ok(suggest::lines(&found))
 }
 
 fn tree(kb: &Kb, rest: &str) -> Lines {
@@ -761,6 +1013,67 @@ fn tree(kb: &Kb, rest: &str) -> Lines {
         }
     }
     Ok(lines)
+}
+
+fn refactor(kb: &mut Kb, rest: &str) -> Lines {
+    let (word, ids) = split_word(rest);
+    match word {
+        "" => {
+            let mut lines = actions::refactor_preview(kb, &[])?;
+            if lines.len() > 1 {
+                lines.push(
+                    "/kb refactor apply [id,id] applies them all or the ones named".to_string(),
+                );
+            }
+            Ok(lines)
+        }
+        "apply" => Ok(actions::refactor_apply(kb, &csv(ids), false)?
+            .lines()
+            .map(str::to_string)
+            .collect()),
+        other => Err(format!(
+            "'{}': use /kb refactor, or /kb refactor apply [id,id]",
+            other
+        )),
+    }
+}
+
+fn undo(kb: &mut Kb, rest: &str) -> Lines {
+    let force = match rest {
+        "" => false,
+        "force" => true,
+        other => return Err(format!("'{}': use /kb undo or /kb undo force", other)),
+    };
+    let label = kb.undo(force)?;
+    Ok(vec![format!(
+        "undone: {}; the files and the index are as they were before it",
+        label
+    )])
+}
+
+fn snapshots(kb: &Kb) -> Lines {
+    let found = kb.snapshots();
+    if found.is_empty() {
+        return Ok(vec![
+            "no snapshots yet: one is taken before every taxonomy change".to_string(),
+        ]);
+    }
+    Ok(found
+        .iter()
+        .enumerate()
+        .map(|(position, (name, label))| {
+            format!(
+                "{}{}  {}",
+                if position == 0 {
+                    "next undo  "
+                } else {
+                    "           "
+                },
+                name,
+                label
+            )
+        })
+        .collect())
 }
 
 fn doctor(kb: &Kb) -> Lines {

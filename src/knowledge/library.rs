@@ -351,7 +351,7 @@ impl Library {
         let mut found: Vec<Found> = self
             .entries
             .values()
-            .filter(|entry| !entry.exclude.iter().any(|id| id == scope))
+            .filter(|entry| !entry.exclude.iter().any(|id| chain.contains(id)))
             .filter_map(|entry| {
                 chain
                     .iter()
@@ -366,7 +366,33 @@ impl Library {
         found
     }
 
+    pub fn exclude_entry(&mut self, reference: &str, scope: &str) -> Result<String, String> {
+        let hidden = self.graph.resolve(scope)?;
+        self.edit_entry(reference, |entry| {
+            if entry.exclude.contains(&hidden) {
+                return Err("the entry is already excluded there".to_string());
+            }
+            entry.exclude.push(hidden);
+            Ok(())
+        })
+    }
+
+    pub fn include_entry(&mut self, reference: &str, scope: &str) -> Result<String, String> {
+        let shown = self.graph.resolve(scope)?;
+        self.edit_entry(reference, |entry| {
+            if !entry.exclude.contains(&shown) {
+                return Err("the entry is not excluded there".to_string());
+            }
+            entry.exclude.retain(|id| *id != shown);
+            Ok(())
+        })
+    }
+
     pub fn lint(&self, limits: &Limits) -> Vec<String> {
+        self.lint_on(limits, &today())
+    }
+
+    pub fn lint_on(&self, limits: &Limits, today: &str) -> Vec<String> {
         let mut findings = self.graph.check_limits(limits);
         findings.extend(self.graph.clashes());
 
@@ -407,6 +433,7 @@ impl Library {
                 ));
             }
         }
+        findings.extend(super::doctor::tidiness(self, today));
         findings
     }
 }

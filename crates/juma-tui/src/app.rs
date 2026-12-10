@@ -46,6 +46,7 @@ pub enum View {
     Help,
     Agents,
     Sessions,
+    Kb,
     Report,
 }
 
@@ -174,6 +175,45 @@ pub struct Sessions {
     pub query: String,
     pub detail: Option<(i64, String)>,
     pub editing: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KbScopeRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub depth: usize,
+    pub own: usize,
+    pub inherited: usize,
+    pub also: Option<String>,
+    pub attached: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KbEntryRow {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub provenance: String,
+    pub from: String,
+    pub due: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KbBrowser {
+    pub scopes: Vec<KbScopeRow>,
+    pub sel: usize,
+    pub entries: Vec<KbEntryRow>,
+    pub shown: Option<String>,
+    pub problem: Option<String>,
+    pub want: Option<String>,
+}
+
+impl KbBrowser {
+    pub fn current(&self) -> Option<&KbScopeRow> {
+        self.scopes.get(self.sel)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -358,6 +398,8 @@ pub enum Effect {
     Memory(String),
     Project(String),
     Kb(String),
+    KbScopes,
+    KbEntries(String),
     Mic,
     Core(String),
 }
@@ -371,22 +413,43 @@ pub enum Event {
     Info(String),
     Error(String),
     Activity(ActivityLine),
-    UpdateAvailable { version: String, text: String },
+    UpdateAvailable {
+        version: String,
+        text: String,
+    },
     Cockpit(Cockpit),
     Outstanding(Vec<Request>),
     Ask(Request),
     Withdraw(String),
-    Refused { id: String, why: String },
+    Refused {
+        id: String,
+        why: String,
+    },
     Busy(bool),
     WorkMode(String),
     Voice(VoicePhase),
     MicLevel(f32),
     Heard(String),
     Agents(Vec<AgentRow>),
-    AgentLine { agent: String, line: FeedLine },
+    AgentLine {
+        agent: String,
+        line: FeedLine,
+    },
     Sessions(Vec<SessionRow>),
-    SessionDetail { id: i64, text: String },
-    Report { title: String, lines: Vec<String> },
+    SessionDetail {
+        id: i64,
+        text: String,
+    },
+    KbScopes(Vec<KbScopeRow>),
+    KbEntries {
+        scope: String,
+        rows: Vec<KbEntryRow>,
+    },
+    KbProblem(String),
+    Report {
+        title: String,
+        lines: Vec<String>,
+    },
     ReportLine(String),
 }
 
@@ -464,6 +527,7 @@ pub struct App {
     pub attached: Option<String>,
     pub feed: Vec<FeedLine>,
     pub sessions: Sessions,
+    pub kb: KbBrowser,
     pub report: Option<Report>,
     pub confirm: Option<Confirm>,
     pub pane_scroll: usize,
@@ -520,6 +584,7 @@ impl App {
             attached: None,
             feed: vec![],
             sessions: Sessions::default(),
+            kb: KbBrowser::default(),
             report: None,
             confirm: None,
             pane_scroll: 0,
@@ -603,10 +668,13 @@ impl App {
 
     fn enter(&mut self, v: View) -> Vec<Effect> {
         self.open(v);
-        if self.view == View::Sessions {
-            vec![Effect::Sessions(None)]
-        } else {
-            vec![]
+        match self.view {
+            View::Sessions => vec![Effect::Sessions(None)],
+            View::Kb => {
+                self.kb.want = None;
+                vec![Effect::KbScopes]
+            }
+            _ => vec![],
         }
     }
 
@@ -740,6 +808,19 @@ impl App {
                     self.sessions.detail = Some((id, text));
                 }
             }
+            Event::KbScopes(rows) => self.set_kb_scopes(rows),
+            Event::KbEntries { scope, rows } => {
+                if self.kb.current().is_some_and(|row| row.id == scope) {
+                    self.kb.entries = rows;
+                    self.kb.shown = Some(scope);
+                    self.kb.problem = None;
+                }
+            }
+            Event::KbProblem(why) => {
+                self.kb.entries.clear();
+                self.kb.shown = None;
+                self.kb.problem = Some(why);
+            }
             Event::Report { title, lines } => {
                 self.report = Some(Report { title, lines });
                 self.set_view(View::Report);
@@ -751,6 +832,61 @@ impl App {
             }
         }
         vec![]
+    }
+
+    fn set_kb_scopes(&mut self, rows: Vec<KbScopeRow>) {
+        let keep = self.kb.current().map(|row| row.id.clone());
+        let wanted = self.kb.want.take();
+        self.kb.scopes = rows;
+        self.kb.entries.clear();
+        self.kb.shown = None;
+        self.kb.problem = None;
+        self.kb.sel = 0;
+        if let Some(word) = wanted {
+            match self
+                .kb
+                .scopes
+                .iter()
+                .position(|r| r.id == word || r.path == word || r.name == word)
+            {
+                Some(at) => self.kb.sel = at,
+                None => {
+                    self.kb.problem = Some(format!(
+                        "no scope '{}' in the knowledge base: the tree lists them",
+                        word
+                    ))
+                }
+            }
+        } else if let Some(at) = keep.and_then(|id| self.kb.scopes.iter().position(|r| r.id == id))
+        {
+            self.kb.sel = at;
+        }
+    }
+
+    fn move_scope(&mut self, down: bool) -> Vec<Effect> {
+        let last = self.kb.scopes.len().saturating_sub(1);
+        self.kb.sel = if down {
+            (self.kb.sel + 1).min(last)
+        } else {
+            self.kb.sel.saturating_sub(1)
+        };
+        self.kb.entries.clear();
+        self.kb.shown = None;
+        self.kb.problem = None;
+        self.load_scope()
+    }
+
+    fn load_scope(&self) -> Vec<Effect> {
+        match self.kb.current() {
+            Some(row) => vec![Effect::KbEntries(row.id.clone())],
+            None => vec![],
+        }
+    }
+
+    fn open_kb(&mut self, scope: Option<&str>) -> Vec<Effect> {
+        self.set_view(View::Kb);
+        self.kb.want = scope.map(str::to_string);
+        vec![Effect::KbScopes]
     }
 
     fn aside(&mut self, text: &str, bad: bool) {
@@ -870,6 +1006,7 @@ impl App {
             KeyCode::F(4) => self.open(View::Status),
             KeyCode::F(5) => return self.enter(View::Agents),
             KeyCode::F(6) => return self.enter(View::Sessions),
+            KeyCode::F(7) => return self.enter(View::Kb),
             KeyCode::Esc => return self.escape(),
             KeyCode::PageUp => self.scroll_by(8, true),
             KeyCode::PageDown => self.scroll_by(8, false),
@@ -894,7 +1031,13 @@ impl App {
             KeyCode::Enter if self.typing.trim().is_empty() && self.view == View::Sessions => {
                 return self.open_selected_session();
             }
+            KeyCode::Enter if self.typing.trim().is_empty() && self.view == View::Kb => {
+                return self.load_scope();
+            }
             KeyCode::Enter => return self.submit(),
+            KeyCode::Up | KeyCode::Down if self.typing.is_empty() && self.view == View::Kb => {
+                return self.move_scope(k.code == KeyCode::Down);
+            }
             KeyCode::Up | KeyCode::Down
                 if self.typing.is_empty()
                     && matches!(self.view, View::Agents | View::Sessions | View::Activity) =>
@@ -1590,6 +1733,8 @@ impl App {
                 self.open_report("project", "reading the project...");
                 return vec![Effect::Project(arg.join(" "))];
             }
+            "kbview" => return self.open_kb(arg.first().copied()),
+            "kb" if arg.first() == Some(&"open") => return self.open_kb(arg.get(1).copied()),
             "kb" => {
                 self.open_report("kb", "reading the knowledge base...");
                 return vec![Effect::Kb(arg.join(" "))];

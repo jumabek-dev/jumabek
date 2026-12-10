@@ -379,30 +379,83 @@ pub const COMMANDS: &[Command] = &[
     command!(
         "kb",
         &["knowledge"],
-        "[list|show|search|new|edit|rm|restore|trash|move|link|unlink|scope|attach|detach|attached|tree|doctor|reindex] [text]",
+        "[list|show|search|new|edit|exclude|include|usage|rm|restore|trash|move|link|unlink|scope|playbook|state|remind|review|export|attach|detach|attached|tree|match|open|refactor|undo|snapshots|doctor|reindex] [text]",
         "the knowledge base: scopes and entries",
         "The knowledge base keeps what was learned about a domain, as files in \
          ~/.jumabek/knowledge, filed under scopes that form a tree (a scope can have several \
          parents). Attaching a scope sees the entries of its ancestors too. `/kb` shows the \
          counts. `/kb list [scope]` lists entries; `/kb show <entry>` reads one; `/kb search \
          <words>` looks through them. `/kb new <scope> [kind=<k>] <title>: <body>` adds one; \
-         `/kb edit <entry> title|body|kind|source <text>` changes it; `/kb rm <entry>` moves it \
+         `/kb edit <entry> title|body|kind|source|review <text>` changes it (review takes \
+         YYYY-MM-DD or none); `/kb exclude <entry> <scope>` hides it in one scope and below, \
+         `/kb include` shows it again, `/kb usage <entry>` counts how it helped, did not fit or \
+         was rejected; `/kb rm <entry>` moves it \
          to the trash and `/kb restore <entry>` brings it back. `/kb move <entry> <scopes>` \
          refiles it, `/kb link` and `/kb unlink` add or drop one scope. `/kb scope new|show|\
          rename|parent|link|between|merge|rm` reshapes the tree and keeps old paths working. \
          `/kb attach <scope>` puts that scope's table of contents (titles and one-liners, with \
          what it inherits) in front of the model for this conversation, `/kb detach <scope>` \
          takes it away, `/kb attached` lists them; a resumed session gets its attachments back. \
-         `/kb tree [scope]` draws the tree, or one scope with what it inherits. `/kb doctor` \
-         reports broken files and tangled knowledge; `/kb reindex` rebuilds the search index \
-         from the files.",
-        "list, show, search, new, edit, rm, restore, trash, move, link, unlink, scope, attach, \
-         detach, attached, tree, doctor or reindex; /kb alone shows the counts and the usage",
+         `/kb tree [scope]` draws the tree, or one scope with what it inherits. `/kb refactor` \
+         proposes taxonomy changes from how entries were used (a method that fits some sibling \
+         scopes and not others gets an intermediate scope), as a batch with a diff; `/kb \
+         refactor apply [id,id]` applies them. Before every taxonomy change a snapshot of the \
+         files is taken: `/kb undo` restores the latest (refused when files changed since, \
+         naming them; `/kb undo force` restores anyway), `/kb snapshots` lists them (the last 20 \
+         are kept). `/kb doctor` \
+         reports broken files, orphans, empty, single-entry and look-alike scopes, similar \
+         entries and resources past their review date; `/kb reindex` rebuilds the search index \
+         from the files. A scope's body is its playbook, how to work in that domain, inherited \
+         down the tree with the nearest scope winning where headings clash: `/kb playbook show \
+         <scope>` reads it, `/kb playbook set <scope>: <text>` replaces it (\\n is a new line, \
+         undoable with `/kb undo`), `/kb playbook clear <scope>` empties it; a playbook you \
+         wrote is never changed by the agent. An entry of kind `state` is your private status \
+         (progress, a program): `/kb state [scope]` lists them, they are never exported. \
+         `/kb remind <state entry>` schedules a background spaced-repetition review, `/kb \
+         review` lists entries past their review date and `/kb review schedule` starts a weekly \
+         job that re-checks them. `/kb export [file]` writes the knowledge as markdown without \
+         state. `/kb match <task>` ranks the scopes that fit a task by their names, descriptions \
+         and entry titles and attaches nothing; JumaBek also says which scopes may fit when you \
+         start a task (never in watch mode or a background run; `suggest = false` under \
+         [knowledge] turns it off). `/kb open [scope]` is the cockpit view (F7).",
+        "list, show, search, new, edit, exclude, include, usage, rm, restore, trash, move, link, \
+         unlink, scope, playbook, state, remind, review, export, attach, detach, attached, tree, \
+         match, open, refactor, undo, snapshots, doctor or reindex; /kb alone shows the \
+         counts and the usage",
         Group::Sessions,
         Scope::Both,
         &[Source::Words(&[
-            "list", "show", "search", "new", "edit", "rm", "restore", "trash", "move", "link",
-            "unlink", "scope", "attach", "detach", "attached", "tree", "doctor", "reindex"
+            "list",
+            "show",
+            "search",
+            "new",
+            "edit",
+            "exclude",
+            "include",
+            "usage",
+            "rm",
+            "restore",
+            "trash",
+            "move",
+            "link",
+            "unlink",
+            "scope",
+            "playbook",
+            "state",
+            "remind",
+            "review",
+            "export",
+            "attach",
+            "detach",
+            "attached",
+            "tree",
+            "match",
+            "open",
+            "refactor",
+            "undo",
+            "snapshots",
+            "doctor",
+            "reindex"
         ])],
     ),
     command!(
@@ -548,6 +601,21 @@ pub const COMMANDS: &[Command] = &[
         "The work mode, which model each role (what an agent is for) uses, what the provider \
          counted, and what is hidden at this window size.",
         "",
+        Group::Interface,
+        Scope::CockpitOnly,
+        NONE,
+    ),
+    command!(
+        "kbview",
+        &[],
+        "[scope]",
+        "knowledge scopes and their entries (F7)",
+        "The knowledge base as a screen: the scope tree on one side (a scope under several \
+         parents is listed under each, marked 'also' after the first), the entries the selected \
+         scope sees on the other. Up and down select a scope, enter reloads it. `/kbview \
+         <scope>` opens it on that scope. `/kb open` does the same; /kb tree and /kb list draw \
+         it in the plain terminal.",
+        "a scope name or path; without one the first scope is selected",
         Group::Interface,
         Scope::CockpitOnly,
         NONE,

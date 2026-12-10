@@ -35,6 +35,7 @@ async fn agent_over(db: &std::path::Path, base_uri: &str, low_uri: Option<&str>)
     );
     let mut config: Config = toml::from_str(&text).expect("the test config did not parse");
     config.system_prompt = "You are a test.".to_string();
+    config.knowledge.suggest = false;
 
     let memory = Memory::open(db, "cli").await.expect("memory");
     let agent =

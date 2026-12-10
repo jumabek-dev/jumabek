@@ -125,6 +125,7 @@ async fn agent_over(db: &std::path::Path, base_uri: &str, gate: Option<Gate>) ->
         }) as Box<dyn SkillModule>);
     }
 
+    config.knowledge.suggest = false;
     Agent::new(config, memory, registry, InterfaceMode::Cli).expect("agent")
 }
 

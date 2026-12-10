@@ -205,6 +205,7 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme) {
             View::Help => help(f, body, app, th, &pl),
             View::Agents => agents(f, body, app, th),
             View::Sessions => sessions(f, body, app, th),
+            View::Kb => knowledge(f, body, app, th),
             View::Report => report(f, body, app, th),
             View::Main => {}
         }
@@ -988,6 +989,10 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
             items.push(("^r".into(), "resume".into(), None));
             items.push(("^t".into(), "edit".into(), None));
         }
+        View::Kb => {
+            items.push(("up/down".into(), "scope".into(), None));
+            items.push(("enter".into(), "reload".into(), None));
+        }
         _ => {}
     }
     if app.suggestions().is_some() {
@@ -1034,6 +1039,7 @@ fn footer(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
             (working > 0).then(|| (working.to_string(), th.info)),
         ));
         items.push(("F6".into(), "sessions".into(), None));
+        items.push(("F7".into(), "knowledge".into(), None));
     }
 
     let mut sp: Vec<Span> = vec![];
@@ -1235,6 +1241,7 @@ fn help(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         k("F4", "status: mode, roles, tokens, layout"),
         k("F5", "agents: select, enter attaches"),
         k("F6", "sessions: search, read, resume"),
+        k("F7", "knowledge: scope tree, entries of the selected scope"),
         k("esc", "back; in an attached agent it detaches"),
         k("up down", "earlier lines you sent; selects in a list"),
         k("pgup pgdn", "scroll the conversation, a stream or a report"),
@@ -1552,6 +1559,126 @@ fn sessions(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
         lines.push(Line::from(sp));
     }
     f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
+}
+
+fn knowledge(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    if r.width >= 84 {
+        let cols =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).split(r);
+        kb_scopes(f, cols[0], app, th);
+        kb_entries(f, cols[1], app, th);
+    } else {
+        let rows =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(r);
+        kb_scopes(f, rows[0], app, th);
+        kb_entries(f, rows[1], app, th);
+    }
+}
+
+fn kb_scopes(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    let kb = &app.kb;
+    let block = panel(
+        th,
+        &format!("knowledge  ·  {} scopes  ·  esc back", kb.scopes.len()),
+        true,
+    );
+    let inner = block.inner(r);
+    let w = inner.width as usize;
+    let h = inner.height as usize;
+    let mut lines: Vec<Line<'static>> = vec![];
+    if kb.scopes.is_empty() {
+        let said = kb
+            .problem
+            .clone()
+            .unwrap_or_else(|| " no scopes yet: /kb scope new <name>: <description>".to_string());
+        lines.push(Line::from(Span::styled(clip(&said, w), th.c(th.dim))));
+    } else if let Some(why) = &kb.problem {
+        lines.push(Line::from(Span::styled(
+            clip(&format!(" {why}"), w),
+            th.bold(th.warn),
+        )));
+    }
+    let room = h.saturating_sub(lines.len()).max(1);
+    let sel = kb.sel.min(kb.scopes.len().saturating_sub(1));
+    let start = (sel + 1).saturating_sub(room);
+    for (i, row) in kb.scopes.iter().enumerate().skip(start).take(room) {
+        let on = i == sel;
+        let base = if on {
+            th.base().add_modifier(Modifier::REVERSED)
+        } else {
+            th.base()
+        };
+        let dim = if on { base } else { th.c(th.dim) };
+        let indent = "  ".repeat(row.depth.min(8));
+        let head = format!("{} {}{}", if on { "▸" } else { " " }, indent, row.name);
+        let mut tail = match &row.also {
+            Some(_) => "  also, see above".to_string(),
+            None => format!("  {} own, {} inherited", row.own, row.inherited),
+        };
+        if row.attached {
+            tail.push_str("  attached");
+        }
+        let head = clip(&head, w.saturating_sub(4).max(4));
+        let left = w.saturating_sub(head.chars().count());
+        lines.push(Line::from(vec![
+            Span::styled(head, if on { base } else { th.bold(th.fg) }),
+            Span::styled(clip(&tail, left), dim),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
+}
+
+fn kb_entries(f: &mut Frame, r: Rect, app: &App, th: &Theme) {
+    let kb = &app.kb;
+    let title = match kb.current() {
+        Some(row) => format!("{}  ·  {} entries", clip(&row.path, 30), kb.entries.len()),
+        None => "entries".to_string(),
+    };
+    let block = panel(th, &title, false);
+    let inner = block.inner(r);
+    let w = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = vec![];
+    if let Some(row) = kb.current() {
+        if !row.description.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                clip(&format!(" {}", row.description), w),
+                th.c(th.dim),
+            )));
+        }
+        if let Some(path) = &row.also {
+            lines.push(Line::from(Span::styled(
+                clip(&format!(" also at {path}"), w),
+                th.c(th.dim),
+            )));
+        }
+    }
+    if kb.shown.is_some() && kb.entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " nothing is filed here or above it",
+            th.c(th.dim),
+        )));
+    }
+    for entry in &kb.entries {
+        let mut text = format!(" {}  [{}]", entry.title, entry.kind);
+        if entry.provenance != "user" {
+            text.push_str(&format!(" {}", entry.provenance));
+        }
+        if !entry.from.is_empty() {
+            text.push_str(&format!("  from {}", entry.from));
+        }
+        if entry.due {
+            text.push_str("  review due");
+        }
+        lines.push(Line::from(Span::styled(
+            clip(&text, w),
+            if entry.due { th.c(th.warn) } else { th.base() },
+        )));
+    }
+    let shown = lines
+        .into_iter()
+        .take(inner.height as usize)
+        .collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(shown).block(block).style(th.base()), r);
 }
 
 fn report(f: &mut Frame, r: Rect, app: &App, th: &Theme) {

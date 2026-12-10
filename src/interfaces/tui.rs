@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use juma_tui::app::{
     ActivityLine, Answer, App, Ask as Question, Cockpit as Panels, Effect, Event, FeedKind,
-    FeedLine, Member, Request, RoleLine, SessionRow, UsageView, VoicePhase,
+    FeedLine, KbEntryRow, KbScopeRow, Member, Request, RoleLine, SessionRow, UsageView, VoicePhase,
 };
 use juma_tui::commands;
 use juma_tui::term::{self, Term};
@@ -672,6 +672,8 @@ impl Screen {
                         lines,
                     });
                 }
+                Effect::KbScopes => self.load_kb_scopes().await,
+                Effect::KbEntries(scope) => self.load_kb_entries(scope).await,
                 Effect::Mic => self.mic_check(),
                 Effect::UpdateCheck { ask } => {
                     let to_screen = self.to_screen.clone();
@@ -821,6 +823,55 @@ impl Screen {
         match rows {
             Ok(rows) => self.note(Event::Sessions(rows)),
             Err(why) => self.note(Event::Error(why)),
+        }
+    }
+
+    async fn load_kb_scopes(&mut self) {
+        match self.agent.kb_scope_lines().await {
+            Ok(lines) => {
+                let rows = lines
+                    .into_iter()
+                    .map(|line| KbScopeRow {
+                        id: line.id,
+                        name: line.name,
+                        path: line.path,
+                        description: line.description,
+                        depth: line.depth,
+                        own: line.own,
+                        inherited: line.inherited,
+                        also: line.also,
+                        attached: line.attached,
+                    })
+                    .collect();
+                self.note(Event::KbScopes(rows));
+                let first = self.app.kb.current().map(|row| row.id.clone());
+                if let Some(id) = first
+                    && self.app.kb.problem.is_none()
+                {
+                    self.load_kb_entries(id).await;
+                }
+            }
+            Err(why) => self.note(Event::KbProblem(why)),
+        }
+    }
+
+    async fn load_kb_entries(&mut self, scope: String) {
+        match self.agent.kb_entry_lines(&scope).await {
+            Ok(lines) => {
+                let rows = lines
+                    .into_iter()
+                    .map(|line| KbEntryRow {
+                        id: line.id,
+                        title: line.title,
+                        kind: line.kind,
+                        provenance: line.provenance,
+                        from: line.from,
+                        due: line.due,
+                    })
+                    .collect();
+                self.note(Event::KbEntries { scope, rows });
+            }
+            Err(why) => self.note(Event::KbProblem(why)),
         }
     }
 

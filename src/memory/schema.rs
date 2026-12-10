@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 pub const KB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS kb_scopes (
@@ -31,6 +31,16 @@ CREATE TABLE IF NOT EXISTS kb_entry_scopes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_kb_entry_scopes_scope ON kb_entry_scopes(scope_id);
+
+CREATE TABLE IF NOT EXISTS kb_usage (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id   TEXT NOT NULL,
+    scope_id   TEXT NOT NULL,
+    outcome    TEXT NOT NULL CHECK (outcome IN ('helped', 'did-not-fit', 'user-rejected')),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_usage_entry ON kb_usage(entry_id, scope_id);
 
 CREATE TABLE IF NOT EXISTS kb_meta (
     key   TEXT PRIMARY KEY,

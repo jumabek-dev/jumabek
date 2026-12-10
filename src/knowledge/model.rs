@@ -4,6 +4,9 @@ pub const SCOPE_PREFIX: &str = "s_";
 pub const ENTRY_PREFIX: &str = "e_";
 pub const PROVENANCES: [&str; 3] = ["user", "agent-web", "agent-derived"];
 pub const DEFAULT_KIND: &str = "reference";
+pub const STATE_KIND: &str = "state";
+pub const BY_USER: &str = "user";
+pub const BY_AGENT: &str = "agent";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
@@ -14,6 +17,7 @@ pub struct Scope {
     pub aliases: Vec<String>,
     pub created: String,
     pub playbook: String,
+    pub playbook_by: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +136,9 @@ impl Scope {
         text.push_str(&format!("parents: {}\n", render_list(&self.parents)));
         text.push_str(&format!("aliases: {}\n", render_list(&self.aliases)));
         text.push_str(&format!("created: {}\n", self.created));
+        if !self.playbook.trim().is_empty() {
+            text.push_str(&format!("playbook_by: {}\n", self.playbook_by));
+        }
         text.push_str("---\n");
         text.push_str(self.playbook.trim());
         text.push('\n');
@@ -154,6 +161,10 @@ impl Scope {
             aliases: parse_list(field(&fields, "aliases").unwrap_or_default()),
             created: optional(&fields, "created").unwrap_or_default(),
             playbook: body,
+            playbook_by: match optional(&fields, "playbook_by").as_deref() {
+                Some(BY_AGENT) => BY_AGENT.to_string(),
+                _ => BY_USER.to_string(),
+            },
         })
     }
 }

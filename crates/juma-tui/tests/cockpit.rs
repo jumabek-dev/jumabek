@@ -1,5 +1,6 @@
 use juma_tui::app::{
-    ActivityLine, AgentRow, FeedKind, FeedLine, Request, RoleLine, SessionRow, Tone,
+    ActivityLine, AgentRow, FeedKind, FeedLine, KbEntryRow, KbScopeRow, Request, RoleLine,
+    SessionRow, Tone,
 };
 use juma_tui::app::{
     Answer, App, Ask, Breakdown, Cockpit, Effect, Event, Msg, RoleTokens, UsageView, View,
@@ -40,6 +41,8 @@ impl MockAgent {
                 | Effect::Memory(_)
                 | Effect::Project(_)
                 | Effect::Kb(_)
+                | Effect::KbScopes
+                | Effect::KbEntries(_)
                 | Effect::Mic
                 | Effect::UpdateCheck { .. }
                 | Effect::Update
@@ -1545,4 +1548,170 @@ fn tab_pressed_again_cycles_through_the_values() {
     assert_eq!(app.typing, "/attach ff00ee11 ");
     press(&mut app, &mut mock, KeyCode::Tab);
     assert_eq!(app.typing, "/attach a1b2c3d4 ");
+}
+
+fn scope_row(id: &str, name: &str, depth: usize, also: Option<&str>) -> KbScopeRow {
+    KbScopeRow {
+        id: id.into(),
+        name: name.into(),
+        path: format!("learning.{name}"),
+        description: format!("about {name}"),
+        depth,
+        own: 2,
+        inherited: 1,
+        also: also.map(str::to_string),
+        attached: false,
+    }
+}
+
+fn some_scopes() -> Vec<KbScopeRow> {
+    vec![
+        scope_row("s_a", "learning", 0, None),
+        scope_row("s_b", "rust", 1, None),
+        scope_row("s_c", "tools", 0, None),
+        scope_row("s_b", "rust", 1, Some("learning.rust")),
+    ]
+}
+
+fn some_entries() -> Vec<KbEntryRow> {
+    vec![
+        KbEntryRow {
+            id: "e_1".into(),
+            title: "ownership drills".into(),
+            kind: "method".into(),
+            provenance: "user".into(),
+            from: String::new(),
+            due: false,
+        },
+        KbEntryRow {
+            id: "e_2".into(),
+            title: "spaced repetition".into(),
+            kind: "method".into(),
+            provenance: "agent-web".into(),
+            from: "learning".into(),
+            due: true,
+        },
+    ]
+}
+
+#[test]
+fn f7_opens_the_knowledge_view_and_asks_for_the_scopes() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(7));
+    assert_eq!(app.view, View::Kb);
+    assert_eq!(mock.asked, vec![Effect::KbScopes]);
+    press(&mut app, &mut mock, KeyCode::F(7));
+    assert_eq!(app.view, View::Main);
+}
+
+#[test]
+fn the_knowledge_view_draws_the_tree_and_the_entries_of_the_selected_scope() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(7));
+    app.apply(Event::KbScopes(some_scopes()));
+    app.apply(Event::KbEntries {
+        scope: "s_a".into(),
+        rows: some_entries(),
+    });
+    for (w, h) in [(120, 30), (70, 30)] {
+        let shown = text(&app, w, h);
+        assert!(
+            shown.contains("learning") && shown.contains("tools"),
+            "{shown}"
+        );
+        assert!(shown.contains("ownership drills"), "{shown}");
+        assert!(shown.contains("review due"), "{shown}");
+    }
+    assert!(text(&app, 120, 30).contains("also, see above"));
+}
+
+#[test]
+fn arrow_keys_move_the_scope_and_ask_for_its_entries() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(7));
+    app.apply(Event::KbScopes(some_scopes()));
+    press(&mut app, &mut mock, KeyCode::Down);
+    assert_eq!(mock.asked.last(), Some(&Effect::KbEntries("s_b".into())));
+    press(&mut app, &mut mock, KeyCode::Up);
+    press(&mut app, &mut mock, KeyCode::Up);
+    assert_eq!(app.kb.sel, 0);
+    assert_eq!(mock.asked.last(), Some(&Effect::KbEntries("s_a".into())));
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(mock.asked.last(), Some(&Effect::KbEntries("s_a".into())));
+}
+
+#[test]
+fn entries_that_arrive_for_another_scope_are_dropped() {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::KbScopes(some_scopes()));
+    app.apply(Event::KbEntries {
+        scope: "s_c".into(),
+        rows: some_entries(),
+    });
+    assert!(app.kb.entries.is_empty());
+}
+
+#[test]
+fn an_empty_knowledge_base_draws_a_hint_and_keys_do_nothing() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    press(&mut app, &mut mock, KeyCode::F(7));
+    app.apply(Event::KbScopes(vec![]));
+    let before = mock.asked.len();
+    press(&mut app, &mut mock, KeyCode::Down);
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(mock.asked.len(), before);
+    assert!(text(&app, 100, 20).contains("no scopes yet"));
+}
+
+#[test]
+fn opening_an_unknown_scope_says_so_and_selects_nothing() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/kbview nowhere");
+    assert_eq!(app.view, View::Kb);
+    assert_eq!(mock.asked.last(), Some(&Effect::KbScopes));
+    app.apply(Event::KbScopes(some_scopes()));
+    assert!(app.kb.problem.as_deref().unwrap_or("").contains("nowhere"));
+    assert!(text(&app, 120, 20).contains("no scope 'nowhere'"));
+}
+
+#[test]
+fn kb_open_with_a_known_scope_selects_it() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    command(&mut app, &mut mock, "/kb open learning.rust");
+    app.apply(Event::KbScopes(some_scopes()));
+    assert_eq!(app.kb.current().map(|r| r.id.as_str()), Some("s_b"));
+    assert!(app.kb.problem.is_none());
+}
+
+#[test]
+fn a_problem_from_the_agent_is_shown_and_clears_the_entries() {
+    let mut app = App::new("3.0.0");
+    app.apply(Event::KbScopes(some_scopes()));
+    app.apply(Event::KbEntries {
+        scope: "s_a".into(),
+        rows: some_entries(),
+    });
+    app.apply(Event::KbProblem("the files could not be read".into()));
+    assert!(app.kb.entries.is_empty());
+    assert!(app.kb.problem.is_some());
+}
+
+#[test]
+fn the_terminal_says_kbview_belongs_to_the_cockpit() {
+    let said = commands::elsewhere(commands::find("kbview").unwrap(), Surface::Console);
+    assert!(said.contains("cockpit"), "{said}");
+}
+
+#[test]
+fn kb_match_and_open_complete_after_kb() {
+    let found = commands::complete("/kb ma", &commands::Hints::default(), Surface::Cockpit);
+    assert!(found.is_some());
+    let found = commands::complete("/kb op", &commands::Hints::default(), Surface::Cockpit);
+    assert!(found.is_some());
 }

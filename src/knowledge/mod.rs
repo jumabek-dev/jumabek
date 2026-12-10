@@ -1,11 +1,20 @@
 pub mod actions;
 pub mod command;
+pub mod doctor;
+pub mod export;
 pub mod graph;
 pub mod index;
 pub mod library;
 pub mod model;
+pub mod playbook;
+pub mod refactor;
+pub mod schedule;
 pub mod store;
+pub mod suggest;
+pub mod view;
 
+#[cfg(test)]
+mod playbook_tests;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +28,7 @@ use model::Entry;
 use store::Store;
 
 pub const SEARCH_LIMIT: usize = 20;
+pub const OUTCOMES: [&str; 3] = ["helped", "did-not-fit", "user-rejected"];
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -58,6 +68,7 @@ pub struct Kb {
     limits: Limits,
     library: Library,
     problems: Vec<String>,
+    journal: Vec<String>,
 }
 
 impl Kb {
@@ -71,6 +82,7 @@ impl Kb {
             limits: settings.limits,
             library: Library::default(),
             problems: Vec::new(),
+            journal: Vec::new(),
         };
         kb.refresh()?;
         Ok(kb)
@@ -117,6 +129,56 @@ impl Kb {
         self.store.persist(&self.library, &next)?;
         self.refresh()?;
         Ok(result)
+    }
+
+    pub fn restructure<T>(
+        &mut self,
+        label: &str,
+        operation: impl FnOnce(&mut Library, &Limits) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut next = self.library.clone();
+        let result = operation(&mut next, &self.limits)?;
+        let snapshot = self.store.snapshot(label)?;
+        if let Err(why) = self.store.persist(&self.library, &next) {
+            let rolled_back = self.store.restore_latest_snapshot(true).is_ok();
+            self.reindex()?;
+            return Err(if rolled_back {
+                format!("{}; the files were put back as they were", why)
+            } else {
+                why
+            });
+        }
+        self.store.seal_snapshot(&snapshot)?;
+        self.refresh()?;
+        self.journal.push(label.to_string());
+        Ok(result)
+    }
+
+    pub fn undo(&mut self, force: bool) -> Result<String, String> {
+        let label = self.store.restore_latest_snapshot(force)?;
+        self.reindex()?;
+        self.journal.push(format!("undo: {}", label));
+        Ok(label)
+    }
+
+    pub fn snapshots(&self) -> Vec<(String, String)> {
+        self.store.snapshots()
+    }
+
+    pub fn take_journal(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.journal)
+    }
+
+    pub fn all_usage(&self) -> Result<Vec<(String, String, String, usize)>, String> {
+        self.index.all_usage()
+    }
+
+    pub fn record_usage(&self, entry: &str, scope: &str, outcome: &str) -> Result<(), String> {
+        self.index.record_usage(entry, scope, outcome)
+    }
+
+    pub fn usage(&self, entry: &str) -> Result<Vec<(String, String, usize)>, String> {
+        self.index.usage(entry)
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<String>, String> {

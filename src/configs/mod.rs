@@ -328,6 +328,8 @@ pub struct KnowledgeSection {
     pub max_parents: usize,
     #[serde(default = "default_kb_max_scopes_per_entry")]
     pub max_scopes_per_entry: usize,
+    #[serde(default = "default_true")]
+    pub suggest: bool,
 }
 
 impl Default for KnowledgeSection {
@@ -336,6 +338,7 @@ impl Default for KnowledgeSection {
             max_depth: default_kb_max_depth(),
             max_parents: default_kb_max_parents(),
             max_scopes_per_entry: default_kb_max_scopes_per_entry(),
+            suggest: true,
         }
     }
 }

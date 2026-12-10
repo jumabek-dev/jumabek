@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -8,6 +9,12 @@ use super::model::{Entry, Scope};
 pub const ENTRIES_DIR: &str = "entries";
 pub const SCOPES_DIR: &str = "scopes";
 pub const TRASH_DIR: &str = "trash";
+pub const SNAPSHOTS_DIR: &str = "snapshots";
+pub const SNAPSHOTS_KEPT: usize = 20;
+
+const TREES: [&str; 3] = [ENTRIES_DIR, SCOPES_DIR, TRASH_DIR];
+const LABEL_FILE: &str = "label.txt";
+const AFTER_FILE: &str = "after.txt";
 
 pub struct Store {
     root: PathBuf,
@@ -36,7 +43,7 @@ fn markdown_files(dir: &Path) -> Vec<(String, PathBuf)> {
     files
 }
 
-fn fnv(text: &str) -> String {
+pub fn fnv(text: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.bytes() {
         hash ^= u64::from(byte);
@@ -200,6 +207,153 @@ impl Store {
             }
         }
         (entries, problems)
+    }
+
+    fn snapshots_dir(&self) -> PathBuf {
+        self.root.join(SNAPSHOTS_DIR)
+    }
+
+    fn snapshot_names(&self) -> Vec<String> {
+        let Ok(listing) = std::fs::read_dir(self.snapshots_dir()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = listing
+            .filter_map(|item| item.ok())
+            .filter(|item| item.path().is_dir())
+            .map(|item| item.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn snapshot(&self, label: &str) -> Result<String, String> {
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%6f").to_string();
+        let mut name = stamp.clone();
+        let mut again = 0;
+        while self.snapshots_dir().join(&name).exists() {
+            again += 1;
+            name = format!("{}-{}", stamp, again);
+        }
+        let target = self.snapshots_dir().join(&name);
+        let failed = |e: std::io::Error| format!("cannot take a snapshot: {}", e);
+        for tree in TREES {
+            let dir = target.join(tree);
+            std::fs::create_dir_all(&dir).map_err(failed)?;
+            for (stem, path) in markdown_files(&self.root.join(tree)) {
+                std::fs::copy(&path, dir.join(format!("{}.md", stem))).map_err(failed)?;
+            }
+        }
+        std::fs::write(target.join(LABEL_FILE), label.replace('\n', " ")).map_err(failed)?;
+
+        let names = self.snapshot_names();
+        let surplus = names.len().saturating_sub(SNAPSHOTS_KEPT);
+        for old in names.iter().take(surplus) {
+            let _ = std::fs::remove_dir_all(self.snapshots_dir().join(old));
+        }
+        Ok(name)
+    }
+
+    pub fn discard_snapshot(&self, name: &str) {
+        let _ = std::fs::remove_dir_all(self.snapshots_dir().join(name));
+    }
+
+    pub fn snapshots(&self) -> Vec<(String, String)> {
+        self.snapshot_names()
+            .into_iter()
+            .rev()
+            .map(|name| {
+                let label =
+                    std::fs::read_to_string(self.snapshots_dir().join(&name).join(LABEL_FILE))
+                        .unwrap_or_default();
+                (name, label)
+            })
+            .collect()
+    }
+
+    fn contents(&self) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        for tree in TREES {
+            for (stem, path) in markdown_files(&self.root.join(tree)) {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                found.insert(format!("{}/{}.md", tree, stem), fnv(&text));
+            }
+        }
+        found
+    }
+
+    pub fn seal_snapshot(&self, name: &str) -> Result<(), String> {
+        let text: String = self
+            .contents()
+            .iter()
+            .map(|(file, hash)| format!("{}\t{}\n", file, hash))
+            .collect();
+        std::fs::write(self.snapshots_dir().join(name).join(AFTER_FILE), text)
+            .map_err(|e| format!("cannot seal the snapshot: {}", e))
+    }
+
+    fn changed_since(&self, name: &str) -> Option<Vec<String>> {
+        let sealed =
+            std::fs::read_to_string(self.snapshots_dir().join(name).join(AFTER_FILE)).ok()?;
+        let expected: BTreeMap<String, String> = sealed
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(file, hash)| (file.to_string(), hash.to_string()))
+            .collect();
+        let live = self.contents();
+        let mut differing: Vec<String> = live
+            .iter()
+            .filter(|(file, hash)| expected.get(*file) != Some(*hash))
+            .map(|(file, _)| file.clone())
+            .collect();
+        differing.extend(
+            expected
+                .keys()
+                .filter(|file| !live.contains_key(*file))
+                .cloned(),
+        );
+        Some(differing)
+    }
+
+    pub fn restore_latest_snapshot(&self, force: bool) -> Result<String, String> {
+        let Some((name, label)) = self.snapshots().into_iter().next() else {
+            return Err("there is nothing to undo: no snapshot has been taken".to_string());
+        };
+        if !force
+            && let Some(differing) = self.changed_since(&name)
+            && !differing.is_empty()
+        {
+            let shown: Vec<&str> = differing.iter().take(5).map(String::as_str).collect();
+            return Err(format!(
+                "undo would also destroy {} changed since '{}': {}{}; /kb undo force restores \
+                 anyway",
+                if differing.len() == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", differing.len())
+                },
+                label,
+                shown.join(", "),
+                if differing.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            ));
+        }
+        let source = self.snapshots_dir().join(&name);
+        let failed = |e: std::io::Error| format!("cannot restore the snapshot: {}", e);
+        for tree in TREES {
+            let live = self.root.join(tree);
+            std::fs::create_dir_all(&live).map_err(failed)?;
+            for (_, path) in markdown_files(&live) {
+                std::fs::remove_file(&path).map_err(failed)?;
+            }
+            for (stem, path) in markdown_files(&source.join(tree)) {
+                std::fs::copy(&path, live.join(format!("{}.md", stem))).map_err(failed)?;
+            }
+        }
+        self.discard_snapshot(&name);
+        Ok(label)
     }
 
     pub fn bring_back(&self, entry: &Entry) -> Result<(), String> {

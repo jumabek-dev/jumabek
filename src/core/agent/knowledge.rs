@@ -2,6 +2,7 @@ use super::*;
 use crate::core::asking::Ask;
 use crate::knowledge::actions::{self, Draft, Patch, ScopeOp};
 use crate::knowledge::{Kb, Settings};
+use crate::knowledge::{playbook, schedule, suggest, view};
 
 fn is_write(action: &ActionType) -> bool {
     matches!(
@@ -10,6 +11,8 @@ fn is_write(action: &ActionType) -> bool {
             | ActionType::KnowledgeUpdate { .. }
             | ActionType::KnowledgeDelete { .. }
             | ActionType::KnowledgeScope { .. }
+            | ActionType::KnowledgePlaybook { .. }
+            | ActionType::KnowledgeRefactor { apply: true, .. }
     )
 }
 
@@ -63,6 +66,11 @@ fn describe(action: &ActionType) -> (String, String, &'static str) {
             ),
             "low",
         ),
+        ActionType::KnowledgeUsage { id, scope, .. } => (
+            "hide a knowledge entry the user rejected".to_string(),
+            format!("{} stops showing in {} and below", id.trim(), scope.trim()),
+            "low",
+        ),
         ActionType::KnowledgeScope {
             op, scope, name, ..
         } => (
@@ -70,11 +78,31 @@ fn describe(action: &ActionType) -> (String, String, &'static str) {
             format!("{} {}", scope.trim(), name.trim()),
             "low",
         ),
+        ActionType::KnowledgePlaybook { scope, .. } => (
+            "change a playbook".to_string(),
+            format!(
+                "The playbook of {} steers how the agent works in that domain, like prompt.md \
+                 does. A snapshot is taken first and /kb undo takes it back.",
+                scope.trim()
+            ),
+            "medium",
+        ),
+        ActionType::KnowledgeRefactor { .. } => (
+            "reorganise the knowledge scopes".to_string(),
+            "Apply these suggestions, taken from how entries were used. A snapshot is taken first \
+             and /kb undo takes it back."
+                .to_string(),
+            "low",
+        ),
         _ => (String::new(), String::new(), "low"),
     }
 }
 
-fn run(kb: &mut Kb, action: &ActionType) -> Result<String, String> {
+fn rejects(action: &ActionType) -> bool {
+    matches!(action, ActionType::KnowledgeUsage { outcome, .. } if actions::rejects(outcome))
+}
+
+fn run(kb: &mut Kb, action: &ActionType, may_exclude: bool) -> Result<String, String> {
     match action {
         ActionType::KnowledgeSearch { query, scope } => actions::search(kb, query, scope),
         ActionType::KnowledgeRead { id } => actions::read(kb, id),
@@ -115,6 +143,9 @@ fn run(kb: &mut Kb, action: &ActionType) -> Result<String, String> {
             },
         ),
         ActionType::KnowledgeDelete { id } => actions::delete(kb, id),
+        ActionType::KnowledgeUsage { id, outcome, scope } => {
+            actions::usage(kb, &actions::Report { id, outcome, scope }, may_exclude)
+        }
         ActionType::KnowledgeScope {
             op,
             scope,
@@ -137,9 +168,20 @@ fn run(kb: &mut Kb, action: &ActionType) -> Result<String, String> {
                 from,
             },
         ),
+        ActionType::KnowledgePlaybook { scope, body } => {
+            actions::playbook_set(kb, &actions::PlaybookEdit { scope, body })
+        }
+        ActionType::KnowledgeRefactor { apply: true, ids } => {
+            actions::refactor_apply(kb, ids, true)
+        }
+        ActionType::KnowledgeRefactor { ids, .. } => {
+            actions::refactor_preview(kb, ids).map(|lines| lines.join("\n"))
+        }
         _ => Err("that is not a knowledge action".to_string()),
     }
 }
+
+const PREVIEW_CHARS: usize = 3000;
 
 impl Agent {
     async fn knowledge_settings(&self) -> Result<Settings, String> {
@@ -171,27 +213,70 @@ impl Agent {
         let writes = is_write(action);
         let mut confirmed = false;
 
-        if writes {
-            if task.mode.is_read_only() {
-                return Ok(format!(
-                    "[{} MODE] writing to the knowledge base is not allowed: this agent is in {} \
-                     mode, which is read-only.",
-                    task.mode.id().to_uppercase(),
-                    task.mode
-                ));
+        if (writes || matches!(action, ActionType::KnowledgeUsage { .. }))
+            && task.mode.is_read_only()
+        {
+            return Ok(format!(
+                "[{} MODE] writing to the knowledge base is not allowed: this agent is in {} \
+                 mode, which is read-only.",
+                task.mode.id().to_uppercase(),
+                task.mode
+            ));
+        }
+
+        let mut shown: Vec<String> = Vec::new();
+        if let ActionType::KnowledgePlaybook { scope, body } = action {
+            let planned = Kb::open(settings)
+                .and_then(|kb| actions::playbook_plan(&kb, &actions::PlaybookEdit { scope, body }));
+            match planned {
+                Ok((_, diff)) => shown = diff,
+                Err(why) => return Ok(format!("[KNOWLEDGE REFUSED] {}", why)),
+            }
+        }
+
+        let mut may_exclude = true;
+        let mut pinned: Option<ActionType> = None;
+
+        if (writes || rejects(action)) && !task.mode.grants_permission_requests() {
+            let unattended = task.grant.is_some() || !self.user_is_behind(task).await;
+            if unattended && writes {
+                return Ok(
+                    "[KNOWLEDGE REFUSED] this is a background run in manual mode: nobody can \
+                     confirm the write. Leave it out, or mention it in your answer."
+                        .to_string(),
+                );
             }
 
-            if !task.mode.grants_permission_requests() {
-                let unattended = task.grant.is_some() || !self.user_is_behind(task).await;
-                if unattended {
-                    return Ok(
-                        "[KNOWLEDGE REFUSED] this is a background run in manual mode: nobody can \
-                         confirm the write. Leave it out, or mention it in your answer."
-                            .to_string(),
-                    );
+            if unattended {
+                may_exclude = false;
+            } else {
+                let (what, mut detail, risk) = describe(action);
+                if !shown.is_empty() {
+                    detail = format!("{}\n{}", detail, shown.join("\n"));
                 }
-
-                let (what, detail, risk) = describe(action);
+                if let ActionType::KnowledgeRefactor { ids, .. } = action {
+                    let previewed = Kb::open(settings).and_then(|kb| {
+                        let batch = actions::refactor_batch(&kb, ids)?;
+                        Ok((batch, actions::refactor_preview(&kb, ids)?))
+                    });
+                    match previewed {
+                        Ok((_, lines))
+                            if lines.len() == 1 && lines[0] == actions::NO_SUGGESTIONS =>
+                        {
+                            return Ok(format!("[KNOWLEDGE] {}", actions::NO_SUGGESTIONS));
+                        }
+                        Ok((batch, lines)) => {
+                            let shown: String =
+                                lines.join("\n").chars().take(PREVIEW_CHARS).collect();
+                            detail = format!("{}\n{}", detail, shown);
+                            pinned = Some(ActionType::KnowledgeRefactor {
+                                apply: true,
+                                ids: batch.into_iter().map(|found| found.id).collect(),
+                            });
+                        }
+                        Err(why) => return Ok(format!("[KNOWLEDGE REFUSED] {}", why)),
+                    }
+                }
                 self.agents.waiting(&task.agent_id, true).await;
                 let allowed = if nobody_to_ask(task) {
                     let reply = self
@@ -210,17 +295,21 @@ impl Agent {
                 };
                 self.agents.waiting(&task.agent_id, false).await;
 
-                if !allowed {
+                if allowed {
+                    confirmed = true;
+                } else if writes {
                     return Ok(
                         "[KNOWLEDGE REFUSED] the user said no to this change. Do not ask again \
                          in this conversation."
                             .to_string(),
                     );
+                } else {
+                    may_exclude = false;
                 }
-                confirmed = true;
             }
         }
 
+        let action = pinned.as_ref().unwrap_or(action);
         ui.show_status(&action.label()).await?;
 
         let mut kb = match Kb::open(settings) {
@@ -234,7 +323,24 @@ impl Agent {
                 ActionType::KnowledgeWrite { provenance, .. } if provenance.trim() == "agent-web"
             );
 
-        Ok(match run(&mut kb, action) {
+        let outcome = run(&mut kb, action, may_exclude);
+        if outcome.is_ok() && !confirmed && !shown.is_empty() {
+            ui.show_status(&format!("playbook changed: {}", action.label()))
+                .await?;
+            for line in &shown {
+                ui.show_status(line).await?;
+            }
+        }
+        for done in kb.take_journal() {
+            self.note(
+                &task.agent_id,
+                EventKind::Status,
+                &format!("knowledge · {}", done),
+            )
+            .await;
+        }
+
+        Ok(match outcome {
             Ok(text) if unreviewed => format!(
                 "[KNOWLEDGE] {}\nFlagged unreviewed: it came from the web and the user has not \
                  looked at it. Say so when you rely on it.",
@@ -257,6 +363,49 @@ impl Agent {
         table_of_contents(&settings, &attached)
     }
 
+    pub(super) async fn scope_suggestion(&self, task: &TaskObject) -> Option<String> {
+        if self.work_mode().await.never_prompts()
+            || task.grant.is_some()
+            || !self.user_is_behind(task).await
+        {
+            return None;
+        }
+        if !self.config.read().await.knowledge.suggest {
+            return None;
+        }
+        let settings = self.knowledge_settings().await.ok()?;
+        if !settings.root.exists() {
+            return None;
+        }
+        let attached = self.memory.kb_attached().await.ok()?;
+        let loaded = crate::knowledge::store::Store::new(settings.root.clone()).load();
+        suggest::note(&suggest::suggest(
+            &loaded.library,
+            &task.message,
+            &attached,
+            suggest::SUGGEST_LIMIT,
+        ))
+    }
+
+    pub async fn kb_scope_lines(&self) -> Result<Vec<view::ScopeLine>, String> {
+        let settings = self.knowledge_settings().await?;
+        let attached = self.memory.kb_attached().await.unwrap_or_default();
+        let kb = Kb::open(&settings)?;
+        Ok(view::scope_lines(kb.library(), &attached))
+    }
+
+    pub async fn kb_entry_lines(&self, scope: &str) -> Result<Vec<view::EntryLine>, String> {
+        let settings = self.knowledge_settings().await?;
+        let kb = Kb::open(&settings)?;
+        view::entry_lines(kb.library(), scope)
+    }
+
+    async fn kb_match(&self, settings: &Settings, task: &str) -> Result<Vec<String>, String> {
+        let attached = self.memory.kb_attached().await.map_err(|e| e.to_string())?;
+        let kb = Kb::open(settings)?;
+        crate::knowledge::command::matching(&kb, task, &attached)
+    }
+
     pub async fn kb_command(&self, args: &str) -> Vec<String> {
         let settings = match self.knowledge_settings().await {
             Ok(settings) => settings,
@@ -272,18 +421,90 @@ impl Agent {
             "attach" => self.kb_attach(&settings, rest).await,
             "detach" => self.kb_detach(&settings, rest).await,
             "attached" => self.kb_attached(&settings).await,
+            "match" => self.kb_match(&settings, rest).await,
+            "remind" => self.kb_remind(&settings, rest).await,
+            "review" if rest == "schedule" => self.kb_review_schedule().await,
             _ => {
                 let args = args.to_string();
-                return tokio::task::spawn_blocking(move || {
-                    crate::knowledge::command::lines_of(crate::knowledge::command::execute(
-                        &settings, &args,
-                    ))
+                let (lines, done) = tokio::task::spawn_blocking(move || {
+                    let (outcome, done) =
+                        crate::knowledge::command::execute_logged(&settings, &args);
+                    (crate::knowledge::command::lines_of(outcome), done)
                 })
                 .await
-                .unwrap_or_else(|e| vec![format!("the knowledge base failed: {}", e)]);
+                .unwrap_or_else(|e| {
+                    (
+                        vec![format!("the knowledge base failed: {}", e)],
+                        Vec::new(),
+                    )
+                });
+                for text in done {
+                    self.note(
+                        crate::core::mailbox::USER,
+                        EventKind::Status,
+                        &format!("knowledge · {} (by the user)", text),
+                    )
+                    .await;
+                }
+                return lines;
             }
         };
         outcome.unwrap_or_else(|why| vec![why])
+    }
+
+    async fn kb_remind(&self, settings: &Settings, reference: &str) -> Result<Vec<String>, String> {
+        if reference.is_empty() {
+            return Err("/kb remind <state entry>".to_string());
+        }
+        let kb = Kb::open(settings)?;
+        let plan = schedule::spaced_plan(kb.library(), reference.trim_matches('"'))?;
+        self.add_knowledge_job(plan, Grant::default()).await
+    }
+
+    async fn kb_review_schedule(&self) -> Result<Vec<String>, String> {
+        let ceiling = self.config.read().await.grants.ceiling.clone();
+        let wanted = Grant {
+            skills: vec![schedule::REVIEW_SKILL.to_string()],
+            new_skills: false,
+        };
+        self.add_knowledge_job(schedule::review_plan(), wanted.narrow(&ceiling))
+            .await
+    }
+
+    async fn add_knowledge_job(
+        &self,
+        plan: schedule::Plan,
+        grant: Grant,
+    ) -> Result<Vec<String>, String> {
+        let existing = self.jobs.all().await.map_err(|e| e.to_string())?;
+        if let Some(job) = existing
+            .iter()
+            .find(|job| job.name == plan.name && job.state != State::Done)
+        {
+            return Err(format!(
+                "job {} already does that ({})",
+                job.id,
+                job.schedule.describe()
+            ));
+        }
+        let when = Schedule::parse(&plan.schedule).map_err(|e| e.to_string())?;
+        let id = self
+            .jobs
+            .add(NewJob {
+                name: plan.name.clone(),
+                task: plan.task,
+                schedule: when.clone(),
+                grant,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(vec![format!(
+            "job {}: {} ({}); it runs in the background with no way to ask you, and ManageJobs \
+             or /jobs stops it",
+            id,
+            plan.name,
+            when.describe()
+        )])
     }
 
     async fn kb_attach(&self, settings: &Settings, reference: &str) -> Result<Vec<String>, String> {
@@ -314,16 +535,24 @@ impl Agent {
             return Err("/kb detach <scope> (/kb attached lists them)".to_string());
         }
         let kb = Kb::open(settings)?;
-        let id = kb
-            .library()
+        let library = kb.library();
+        let id = library
             .graph
             .resolve(reference)
             .unwrap_or_else(|_| reference.to_string());
-        let removed = self
-            .memory
-            .kb_detach(&id)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut removed = false;
+        for attached in self.memory.kb_attached().await.map_err(|e| e.to_string())? {
+            let same = attached == id
+                || attached == reference
+                || actions::live_scope(library, &attached).as_deref() == Some(id.as_str());
+            if same {
+                removed |= self
+                    .memory
+                    .kb_detach(&attached)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         if removed {
             Ok(vec![format!("detached {}", reference)])
         } else {
@@ -345,18 +574,32 @@ impl Agent {
         let library = kb.library();
         let mut lines: Vec<String> = attached
             .iter()
-            .map(|id| match library.graph.get(id) {
-                Some(scope) => format!("{}  {}", library.graph.path(id), scope.description),
+            .map(|id| match actions::live_scope(library, id) {
+                Some(live) => {
+                    let description = library
+                        .graph
+                        .get(&live)
+                        .map(|scope| scope.description.as_str())
+                        .unwrap_or_default();
+                    format!("{}  {}", library.graph.path(&live), description)
+                }
                 None => format!("{}  (this scope no longer exists)", id),
             })
             .collect();
         lines.sort();
+        lines.dedup();
         Ok(lines)
     }
 }
 
 pub(super) fn table_of_contents(settings: &Settings, attached: &[String]) -> Option<String> {
     let kb = Kb::open(settings).ok()?;
-    let text = actions::toc(kb.library(), attached, KB_BUDGET);
+    let contents = actions::toc(kb.library(), attached, KB_BUDGET);
+    let playbooks = playbook::render(kb.library(), attached, PLAYBOOK_BUDGET);
+    let text = [contents, playbooks]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     (!text.is_empty()).then_some(text)
 }

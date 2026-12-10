@@ -134,10 +134,24 @@ pub fn refusal(
             refused(&format!("deleting the knowledge entry '{}'", id))
         }
 
+        ActionType::KnowledgeUsage { id, outcome, .. } => refused(&format!(
+            "reporting that the knowledge entry '{}' was {}",
+            id,
+            outcome.trim().to_lowercase()
+        )),
+
         ActionType::KnowledgeScope { op, .. } => refused(&format!(
             "'{}' on a knowledge scope",
             op.trim().to_lowercase()
         )),
+
+        ActionType::KnowledgePlaybook { scope, .. } => {
+            refused(&format!("changing the playbook of '{}'", scope.trim()))
+        }
+
+        ActionType::KnowledgeRefactor { apply: true, .. } => refused(
+            "applying a knowledge refactoring (KnowledgeRefactor with apply false only proposes)",
+        ),
 
         ActionType::ManageJobs { operation, .. } => {
             let op = operation.trim().to_lowercase();

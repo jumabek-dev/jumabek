@@ -43,6 +43,8 @@ impl SkillModule for Tool {
 pub(super) struct Ui {
     says_yes: bool,
     pub(super) permissions: Vec<String>,
+    pub(super) described: Vec<String>,
+    pub(super) statuses: Vec<String>,
     choices: usize,
 }
 
@@ -51,6 +53,8 @@ impl Ui {
         Ui {
             says_yes,
             permissions: Vec::new(),
+            described: Vec::new(),
+            statuses: Vec::new(),
             choices: 0,
         }
     }
@@ -67,7 +71,8 @@ impl UserInterface for Ui {
         Ok(())
     }
 
-    async fn show_status(&mut self, _text: &str) -> JumabekResult<()> {
+    async fn show_status(&mut self, text: &str) -> JumabekResult<()> {
+        self.statuses.push(text.to_string());
         Ok(())
     }
 
@@ -78,10 +83,11 @@ impl UserInterface for Ui {
     async fn ask_permission(
         &mut self,
         action: &str,
-        _description: &str,
+        description: &str,
         _risk_level: &str,
     ) -> JumabekResult<bool> {
         self.permissions.push(action.to_string());
+        self.described.push(description.to_string());
         Ok(self.says_yes)
     }
 
@@ -248,6 +254,7 @@ async fn agent_with(mode: WorkMode, base_uri: &str, extra: &str) -> (Arc<Agent>,
     );
     let mut config: Config = toml::from_str(&text).expect("the test config did not parse");
     config.system_prompt = "You are a test.".to_string();
+    config.knowledge.suggest = false;
 
     let memory = Memory::open(&db, "cli").await.expect("memory");
     let runs = Arc::new(AtomicUsize::new(0));
@@ -554,6 +561,7 @@ async fn an_agent_without_a_mode_in_its_config_works_manually() {
     );
     let mut config: Config = toml::from_str(&text).unwrap();
     config.system_prompt = "x".to_string();
+    config.knowledge.suggest = false;
     let memory = Memory::open(&db, "cli").await.unwrap();
 
     let agent = Agent::new(config, memory, SkillRegistry::new(), InterfaceMode::Cli).unwrap();

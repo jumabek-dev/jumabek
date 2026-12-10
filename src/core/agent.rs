@@ -38,6 +38,8 @@ const SKILL_METHOD_BUDGET: usize = 2_000;
 
 const KB_BUDGET: usize = 2_000;
 
+const PLAYBOOK_BUDGET: usize = 2_000;
+
 const THREAD_MESSAGES: u32 = 60;
 
 const BOARD_PAGE_MAX: usize = 50;
@@ -60,7 +62,7 @@ const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no
      action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
      or set is_done: true if you are actually finished.";
 
-pub const CAPABILITIES: [&str; 36] = [
+pub const CAPABILITIES: [&str; 39] = [
     "ExecuteModule",
     "PermissionRequest",
     "PromptToUser",
@@ -72,7 +74,10 @@ pub const CAPABILITIES: [&str; 36] = [
     "KnowledgeWrite",
     "KnowledgeUpdate",
     "KnowledgeDelete",
+    "KnowledgeUsage",
     "KnowledgeScope",
+    "KnowledgePlaybook",
+    "KnowledgeRefactor",
     "Forget",
     "RequestInboxKey",
     "RequestSecret",
@@ -709,6 +714,12 @@ impl Agent {
             &format!("started · {}", task.message.trim()),
         )
         .await;
+
+        if kind == AgentKind::Main
+            && let Some(offer) = self.scope_suggestion(&task).await
+        {
+            let _ = ui.show_status(&format!("knowledge · {}", offer)).await;
+        }
 
         let outcome = crate::core::control::CANCEL
             .scope(handle.cancel.clone(), self.run_loop(ui, task))
@@ -2543,7 +2554,10 @@ impl Agent {
                 | ActionType::KnowledgeWrite { .. }
                 | ActionType::KnowledgeUpdate { .. }
                 | ActionType::KnowledgeDelete { .. }
-                | ActionType::KnowledgeScope { .. } => {
+                | ActionType::KnowledgeUsage { .. }
+                | ActionType::KnowledgeScope { .. }
+                | ActionType::KnowledgePlaybook { .. }
+                | ActionType::KnowledgeRefactor { .. } => {
                     let text = self.knowledge(ui, task, action).await?;
                     results.push(text);
                 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::model::{SCOPE_PREFIX, Scope, new_id, one_line, today, valid_name};
+use super::model::{BY_USER, SCOPE_PREFIX, Scope, new_id, one_line, today, valid_name};
 use crate::configs::KnowledgeSection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +121,29 @@ impl Graph {
             }
         }
         order
+    }
+
+    pub fn ancestry(&self, id: &str) -> Vec<(String, usize)> {
+        let mut found: Vec<(String, usize)> = Vec::new();
+        if !self.scopes.contains_key(id) {
+            return found;
+        }
+        found.push((id.to_string(), 0));
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        queue.push_back((id.to_string(), 0));
+
+        while let Some((current, distance)) = queue.pop_front() {
+            let Some(scope) = self.scopes.get(&current) else {
+                continue;
+            };
+            for parent in &scope.parents {
+                if !found.iter().any(|(seen, _)| seen == parent) {
+                    found.push((parent.clone(), distance + 1));
+                    queue.push_back((parent.clone(), distance + 1));
+                }
+            }
+        }
+        found
     }
 
     pub fn descendants(&self, id: &str) -> BTreeSet<String> {
@@ -362,12 +385,23 @@ impl Graph {
                     aliases: Vec::new(),
                     created: today(),
                     playbook: String::new(),
+                    playbook_by: BY_USER.to_string(),
                 },
             );
             next.clash(&id)?;
             next.check_tree(&id, limits)?;
             Ok(id)
         })
+    }
+
+    pub fn set_playbook(&mut self, id: &str, text: &str, author: &str) -> Result<(), String> {
+        let scope = self
+            .scopes
+            .get_mut(id)
+            .ok_or_else(|| format!("no scope {}", id))?;
+        scope.playbook = text.trim().to_string();
+        scope.playbook_by = author.to_string();
+        Ok(())
     }
 
     pub fn rename(&mut self, id: &str, new_name: &str) -> Result<(), String> {
@@ -488,6 +522,7 @@ impl Graph {
             let mut absorbed: Vec<String> = Vec::new();
             for gone in from {
                 absorbed.extend(before.get(gone).cloned().unwrap_or_default());
+                absorbed.push(gone.clone());
                 if let Some(scope) = next.scopes.get(gone) {
                     absorbed.extend(scope.aliases.clone());
                 }
@@ -564,6 +599,7 @@ impl Graph {
             {
                 let mut old = before.get(id).cloned().unwrap_or_default();
                 old.extend(removed.aliases.clone());
+                old.push(id.to_string());
                 for path in old {
                     if !scope.aliases.contains(&path) {
                         scope.aliases.push(path);

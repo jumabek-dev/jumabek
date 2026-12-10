@@ -112,6 +112,7 @@ allow_without_docker = false
 max_depth = 5
 max_parents = 3
 max_scopes_per_entry = 4
+suggest = true
 
 [inbox]
 enabled = true

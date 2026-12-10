@@ -122,16 +122,16 @@ You do not need this page to find your way around. Type `/` and the commands tha
 
 `/help` lists every command by topic (chat and modes, agents, sessions and memory, settings and secrets, skills and system, interface) and explains the words it uses (role, snapshot, grant, preflight); `/help <command>` explains one in full. A word that is no command is never taken for a task: you are told, with the nearest command. A command used without what it needs prints its usage and where to find the value.
 
-The cockpit and the plain terminal share one list of commands. A few belong to one of them: `/tree`, `/activity` and `/status` are cockpit screens, `/watch` follows every agent in a plain terminal; each says so where it does not apply.
+The cockpit and the plain terminal share one list of commands. A few belong to one of them: `/tree`, `/activity`, `/status` and `/kbview` are cockpit screens, `/watch` follows every agent in a plain terminal; each says so where it does not apply.
 
 | Topic | Commands |
 | ----- | -------- |
 | Chat and modes | `/help [command]` `/mode [plan\|auto\|manual\|watch]` `/allow [id]` `/deny [id]` `/answer [id] <words>` `/waiting` `/quit` |
 | Agents | `/agents` `/attach <agent>` `/detach` `/pause <agent>` `/resume <agent>` `/stop <agent>` `/watch` |
-| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` `/kb [list\|show\|new\|scope\|attach\|detach\|tree\|doctor\|...]` |
+| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` `/kb [list\|show\|new\|exclude\|include\|usage\|scope\|playbook\|state\|remind\|review\|export\|attach\|detach\|tree\|match\|open\|refactor\|undo\|doctor\|...]` |
 | Settings and secrets | `/secret <set\|list\|remove> [name]` `/set <path> <value>` `/config` |
 | Skills and system | `/skills` `/doctor` `/backups` `/restore <backup>` `/update [check]` `/mic` |
-| Interface | `/tree` `/activity` `/status` `/interface <cli\|voice>` `/cli` `/voice` |
+| Interface | `/tree` `/activity` `/status` `/kbview [scope]` (cockpit F7: scope tree and entries) `/interface <cli\|voice>` `/cli` `/voice` |
 
 The activity log (`F3`, `/activity`) shows the time of day, who did what in plain words (`orchestrator: task failed (0.7 s): <reason>`), and in colour whether it went well. Up and down select a line, and its whole text is shown below the list.
 

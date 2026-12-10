@@ -501,6 +501,19 @@ pub enum ActionType {
         #[serde(default, deserialize_with = "flexible_string")]
         id: String,
     },
+    #[serde(
+        alias = "KbUsage",
+        alias = "KnowledgeOutcome",
+        alias = "ReportKnowledgeUse"
+    )]
+    KnowledgeUsage {
+        #[serde(default, deserialize_with = "flexible_string")]
+        id: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        outcome: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        scope: String,
+    },
     #[serde(alias = "KbScope", alias = "KnowledgeTaxonomy")]
     KnowledgeScope {
         #[serde(default, deserialize_with = "flexible_string")]
@@ -519,6 +532,20 @@ pub enum ActionType {
         entries: Vec<String>,
         #[serde(default, deserialize_with = "flexible_string_vec")]
         from: Vec<String>,
+    },
+    #[serde(alias = "KbPlaybook", alias = "EditPlaybook")]
+    KnowledgePlaybook {
+        #[serde(default, deserialize_with = "flexible_string")]
+        scope: String,
+        #[serde(default, deserialize_with = "flexible_string")]
+        body: String,
+    },
+    #[serde(alias = "KbRefactor", alias = "KnowledgeSuggest")]
+    KnowledgeRefactor {
+        #[serde(default)]
+        apply: bool,
+        #[serde(default, deserialize_with = "flexible_string_vec")]
+        ids: Vec<String>,
     },
     #[serde(alias = "ForgetFact")]
     Forget {
@@ -767,6 +794,9 @@ impl ActionType {
                 )
             }
             ActionType::KnowledgeDelete { id } => format!("knowledge · delete {}", id),
+            ActionType::KnowledgeUsage { id, outcome, .. } => {
+                format!("knowledge · {} {}", outcome.trim().to_lowercase(), id)
+            }
             ActionType::KnowledgeScope {
                 op, scope, name, ..
             } => format!(
@@ -774,6 +804,13 @@ impl ActionType {
                 op.trim().to_lowercase(),
                 if scope.is_empty() { name } else { scope }
             ),
+            ActionType::KnowledgePlaybook { scope, .. } => {
+                format!("knowledge · playbook {}", scope.trim())
+            }
+            ActionType::KnowledgeRefactor { apply: true, .. } => {
+                "knowledge · apply refactoring".to_string()
+            }
+            ActionType::KnowledgeRefactor { .. } => "knowledge · suggest refactoring".to_string(),
             ActionType::Forget { subject, .. } => format!("forget · {}", subject),
             ActionType::ScheduleJob { name, .. } => format!("schedule · {}", name),
             ActionType::ManageJobs { operation, .. } => format!("jobs · {}", operation),
@@ -1055,6 +1092,16 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "type": { "const": "KnowledgeUsage" },
+                "id": { "type": "string" },
+                "outcome": { "type": "string", "enum": ["helped", "did-not-fit", "user-rejected"] },
+                "scope": { "type": "string" }
+            },
+            "required": ["type", "id", "outcome"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
                 "type": { "const": "KnowledgeScope" },
                 "op": {
                     "type": "string",
@@ -1069,6 +1116,24 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
                 "from": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["type", "op"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "KnowledgePlaybook" },
+                "scope": { "type": "string" },
+                "body": { "type": "string" }
+            },
+            "required": ["type", "scope", "body"]
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "KnowledgeRefactor" },
+                "apply": { "type": "boolean" },
+                "ids": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["type"]
         }),
         serde_json::json!({
             "type": "object",
@@ -1202,7 +1267,7 @@ fn action_type_schemas() -> Vec<serde_json::Value> {
 mod schema_tests {
     use super::*;
 
-    const CANONICAL_TYPES: [&str; 29] = [
+    const CANONICAL_TYPES: [&str; 32] = [
         "ExecuteModule",
         "RespondToUser",
         "PermissionRequest",
@@ -1216,7 +1281,10 @@ mod schema_tests {
         "KnowledgeWrite",
         "KnowledgeUpdate",
         "KnowledgeDelete",
+        "KnowledgeUsage",
         "KnowledgeScope",
+        "KnowledgePlaybook",
+        "KnowledgeRefactor",
         "Forget",
         "ScheduleJob",
         "ManageJobs",
@@ -1373,6 +1441,18 @@ mod knowledge_action_tests {
             parsed(r#"{"type":"KnowledgeDelete","id":"e_1"}"#),
             ActionType::KnowledgeDelete {
                 id: "e_1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_knowledge_usage_report_parses_with_its_outcome_and_scope() {
+        assert_eq!(
+            parsed(r#"{"type":"KnowledgeUsage","id":"e_1","outcome":"helped","scope":"a.b"}"#),
+            ActionType::KnowledgeUsage {
+                id: "e_1".to_string(),
+                outcome: "helped".to_string(),
+                scope: "a.b".to_string()
             }
         );
     }
