@@ -905,7 +905,10 @@ pub enum SkillError {
     Fatal(String),           // stop the whole task
 }
 
-pub struct ModuleMetadata { pub name: String, pub version: String, pub description: String }
+pub struct ModuleMetadata {
+    pub name: String, pub version: String, pub description: String,
+    pub settings: Vec<SettingSpec>,   // Vec::new() when the skill needs none
+}
 pub struct MethodInfo {
     pub method: String, pub description: String, pub args_description: String,
     pub read_only: bool,   // true only if the method changes nothing outside the skill
@@ -931,6 +934,7 @@ impl FileOps {
             name: "file_ops".to_string(),        // MUST equal module_name
             version: "0.1.0".to_string(),
             description: "Reads and writes files".to_string(),
+            settings: Vec::new(),
         }}
     }
 }

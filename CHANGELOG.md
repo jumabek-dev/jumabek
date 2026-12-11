@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- `shell_executor` read-only methods `read_file`, `list_dir`, `stat`, `grep` and `pwd`: plain file
+  reads with no shell, so plan and watch modes and the reader role can look at files.
+  `execute_command` stays non-read-only.
+- `telegram` method `peek` shows watched messages without clearing them (`drain` still clears).
+
+### Security
+
+- The `shell_executor` read-only methods refuse secret files (`secrets.toml`, `.env*`, `id_*`
+  private keys, `*.pem`, `*.key`, `*.session`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.netrc`), also
+  through symlinks, and `grep` skips them. They also refuse `/proc`, `/dev` and `/sys` (where
+  `/proc/<pid>/environ` holds a skill's secrets) and Windows alternate data streams.
+
+### Changed
+
+- The skill templates in `docs/writing-skills.md` and `prompt.md` now include
+  `ModuleMetadata.settings`; `docs/safety.md` lists the read-only methods of the bundled skills.
+
 ### Fixed
 
 - `jumabek update` no longer needs `sha256sum`, `shasum` or `certutil`: the download is checked

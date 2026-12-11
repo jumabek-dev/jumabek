@@ -117,6 +117,307 @@ impl ShellExecutor {
     }
 }
 
+const GREP_MAX_MATCHES: usize = 200;
+const GREP_MAX_FILES: usize = 20_000;
+const GREP_MAX_DEPTH: usize = 12;
+const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const GREP_SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+const LIST_MAX_ENTRIES: usize = 2_000;
+
+fn invalid(msg: &str) -> SkillError {
+    SkillError::InvalidArgs(msg.to_string())
+}
+
+/// The read-only methods. They are plain `std::fs` reads: no process is
+/// spawned, no shell sees the argument, and nothing here opens a file for
+/// writing, so a hostile argument can at worst name a file that does not exist.
+impl ShellExecutor {
+    fn resolve(&self, arg: &str) -> Result<PathBuf, SkillError> {
+        if arg.contains('\0') {
+            return Err(invalid("path contains a NUL byte"));
+        }
+        let expanded = expand_vars(strip_quotes(arg.trim()));
+        let here = self.cwd_of(&caller_key());
+        let p = Path::new(&expanded);
+        Ok(if expanded.is_empty() {
+            here
+        } else if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            here.join(p)
+        })
+    }
+
+    fn look(&self, method: &str, args: &str) -> Result<SkillOutput, SkillError> {
+        let text = match method {
+            "pwd" => strip_unc(&self.cwd_of(&caller_key())),
+            "read_file" => {
+                if args.trim().is_empty() {
+                    return Err(invalid("read_file needs a path"));
+                }
+                read_file_text(&self.resolve(args)?)?
+            }
+            "list_dir" => list_dir_text(&self.resolve(args)?)?,
+            "stat" => {
+                if args.trim().is_empty() {
+                    return Err(invalid("stat needs a path"));
+                }
+                stat_text(&self.resolve(args)?)?
+            }
+            "grep" => {
+                let (pattern, path) = match args.split_once(" | ") {
+                    Some((p, rest)) => (p, rest),
+                    None => (args, ""),
+                };
+                if pattern.is_empty() {
+                    return Err(invalid("grep needs a pattern: pattern | path"));
+                }
+                grep_text(pattern, &self.resolve(path)?)?
+            }
+            other => return Err(SkillError::NotFound(format!("unknown method '{}'", other))),
+        };
+        Ok(SkillOutput::Text(truncate_text(text)))
+    }
+}
+
+/// Paths whose contents hold secrets. The core refuses to show secret values
+/// outside `auto` mode; a read-only method must not be a way around that.
+fn is_secret_path(path: &Path) -> bool {
+    // /proc/<pid>/environ holds the skill's secrets as environment variables
+    // and looks like an ordinary file; /dev and /sys are not files to read.
+    if ["/proc", "/dev", "/sys"]
+        .iter()
+        .any(|p| path.starts_with(p))
+    {
+        return true;
+    }
+    if cfg!(windows) && has_stream_marker(&path.to_string_lossy()) {
+        return true;
+    }
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .map(|s| s.to_lowercase())
+        .collect();
+    if names
+        .iter()
+        .any(|n| matches!(n.as_str(), ".ssh" | ".gnupg" | ".aws"))
+    {
+        return true;
+    }
+    let Some(name) = names.last() else {
+        return false;
+    };
+    name == "secrets.toml"
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name == ".netrc"
+        || (name.starts_with("id_") && !name.ends_with(".pub"))
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".session")
+}
+
+/// A ':' past the drive prefix is an NTFS alternate data stream
+/// (`secrets.toml::$DATA`), a second name for the same file.
+fn has_stream_marker(p: &str) -> bool {
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let rest = match p.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => &p[2..],
+        _ => p,
+    };
+    rest.contains(':')
+}
+
+/// Checks the path as written and as it resolves, so a symlink cannot hide it.
+fn refuse_secret(path: &Path) -> Result<(), SkillError> {
+    let resolved = std::fs::canonicalize(path).ok();
+    if is_secret_path(path) || resolved.as_deref().is_some_and(is_secret_path) {
+        return Err(SkillError::InvalidArgs(format!(
+            "{} holds secrets; reading it is refused. Only the user can read secret values.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_file_text(path: &Path) -> Result<String, SkillError> {
+    use std::io::Read;
+    refuse_secret(path)?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| SkillError::ExecutionFailed(format!("{}: {}", path.display(), e)))?;
+    // A FIFO or device is not a file: reading it can block or consume data.
+    if !meta.is_file() {
+        return Err(SkillError::InvalidArgs(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_OUTPUT_CHARS * 4) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(decode_console_output(&bytes))
+}
+
+fn list_dir_text(path: &Path) -> Result<String, SkillError> {
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for entry in std::fs::read_dir(path)
+        .map_err(|e| SkillError::ExecutionFailed(format!("{}: {}", path.display(), e)))?
+    {
+        let entry = entry?;
+        total += 1;
+        if rows.len() >= LIST_MAX_ENTRIES {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (kind, size) = match entry.metadata() {
+            Ok(m) => (kind_of(&m), m.len()),
+            Err(_) => ("?", 0),
+        };
+        rows.push(format!("{kind}\t{size}\t{name}"));
+    }
+    rows.sort_by(|a, b| a.rsplit('\t').next().cmp(&b.rsplit('\t').next()));
+    let mut out = rows.join("\n");
+    if total > rows.len() {
+        out.push_str(&format!(
+            "\n... [{} more entries not shown]",
+            total - rows.len()
+        ));
+    }
+    if out.is_empty() {
+        out = "(empty directory)".to_string();
+    }
+    Ok(out)
+}
+
+fn kind_of(m: &std::fs::Metadata) -> &'static str {
+    let t = m.file_type();
+    if t.is_symlink() {
+        "symlink"
+    } else if t.is_dir() {
+        "dir"
+    } else if t.is_file() {
+        "file"
+    } else {
+        "other"
+    }
+}
+
+fn stat_text(path: &Path) -> Result<String, SkillError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format!("{} (unix seconds)", d.as_secs()))
+                .unwrap_or_else(|| "unknown".to_string());
+            Ok(format!(
+                "path: {}\ntype: {}\nsize: {}\nmodified: {}\nreadonly: {}",
+                path.display(),
+                kind_of(&m),
+                m.len(),
+                modified,
+                m.permissions().readonly()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(format!("path: {}\nexists: false", path.display()))
+        }
+        Err(e) => Err(SkillError::ExecutionFailed(format!(
+            "{}: {}",
+            path.display(),
+            e
+        ))),
+    }
+}
+
+fn grep_text(pattern: &str, root: &Path) -> Result<String, SkillError> {
+    use std::io::Read;
+    let needle = pattern.to_lowercase();
+    let mut hits: Vec<String> = Vec::new();
+    let mut files = 0usize;
+    // The root may be a symlink (macOS /tmp); resolve it once. Below it,
+    // symlinks are skipped.
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    refuse_secret(&root)?;
+    let mut stack = vec![(root, 0usize)];
+    let mut capped = false;
+
+    while let Some((path, depth)) = stack.pop() {
+        if is_secret_path(&path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if depth >= GREP_MAX_DEPTH {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            kids.sort();
+            for kid in kids.into_iter().rev() {
+                let skip = kid
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| GREP_SKIP_DIRS.contains(&n));
+                if !skip {
+                    stack.push((kid, depth + 1));
+                }
+            }
+        } else if meta.is_file() && meta.len() <= GREP_MAX_FILE_BYTES {
+            files += 1;
+            if files > GREP_MAX_FILES {
+                capped = true;
+                break;
+            }
+            let mut bytes = Vec::new();
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if file
+                .take(GREP_MAX_FILE_BYTES)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.contains(&0)
+            {
+                continue;
+            }
+            for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                if line.to_lowercase().contains(&needle) {
+                    let shown: String = line.chars().take(300).collect();
+                    hits.push(format!("{}:{}: {}", path.display(), i + 1, shown));
+                    if hits.len() >= GREP_MAX_MATCHES {
+                        capped = true;
+                        break;
+                    }
+                }
+            }
+            if capped {
+                break;
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        return Ok("no matches".to_string());
+    }
+    let mut out = hits.join("\n");
+    if capped {
+        out.push_str("\n... [search stopped at a limit; narrow the path or pattern]");
+    }
+    Ok(out)
+}
+
 #[cfg(not(target_os = "windows"))]
 fn pick_unix_shell() -> &'static str {
     const CANDIDATES: [&str; 4] = [
@@ -290,15 +591,52 @@ impl SkillModule for ShellExecutor {
     }
 
     fn available_methods(&self) -> Vec<MethodInfo> {
-        vec![MethodInfo {
-            method: String::from("execute_command"),
-            description: String::from(
-                "Execute ANY shell command or program and return its combined output \
+        let looking = |method: &str, description: &str, args: &str| MethodInfo {
+            method: method.to_string(),
+            description: description.to_string(),
+            args_description: args.to_string(),
+            read_only: true,
+        };
+        vec![
+            looking(
+                "read_file",
+                "Read a text file. Read-only: never starts a program and never writes; \
+                 usable in plan and watch modes. Regular files only.",
+                "A path (relative to the current directory, or absolute).",
+            ),
+            looking(
+                "list_dir",
+                "List a directory: type, size and name of each entry. Read-only; never \
+                 starts a program.",
+                "A path. Empty means the current directory.",
+            ),
+            looking(
+                "stat",
+                "Say whether a path exists and what it is (file, directory, symlink), its \
+                 size and modification time. Read-only.",
+                "A path.",
+            ),
+            looking(
+                "grep",
+                "Search text files under a path for a literal, case-insensitive string; \
+                 prints path:line: text. Read-only; no regex, no shell.",
+                "pattern | path. The path is optional (default: current directory). \
+                 Example: TODO | src",
+            ),
+            looking(
+                "pwd",
+                "Show the current working directory of this caller. Read-only.",
+                "Nothing. Pass an empty string.",
+            ),
+            MethodInfo {
+                method: String::from("execute_command"),
+                description: String::from(
+                    "Execute ANY shell command or program and return its combined output \
                  (run programs, build projects, write files, run python/node scripts, \
                  git, package managers, etc.).",
-            ),
-            args_description: String::from(
-                "A single command string.\n\
+                ),
+                args_description: String::from(
+                    "A single command string.\n\
                  - Windows: run through PowerShell (UTF-8 forced, ExecutionPolicy \
                  Bypass). Use PowerShell syntax, e.g. Set-Content -Path file.py -Value '...', \
                  python script.py, Get-ChildItem C:\\Users, cargo build.\n\
@@ -323,17 +661,25 @@ impl SkillModule for ShellExecutor {
                  On failure the error text carries the exit code plus the captured \
                  [STDOUT] and [STDERR] sections, so a non-zero exit still shows whatever \
                  the command printed before dying - read them before retrying.",
-            ),
-            read_only: false,
-        }]
+                ),
+                read_only: false,
+            },
+        ]
     }
 
     async fn execute(&self, method: &str, args: &str) -> Result<SkillOutput, SkillError> {
-        if method != "execute_command" {
-            return Err(SkillError::NotFound(format!(
-                "Unknown method '{}', expected 'execute_command'",
-                method
-            )));
+        match method {
+            "execute_command" => {}
+            "read_file" | "list_dir" | "stat" | "grep" | "pwd" => {
+                return self.look(method, args);
+            }
+            _ => {
+                return Err(SkillError::NotFound(format!(
+                    "Unknown method '{}', expected 'execute_command', 'read_file', \
+                     'list_dir', 'stat', 'grep' or 'pwd'",
+                    method
+                )));
+            }
         }
         if args.trim().is_empty() {
             return Err(SkillError::InvalidArgs("Empty command".to_string()));
@@ -557,6 +903,217 @@ mod tests {
         ] {
             assert!(kills_by_pattern(command), "missed: {command}");
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("shell_executor_ro_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run(skill: &ShellExecutor, method: &str, args: &str) -> Result<SkillOutput, SkillError> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(skill.execute(method, args))
+    }
+
+    fn text(out: Result<SkillOutput, SkillError>) -> String {
+        match out.expect("call failed") {
+            SkillOutput::Text(t) => t,
+            other => panic!("not text: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_looking_methods_are_declared_read_only_and_execute_is_not() {
+        for m in ShellExecutor::new().available_methods() {
+            assert_eq!(
+                m.read_only,
+                m.method != "execute_command",
+                "wrong flag on {}",
+                m.method
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_methods_read_files_and_directories() {
+        let dir = scratch("reads");
+        std::fs::write(dir.join("a.txt"), "hello\nNeedle here\n").unwrap();
+        let skill = ShellExecutor::new();
+        let d = dir.display().to_string();
+
+        assert!(text(run(&skill, "read_file", &format!("{d}/a.txt"))).contains("hello"));
+        assert!(text(run(&skill, "list_dir", &d)).contains("a.txt"));
+        assert!(text(run(&skill, "stat", &format!("{d}/a.txt"))).contains("type: file"));
+        assert!(text(run(&skill, "stat", &format!("{d}/nope"))).contains("exists: false"));
+        let found = text(run(&skill, "grep", &format!("needle | {d}")));
+        assert!(found.contains("a.txt:2:"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_syntax_in_a_read_only_argument_is_never_interpreted() {
+        let dir = scratch("inject");
+        let d = dir.display().to_string();
+        let marker = dir.join("marker");
+        let skill = ShellExecutor::new();
+
+        for (method, args) in [
+            ("read_file", format!("{d}/x; touch {}", marker.display())),
+            ("read_file", format!("$(touch {})", marker.display())),
+            ("list_dir", format!("{d} && touch {}", marker.display())),
+            ("stat", format!("{d}/a | tee {}", marker.display())),
+            ("grep", format!("x > {}", marker.display())),
+            ("grep", format!("x | {d}; touch {}", marker.display())),
+        ] {
+            let _ = run(&skill, method, &args);
+            assert!(!marker.exists(), "{method} {args} created a file");
+        }
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "the directory was written to"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn there_is_no_way_to_write_through_the_read_only_methods() {
+        let skill = ShellExecutor::new();
+        for method in ["write_file", "delete", "remove", "mkdir", "exec", "run"] {
+            assert!(
+                matches!(run(&skill, method, "x"), Err(SkillError::NotFound(_))),
+                "{method} is not a method"
+            );
+        }
+        // A redirect is only an odd file name, and naming a missing file fails.
+        let dir = scratch("redirect");
+        let target = dir.join("out.txt");
+        let args = format!("/etc/hostname > {}", target.display());
+        assert!(run(&skill, "read_file", &args).is_err());
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_files_cannot_be_read_or_searched() {
+        let dir = scratch("secrets");
+        let d = dir.display().to_string();
+        let skill = ShellExecutor::new();
+        for name in [
+            "secrets.toml",
+            ".env",
+            ".env.local",
+            "id_ed25519",
+            "k.pem",
+            "a.key",
+        ] {
+            std::fs::write(dir.join(name), "token = \"hunter2\"\n").unwrap();
+            assert!(
+                matches!(
+                    run(&skill, "read_file", &format!("{d}/{name}")),
+                    Err(SkillError::InvalidArgs(_))
+                ),
+                "{name} was readable"
+            );
+        }
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        std::fs::write(dir.join(".ssh/config"), "hunter2").unwrap();
+        std::fs::write(dir.join("plain.txt"), "nothing here").unwrap();
+
+        assert_eq!(
+            text(run(&skill, "grep", &format!("hunter2 | {d}"))),
+            "no matches"
+        );
+        assert!(run(&skill, "grep", &format!("hunter2 | {d}/secrets.toml")).is_err());
+        assert!(run(&skill, "read_file", &format!("{d}/.ssh/config")).is_err());
+        // Names are visible, contents are not.
+        assert!(text(run(&skill, "list_dir", &d)).contains("secrets.toml"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_secret_file_is_refused_and_a_symlinked_root_still_searches() {
+        let dir = scratch("symlink");
+        let real = dir.join("secrets.toml");
+        std::fs::write(&real, "hunter2").unwrap();
+        let link = dir.join("innocent.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let skill = ShellExecutor::new();
+
+        assert!(run(&skill, "read_file", &link.display().to_string()).is_err());
+        assert_eq!(
+            text(run(&skill, "grep", &format!("hunter2 | {}", dir.display()))),
+            "no matches"
+        );
+
+        let open = scratch("symroot");
+        std::fs::write(open.join("a.txt"), "findme").unwrap();
+        let rootlink = dir.join("rootlink");
+        std::os::unix::fs::symlink(&open, &rootlink).unwrap();
+        let found = text(run(
+            &skill,
+            "grep",
+            &format!("findme | {}", rootlink.display()),
+        ));
+        assert!(found.contains("a.txt:1:"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&open);
+    }
+
+    #[test]
+    fn a_session_file_is_refused_and_stream_markers_are_recognised() {
+        let dir = scratch("session");
+        let f = dir.join("telegram.session");
+        std::fs::write(&f, [0u8, 1, 2]).unwrap();
+        let skill = ShellExecutor::new();
+        assert!(run(&skill, "read_file", &f.display().to_string()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(has_stream_marker(r"C:\x\secrets.toml::$DATA"));
+        assert!(has_stream_marker(r"\\?\C:\x\a.txt:hidden"));
+        assert!(!has_stream_marker(r"C:\x\a.txt"));
+        assert!(!has_stream_marker(r"\\?\C:\x\a.txt"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_environ_cannot_be_read_or_searched() {
+        let skill = ShellExecutor::new();
+        assert!(run(&skill, "read_file", "/proc/self/environ").is_err());
+        assert!(run(&skill, "grep", "PATH | /proc/self").is_err());
+    }
+
+    #[test]
+    fn read_only_methods_reject_empty_and_odd_arguments() {
+        let skill = ShellExecutor::new();
+        for (m, a) in [
+            ("read_file", ""),
+            ("stat", "  "),
+            ("grep", ""),
+            ("read_file", "a\0b"),
+        ] {
+            assert!(
+                matches!(run(&skill, m, a), Err(SkillError::InvalidArgs(_))),
+                "{m} {a:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_regular_file_is_refused_not_read() {
+        let skill = ShellExecutor::new();
+        assert!(matches!(
+            run(&skill, "read_file", "/dev/null"),
+            Err(SkillError::InvalidArgs(_))
+        ));
     }
 
     #[test]

@@ -21,7 +21,7 @@ The request `method` is one of:
 | Method | Answer (`payload`) |
 |---|---|
 | `execute` | `Output` (a `SkillOutput`) or `Error` (a `SkillError`). `params` is a JSON string holding `method`, `args` and, optionally, `caller`. |
-| `get_metadata` | `Metadata`: `name`, `version`, `description`. |
+| `get_metadata` | `Metadata`: `name`, `version`, `description` and, optionally, `settings`. |
 | `available_methods` | `Methods`: a list of `method`, `description`, `args_description` and `read_only`. |
 | `health_check` | `Health`: `true` or `false`. |
 
@@ -40,6 +40,8 @@ The flag is enforced by the core, not by the model:
 - A `thinker` calls none, and a `doer` or `builder` calls any.
 
 When unsure, leave it out. See [Safety](safety.md).
+
+Give a skill that has side-effecting methods separate read-only ones for the same data, so `plan`, `watch` and the `reader` role can still use it. The bundled `shell_executor` does this: `execute_command` is not read-only, while `read_file`, `list_dir`, `stat`, `grep` and `pwd` are, and are enforced in code (no shell, no process, no writes), not only declared. `telegram` adds `peek`, which shows collected messages without clearing them the way `drain` does. Enforce the flag in the skill itself: a method that is declared read-only but can be talked into writing is a bug.
 
 ## In Rust
 
@@ -78,6 +80,7 @@ async fn main() {
         name: "word_count".to_string(),
         version: "0.1.0".to_string(),
         description: "Counts the words in a piece of text".to_string(),
+        settings: Vec::new(), // see "Settings and keys" below
     };
     jumabek_sdk::runtime::run_skill(WordCount { metadata }).await.unwrap();
 }

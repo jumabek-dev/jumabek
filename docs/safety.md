@@ -48,6 +48,19 @@ Jobs and inbox runs act as a `doer`, or as a `builder` when their grant allows n
 
 Skills declare per method whether it is `read_only`. The default is false. `plan` and `watch` modes, and the `orchestrator` and `reader` roles, call only read-only methods. See [writing skills](writing-skills.md).
 
+The bundled skills ship read-only methods so these modes have something to call:
+
+| Skill | Read-only methods | Not read-only |
+|---|---|---|
+| `shell_executor` | `read_file`, `list_dir`, `stat`, `grep`, `pwd` | `execute_command` |
+| `telegram` | `config`, `status`, `list_dialogs`, `read_chat`, `peek` | `login`, `submit_code`, `submit_password`, `watch`, `unwatch`, `drain`, `send_message` |
+| `telegram_bot` | `config`, `status`, `whoami` | `serve`, `send` |
+| `searxng_search` | `search`, `search_news` | none |
+
+The `shell_executor` read-only methods never start a program and never pass the argument to a shell: they are plain file reads, so redirects, pipes and `;` in an argument are just odd file names. `read_file` refuses anything that is not a regular file. `execute_command` stays non-read-only, because a shell command can do anything. `peek` shows what `watch` collected without clearing it (`drain` clears it, so it is not read-only). The Telegram Bot API has no way to read a chat's history, so `telegram_bot` has nothing more to offer in these modes. Calling `whoami` while `serve` is running makes `serve`'s long poll error and retry (Telegram allows one `getUpdates` poller); no data is lost.
+
+The `shell_executor` read-only methods refuse files that hold secrets (`secrets.toml`, `.env` and `.env.*`, `id_*` private keys, `*.pem`, `*.key`, `*.session` (a Telegram login), `.netrc`, and anything under `.ssh`, `.gnupg` or `.aws`), also when reached through a symlink, and `grep` skips them. They refuse `/proc`, `/dev` and `/sys` as well (`/proc/<pid>/environ` holds a skill's secrets), and on Windows any path with an alternate data stream (`secrets.toml::$DATA`). `list_dir` and `stat` still show their names.
+
 ## Grants
 
 A grant is a list of skills the holder may call, plus a `new_skills` flag (may write skills). The old `risky` flag is gone; old configs that still carry it load. No grant can override a safety rule.

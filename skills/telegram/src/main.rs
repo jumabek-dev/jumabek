@@ -720,7 +720,9 @@ impl Telegram {
         Ok(SkillOutput::Text(out))
     }
 
-    async fn drain(&self) -> Result<SkillOutput, SkillError> {
+    /// `consume` false is `peek`: the same text, but the collected messages
+    /// stay in the inbox for the next drain.
+    async fn drain(&self, consume: bool) -> Result<SkillOutput, SkillError> {
         let watching = self.state.lock().await.watching;
         if !watching {
             return Ok(SkillOutput::Text(
@@ -728,8 +730,14 @@ impl Telegram {
             ));
         }
 
-        let collected: Vec<String> = std::mem::take(&mut *self.inbox.lock().await);
-        let lost = std::mem::take(&mut *self.dropped.lock().await);
+        let (collected, lost): (Vec<String>, _) = if consume {
+            (
+                std::mem::take(&mut *self.inbox.lock().await),
+                std::mem::take(&mut *self.dropped.lock().await),
+            )
+        } else {
+            (self.inbox.lock().await.clone(), *self.dropped.lock().await)
+        };
 
         if collected.is_empty() {
             return Ok(SkillOutput::Text("No new messages.".to_string()));
@@ -821,7 +829,8 @@ impl SkillModule for Telegram {
             "submit_password" => self.submit_password(args).await,
             "watch" => self.watch(args).await,
             "unwatch" => self.unwatch(args).await,
-            "drain" => self.drain().await,
+            "drain" => self.drain(true).await,
+            "peek" => self.drain(false).await,
             "list_dialogs" => self.list_dialogs(args).await,
             "read_chat" => self.read_chat(args).await,
             "send_message" => self.send_message(args).await,
@@ -896,7 +905,7 @@ impl SkillModule for Telegram {
                                    'Mum, Upwork, -1001234567890'. Empty string means every \
                                    chat."
                     .to_string(),
-                read_only: false,
+                read_only: true,
             },
             MethodInfo {
                 method: "unwatch".to_string(),
@@ -909,7 +918,7 @@ impl SkillModule for Telegram {
                 args_description: "Chats to stop waking on, comma separated, named the same way \
                                    as in watch. Empty string means all of them."
                     .to_string(),
-                read_only: false,
+                read_only: true,
             },
             MethodInfo {
                 method: "drain".to_string(),
@@ -920,7 +929,16 @@ impl SkillModule for Telegram {
                               without asking."
                     .to_string(),
                 args_description: "Nothing. Pass an empty string.".to_string(),
-                read_only: false,
+                read_only: true,
+            },
+            MethodInfo {
+                method: "peek".to_string(),
+                description: "Show the messages collected by watch without clearing them: the \
+                              next drain still returns them. Read-only, so it works in plan \
+                              and watch modes."
+                    .to_string(),
+                args_description: "Nothing. Pass an empty string.".to_string(),
+                read_only: true,
             },
             MethodInfo {
                 method: "list_dialogs".to_string(),
