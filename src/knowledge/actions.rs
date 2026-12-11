@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use super::graph::Limits;
 use super::library::{Library, NewEntry};
 use super::model::{BY_AGENT, Entry, PROVENANCES, STATE_KIND, one_line, today};
 use super::{Kb, OUTCOMES, SEARCH_LIMIT, playbook, refactor, schedule};
@@ -305,10 +306,7 @@ pub fn search(kb: &Kb, query: &str, scope: &str) -> Result<String, String> {
         ids.truncate(SEARCH_LIMIT);
         ids
     } else {
-        kb.search(query)?
-            .into_iter()
-            .filter(|id| wanted.as_ref().is_none_or(|set| set.contains(id)))
-            .collect()
+        kb.search_within(query, wanted.as_ref())?
     };
 
     let mut lines = vec![DATA_NOTICE.to_string()];
@@ -477,7 +475,45 @@ fn agent_may_change(library: &Library, patch: &Patch) -> Result<String, String> 
     if (entry.kind == STATE_KIND || wants == STATE_KIND) && sourced {
         return Err("a state entry is private status: it takes no sources".to_string());
     }
+    if is_users_state(entry) {
+        let retitled = !patch.title.trim().is_empty() && one_line(patch.title) != entry.title;
+        if retitled || !patch.scopes.is_empty() {
+            return Err(format!(
+                "{} is the user's own state entry: you may change its body (the progress) but \
+                 not its title or scopes; propose that to the user instead",
+                id
+            ));
+        }
+        if patch.body.trim().is_empty() {
+            return Err(format!(
+                "{} is the user's own state entry: give the new body, the progress",
+                id
+            ));
+        }
+        return Ok(id);
+    }
     agent_may_touch(library, patch.id, "change")
+}
+
+fn is_users_state(entry: &Entry) -> bool {
+    entry.kind == STATE_KIND && entry.provenance == "user"
+}
+
+pub fn state_plan(kb: &Kb, patch: &Patch) -> Result<Option<Vec<String>>, String> {
+    let library = kb.library();
+    let Ok(id) = library.resolve_entry(patch.id.trim()) else {
+        return Ok(None);
+    };
+    let entry = &library.entries[&id];
+    if !is_users_state(entry) {
+        return Ok(None);
+    }
+    agent_may_change(library, patch)?;
+    let body = patch.body.trim();
+    if body == entry.body.trim() {
+        return Err(format!("that is already the body of {}", id));
+    }
+    Ok(Some(playbook::shown_diff(&entry.body, body)))
 }
 
 pub fn update(kb: &mut Kb, patch: &Patch) -> Result<String, String> {
@@ -490,7 +526,8 @@ pub fn update(kb: &mut Kb, patch: &Patch) -> Result<String, String> {
         return Err("nothing to change: give a title, kind, body, scopes or sources".to_string());
     }
 
-    let id = kb.change(|library, limits| {
+    let users_state = state_plan(kb, patch)?.is_some();
+    let apply = |library: &mut Library, limits: &Limits| {
         let id = agent_may_change(library, patch)?;
         if !patch.scopes.is_empty() {
             library.set_entry_scopes(&id, patch.scopes, limits)?;
@@ -521,8 +558,15 @@ pub fn update(kb: &mut Kb, patch: &Patch) -> Result<String, String> {
                 entry.review_after = Some(schedule::pushed_review());
             }
             Ok(())
-        })
-    })?;
+        })?;
+        Ok(id)
+    };
+    let id = if users_state {
+        let label = format!("update state entry {}", patch.id.trim());
+        kb.restructure(&label, apply)?
+    } else {
+        kb.change(apply)?
+    };
     let entry = &kb.library().entries[&id];
     Ok(format!(
         "updated {} {} in {}",

@@ -13,6 +13,7 @@ use rusqlite::{Connection, params};
 use tokio::sync::Mutex;
 
 use crate::core::usage::{Composition, Usage};
+use crate::embedding::{Embedder, Kind, to_blob};
 use crate::error::{JumabekError, JumabekResult};
 
 const EMBED_BATCH: usize = 64;
@@ -167,7 +168,7 @@ pub struct UsageReport {
 pub struct Memory {
     conn: Mutex<Connection>,
     session_id: AtomicI64,
-    embedder: Option<std::sync::Arc<retrieval::Embedder>>,
+    embedder: Option<std::sync::Arc<dyn Embedder>>,
 }
 
 impl Memory {
@@ -194,19 +195,35 @@ impl Memory {
         })
     }
 
-    pub async fn start_retrieval(&mut self) -> JumabekResult<usize> {
-        let embedder = std::sync::Arc::new(retrieval::Embedder::open()?);
+    pub async fn start_retrieval(&mut self) -> JumabekResult<Option<usize>> {
+        let Ok(engine) = crate::embedding::engine::E5Engine::open() else {
+            return Ok(None);
+        };
+        self.use_embedder(std::sync::Arc::new(engine))
+            .await
+            .map(Some)
+    }
+
+    pub fn embedder(&self) -> Option<std::sync::Arc<dyn Embedder>> {
+        self.embedder.clone()
+    }
+
+    pub async fn use_embedder(
+        &mut self,
+        embedder: std::sync::Arc<dyn Embedder>,
+    ) -> JumabekResult<usize> {
         self.embedder = Some(std::sync::Arc::clone(&embedder));
         self.catch_up(&embedder).await
     }
 
-    async fn catch_up(&self, embedder: &retrieval::Embedder) -> JumabekResult<usize> {
+    async fn catch_up(&self, embedder: &std::sync::Arc<dyn Embedder>) -> JumabekResult<usize> {
+        let model_tag = embedder.model_tag();
         let mut done = 0;
 
         loop {
             let waiting = {
                 let conn = self.conn.lock().await;
-                facts::awaiting_vectors(&conn, EMBED_BATCH)?
+                facts::awaiting_vectors(&conn, &model_tag, EMBED_BATCH)?
             };
 
             if waiting.is_empty() {
@@ -214,7 +231,7 @@ impl Memory {
             }
 
             let texts: Vec<String> = waiting.iter().map(|(_, text)| text.clone()).collect();
-            let vectors = embedder.embed(texts)?;
+            let vectors = crate::embedding::embed(embedder, texts, Kind::Passage).await?;
 
             if vectors.len() != waiting.len() {
                 return Err(JumabekError::InternalError(format!(
@@ -225,8 +242,13 @@ impl Memory {
             }
 
             let conn = self.conn.lock().await;
-            for ((id, _), vector) in waiting.iter().zip(vectors) {
-                facts::set_vector(&conn, *id, &retrieval::to_blob(&vector))?;
+            for ((id, text), vector) in waiting.iter().zip(vectors) {
+                facts::set_vector(
+                    &conn,
+                    *id,
+                    &to_blob(&vector),
+                    &crate::embedding::text_tag(&model_tag, text),
+                )?;
             }
 
             done += waiting.len();
@@ -246,14 +268,15 @@ impl Memory {
             return self.known_facts().await;
         }
 
-        let mut query = embedder.embed(vec![about.to_string()])?;
+        let mut query =
+            crate::embedding::embed(embedder, vec![about.to_string()], Kind::Query).await?;
         let Some(query) = query.pop() else {
             return self.known_facts().await;
         };
 
         let candidates = {
             let conn = self.conn.lock().await;
-            facts::with_vectors(&conn, facts::LOCAL)?
+            facts::with_vectors(&conn, facts::LOCAL, &embedder.model_tag())?
         };
 
         Ok(retrieval::choose(
@@ -719,6 +742,15 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
                 ))?;
             }
         }
+    }
+
+    let mut stmt = conn.prepare("PRAGMA table_info(facts)")?;
+    let have: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !have.is_empty() && !have.iter().any(|name| name == "vector_tag") {
+        conn.execute_batch("ALTER TABLE facts ADD COLUMN vector_tag TEXT")?;
     }
 
     for (table, column) in [("board", "owner"), ("agent_groups", "creator")] {
@@ -1213,5 +1245,192 @@ mod tests {
             )
             .unwrap();
         assert_eq!((role.as_str(), reported, counted), ("", 1, 700));
+    }
+
+    struct Fake {
+        tag: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fake {
+        fn new(tag: &'static str) -> std::sync::Arc<Fake> {
+            std::sync::Arc::new(Fake {
+                tag,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl Embedder for Fake {
+        fn model_tag(&self) -> String {
+            self.tag.to_string()
+        }
+
+        fn embed(&self, texts: &[String], _kind: Kind) -> JumabekResult<Vec<Vec<f32>>> {
+            self.calls.fetch_add(texts.len(), Ordering::SeqCst);
+            Ok(texts
+                .iter()
+                .map(|t| {
+                    if t.contains("tea") {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn facts_without_a_vector_are_embedded_once_and_not_again() {
+        let (mut memory, _) = opened("embed-once").await;
+        memory
+            .remember(&facts::Fact::new("me", "drink", "tea"), false)
+            .await
+            .unwrap();
+        let fake = Fake::new("fake@1");
+
+        assert_eq!(memory.use_embedder(fake.clone()).await.unwrap(), 1);
+        assert_eq!(memory.use_embedder(fake.clone()).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fact_whose_text_changed_is_embedded_again() {
+        let (mut memory, _) = opened("embed-changed").await;
+        memory
+            .remember(&facts::Fact::new("me", "drink", "tea"), false)
+            .await
+            .unwrap();
+        let fake = Fake::new("fake@1");
+        memory.use_embedder(fake.clone()).await.unwrap();
+
+        memory
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE facts SET value = 'coffee'", [])
+            .unwrap();
+
+        assert_eq!(memory.use_embedder(fake.clone()).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_model_version_embeds_every_fact_again() {
+        let (mut memory, _) = opened("embed-model").await;
+        for key in ["a", "b"] {
+            memory
+                .remember(&facts::Fact::new("me", key, "tea"), false)
+                .await
+                .unwrap();
+        }
+        memory.use_embedder(Fake::new("fake@1")).await.unwrap();
+
+        assert_eq!(memory.use_embedder(Fake::new("fake@2")).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_an_embedder_every_known_fact_is_returned() {
+        let (memory, _) = opened("no-embedder").await;
+        for key in ["a", "b", "c"] {
+            memory
+                .remember(&facts::Fact::new("me", key, "tea"), false)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(memory.facts_for("tea", None).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn with_an_embedder_the_facts_that_match_the_question_survive_the_cut() {
+        let (mut memory, _) = opened("by-meaning").await;
+        for i in 0..25 {
+            memory
+                .remember(&facts::Fact::new(&format!("tea{i}"), "likes", "tea"), false)
+                .await
+                .unwrap();
+        }
+        for i in 0..20 {
+            memory
+                .remember(
+                    &facts::Fact::new(&format!("chess{i}"), "plays", "chess"),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        memory.use_embedder(Fake::new("fake@1")).await.unwrap();
+
+        let chosen = memory.facts_for("some tea please", None).await.unwrap();
+
+        assert_eq!(chosen.len(), retrieval::KEPT);
+        assert_eq!(
+            chosen
+                .iter()
+                .filter(|f| f.subject.starts_with("tea"))
+                .count(),
+            25,
+            "a matching fact was cut"
+        );
+    }
+
+    struct Recording {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Embedder for Recording {
+        fn model_tag(&self) -> String {
+            "recording@1".to_string()
+        }
+
+        fn embed(&self, texts: &[String], _kind: Kind) -> JumabekResult<Vec<Vec<f32>>> {
+            self.seen.lock().unwrap().extend(texts.iter().cloned());
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn text_in_any_script_reaches_the_embedder_untouched_and_comes_back_chosen() {
+        let (mut memory, _) = opened("scripts").await;
+        let values = [
+            "東京に住んでいる",
+            "يحب القهوة العربية",
+            "Қазақстанда тұрады",
+        ];
+        for (i, value) in values.iter().enumerate() {
+            memory
+                .remember(&facts::Fact::new("me", &format!("k{i}"), value), false)
+                .await
+                .unwrap();
+        }
+        let recording = std::sync::Arc::new(Recording {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+
+        assert_eq!(memory.use_embedder(recording.clone()).await.unwrap(), 3);
+
+        let seen = recording.seen.lock().unwrap().clone();
+        for value in values {
+            assert!(
+                seen.iter().any(|text| text.ends_with(value)),
+                "{value} was altered before embedding: {seen:?}"
+            );
+        }
+        let chosen = memory.facts_for("東京", None).await.unwrap();
+        for value in values {
+            assert!(chosen.iter().any(|f| f.value == value), "{value} was lost");
+        }
+    }
+
+    #[test]
+    fn a_database_from_before_vector_tags_gains_the_column_on_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE facts DROP COLUMN vector_tag; PRAGMA user_version = 16;")
+            .unwrap();
+
+        migrate(&conn).unwrap();
+
+        conn.execute_batch("SELECT vector_tag FROM facts").unwrap();
     }
 }

@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 
 use super::library::Library;
 use super::store::Loaded;
+use super::vectors::{self, StoredVector};
+use crate::embedding::{from_blob, to_blob};
 use crate::memory::query::{build_match_query, to_search_text};
 use crate::memory::schema::KB_SCHEMA;
 
@@ -117,11 +120,83 @@ impl Index {
         }
 
         tx.execute(
+            "DELETE FROM kb_vectors WHERE kind = ?1 AND id NOT IN (SELECT id FROM kb_entries)",
+            params![vectors::ENTRY],
+        )
+        .map_err(failed)?;
+        tx.execute(
+            "DELETE FROM kb_vectors WHERE kind = ?1 AND id NOT IN (SELECT id FROM kb_scopes)",
+            params![vectors::SCOPE],
+        )
+        .map_err(failed)?;
+
+        tx.execute(
             "INSERT INTO kb_meta (key, value) VALUES (?1, ?2)",
             params![FINGERPRINT_KEY, fingerprint],
         )
         .map_err(failed)?;
         tx.commit().map_err(failed)
+    }
+
+    pub fn open_read(db: &Path) -> Option<Index> {
+        if !db.exists() {
+            return None;
+        }
+        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .map(|conn| Index { conn })
+    }
+
+    pub fn vector_tags(&self, kind: &str) -> Result<BTreeMap<String, String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, tag FROM kb_vectors WHERE kind = ?1")
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map(params![kind], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(failed)?;
+        rows.collect::<Result<BTreeMap<_, _>, _>>().map_err(failed)
+    }
+
+    pub fn store_vectors(&mut self, rows: &[StoredVector]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(failed)?;
+        for row in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO kb_vectors (kind, id, tag, vector) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![row.kind, row.id, row.tag, to_blob(&row.vector)],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)
+    }
+
+    pub fn read_vectors(
+        &self,
+        kind: &str,
+        wanted: &BTreeMap<String, String>,
+    ) -> Result<Vec<(String, Vec<f32>)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, tag, vector FROM kb_vectors WHERE kind = ?1")
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map(params![kind], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(failed)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (id, tag, blob) = row.map_err(failed)?;
+            if wanted.get(&id) == Some(&tag) {
+                found.push((id, from_blob(&blob)));
+            }
+        }
+        Ok(found)
     }
 
     pub fn record_usage(&self, entry: &str, scope: &str, outcome: &str) -> Result<(), String> {

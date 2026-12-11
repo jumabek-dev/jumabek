@@ -1969,19 +1969,266 @@ async fn the_agent_may_update_the_progress_in_its_own_state_entry() {
     assert_eq!(home.kb().library().entries[&id].body, "reviewed: 2");
 }
 
+fn update_of(id: &str, field: &str, value: serde_json::Value) -> ActionType {
+    act(serde_json::json!({ "type": "KnowledgeUpdate", "id": id, field: value }))
+}
+
+fn entry_file(home: &Home, id: &str) -> std::path::PathBuf {
+    home.0
+        .join("knowledge")
+        .join("entries")
+        .join(format!("{id}.md"))
+}
+
 #[tokio::test]
-async fn the_agent_may_not_change_the_body_of_the_users_state_entry_and_is_told_to_propose_it() {
+async fn auto_mode_changes_the_body_of_the_users_state_entry_and_undo_restores_the_file_exactly() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let before = std::fs::read(entry_file(&home, &id)).unwrap();
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
+    let mut ui = Ui::saying(false);
+
+    let said = told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
+
+    assert!(said.contains("[KNOWLEDGE] updated"), "{said}");
+    assert_eq!(home.kb().library().entries[&id].body, "reviewed: 2");
+    assert_eq!(home.kb().library().entries[&id].provenance, "user");
+    assert!(ui.permissions.is_empty(), "somebody was asked");
+    agent.kb_command("undo").await;
+    assert_eq!(std::fs::read(entry_file(&home, &id)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn the_agents_change_to_the_users_state_entry_is_shown_as_a_diff() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
+    let mut ui = Ui::saying(false);
+
+    told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
+
+    assert!(
+        ui.statuses.contains(&"- reviewed: 1".to_string())
+            && ui.statuses.contains(&"+ reviewed: 2".to_string()),
+        "{:?}",
+        ui.statuses
+    );
+}
+
+#[tokio::test]
+async fn the_agents_change_to_the_users_state_entry_is_an_event_in_the_activity_log() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
+    let mut ui = Ui::saying(false);
+
+    told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
+
+    let events = agent.events.history(&task.agent_id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.text == format!("knowledge · update state entry {id}")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn manual_mode_asks_with_the_diff_before_changing_the_users_state_entry_and_honours_no() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Manual).await;
+    let mut refusing = Ui::saying(false);
+
+    let said = told(
+        &agent,
+        &mut refusing,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
+
+    assert!(said.contains("said no"), "{said}");
+    assert_eq!(refusing.permissions.len(), 1);
+    assert!(
+        refusing.described[0].contains("- reviewed: 1")
+            && refusing.described[0].contains("+ reviewed: 2"),
+        "{:?}",
+        refusing.described
+    );
+    assert_eq!(home.kb().library().entries[&id].body, "reviewed: 1");
+}
+
+#[tokio::test]
+async fn manual_mode_changes_the_users_state_entry_once_the_user_agrees() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Manual).await;
+    let mut agreeing = Ui::saying(true);
+
+    told(
+        &agent,
+        &mut agreeing,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
+
+    assert_eq!(home.kb().library().entries[&id].body, "reviewed: 2");
+}
+
+#[tokio::test]
+async fn plan_and_watch_refuse_a_change_to_the_users_state_entry() {
+    for mode in [WorkMode::Plan, WorkMode::Watch] {
+        let home = Home::new();
+        seed(&home);
+        let id = add_as(&home, "state", "Rust progress", "user", None);
+        let agent = agent_over(mode, &home).await;
+        let task = task_in(&agent, roles::DOER, mode).await;
+        let mut ui = Ui::saying(true);
+
+        let said = told(
+            &agent,
+            &mut ui,
+            &task,
+            vec![update_of(&id, "body", "reviewed: 2".into())],
+        )
+        .await;
+
+        assert!(said.contains("MODE]"), "{mode}: {said}");
+        assert_eq!(
+            home.kb().library().entries[&id].body,
+            "reviewed: 1",
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_background_run_in_manual_mode_cannot_change_the_users_state_entry() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let mut task = task_in(&agent, roles::DOER, WorkMode::Manual).await;
+    task.grant = Some(unattended());
+    let mut ui = Ui::saying(true);
+
+    let said = told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
+
+    assert!(said.contains("background run"), "{said}");
+    assert_eq!(home.kb().library().entries[&id].body, "reviewed: 1");
+}
+
+#[tokio::test]
+async fn the_agent_cannot_retitle_the_users_state_entry() {
     let home = Home::new();
     seed(&home);
     let id = add_as(&home, "state", "Rust progress", "user", None);
     let agent = agent_over(WorkMode::Auto, &home).await;
     let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
     let mut ui = Ui::saying(true);
-    let update = act(serde_json::json!({
-        "type": "KnowledgeUpdate", "id": id, "body": "reviewed: 2"
-    }));
 
-    let said = told(&agent, &mut ui, &task, vec![update]).await;
+    let said = told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "title", "Other".into())],
+    )
+    .await;
+
+    assert!(said.contains("[KNOWLEDGE REFUSED]"), "{said}");
+    assert_eq!(home.kb().library().entries[&id].title, "Rust progress");
+}
+
+#[tokio::test]
+async fn the_agent_cannot_turn_the_users_state_entry_into_another_kind() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
+    let mut ui = Ui::saying(true);
+
+    let said = told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "kind", "reference".into())],
+    )
+    .await;
+
+    assert!(said.contains("stays state"), "{said}");
+    assert_eq!(home.kb().library().entries[&id].kind, "state");
+}
+
+#[tokio::test]
+async fn the_agent_cannot_move_the_users_state_entry_to_another_scope() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "state", "Rust progress", "user", None);
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
+    let mut ui = Ui::saying(true);
+    let scopes = home.kb().library().entries[&id].scopes.clone();
+    let moved = update_of(&id, "scopes", serde_json::json!(["learning"]));
+
+    let said = told(&agent, &mut ui, &task, vec![moved]).await;
+
+    assert!(said.contains("[KNOWLEDGE REFUSED]"), "{said}");
+    assert_eq!(home.kb().library().entries[&id].scopes, scopes);
+}
+
+#[tokio::test]
+async fn the_agent_cannot_change_the_body_of_a_user_entry_that_is_not_state() {
+    let home = Home::new();
+    seed(&home);
+    let id = add_as(&home, "reference", "Rust book", "user", None);
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Auto).await;
+    let mut ui = Ui::saying(true);
+
+    let said = told(
+        &agent,
+        &mut ui,
+        &task,
+        vec![update_of(&id, "body", "reviewed: 2".into())],
+    )
+    .await;
 
     assert!(said.contains("propose the change to the user"), "{said}");
     assert_eq!(home.kb().library().entries[&id].body, "reviewed: 1");
@@ -2449,6 +2696,460 @@ async fn a_suggestion_does_not_change_the_table_of_contents_sent_to_the_model() 
     assert!(agent.scope_suggestion(&task).await.is_some());
 
     assert_eq!(agent.knowledge_block(&role).await, before);
+}
+
+fn rust_and_tea() -> Arc<crate::knowledge::vectors::fake::Meaning> {
+    crate::knowledge::vectors::fake::Meaning::new(
+        "fake@1",
+        vec![
+            vec!["rust", "ржав", "borrow"],
+            vec!["tea", "чай", "beverage"],
+        ],
+    )
+}
+
+async fn knowing(agent: &Agent, fake: &Arc<crate::knowledge::vectors::fake::Meaning>) {
+    let embedder: Arc<dyn crate::embedding::Embedder> = fake.clone();
+    *agent.kb_embedder.write().await = Some(embedder);
+}
+
+fn tea_entry(home: &Home) {
+    let scopes = ["drinks".to_string()];
+    let mut kb = home.kb();
+    kb.change(|library, limits| library.graph.create("drinks", "hot and cold", &[], limits))
+        .unwrap();
+    kb.change(|library, limits| {
+        library.add_entry(
+            &NewEntry {
+                title: "Steeping",
+                kind: "method",
+                body: "oolong tea at eighty degrees",
+                scopes: &scopes,
+                sources: &[],
+                provenance: "user",
+            },
+            limits,
+        )
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_task_in_another_language_is_matched_to_a_scope_by_meaning() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let task = asked_about(&agent, WorkMode::Manual, "научи меня ржавчине").await;
+
+    let offer = agent.scope_suggestion(&task).await.expect("no suggestion");
+
+    assert!(offer.contains("learning.rust"), "{offer}");
+    assert!(!offer.contains("learning.rust, learning"), "{offer}");
+    assert_eq!(fake.queries(), 1);
+}
+
+#[tokio::test]
+async fn while_the_vectors_are_not_ready_the_words_decide_and_nothing_is_embedded() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    let task = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
+
+    let offer = agent.scope_suggestion(&task).await.expect("no suggestion");
+
+    assert!(offer.contains("learning.rust"), "{offer}");
+    assert_eq!(fake.queries(), 0);
+    assert_eq!(fake.passages(), 0);
+}
+
+#[tokio::test]
+async fn a_task_that_means_nothing_the_scopes_hold_gets_no_suggestion_by_meaning() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let task = asked_about(&agent, WorkMode::Manual, "a cup of tea please").await;
+
+    assert!(agent.scope_suggestion(&task).await.is_none());
+    assert_eq!(fake.queries(), 1);
+}
+
+#[tokio::test]
+async fn a_scope_already_attached_is_not_suggested_by_meaning() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    agent.kb_command("attach learning.rust").await;
+    let task = asked_about(&agent, WorkMode::Manual, "научи меня ржавчине").await;
+
+    assert!(agent.scope_suggestion(&task).await.is_none());
+}
+
+#[tokio::test]
+async fn suggesting_by_meaning_creates_no_files_and_leaves_the_database_untouched() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let before = std::fs::read_dir(&home.0).unwrap().count();
+    let stamp = std::fs::metadata(home.settings().db)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let task = asked_about(&agent, WorkMode::Manual, "научи меня ржавчине").await;
+
+    assert!(agent.scope_suggestion(&task).await.is_some());
+
+    assert_eq!(std::fs::read_dir(&home.0).unwrap().count(), before);
+    let after = std::fs::metadata(home.settings().db)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(after, stamp);
+}
+
+#[tokio::test]
+async fn nothing_is_embedded_for_a_suggestion_in_watch_mode() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Watch, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let task = asked_about(&agent, WorkMode::Watch, "научи меня ржавчине").await;
+
+    assert!(agent.scope_suggestion(&task).await.is_none());
+    assert_eq!(fake.queries(), 0);
+}
+
+#[tokio::test]
+async fn nothing_is_embedded_for_a_suggestion_to_an_unattended_run() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Auto, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let mut task = asked_about(&agent, WorkMode::Auto, "научи меня ржавчине").await;
+    task.grant = Some(unattended());
+
+    assert!(agent.scope_suggestion(&task).await.is_none());
+    assert_eq!(fake.queries(), 0);
+}
+
+#[tokio::test]
+async fn nothing_is_embedded_for_a_suggestion_when_suggestions_are_off() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    agent.config.write().await.knowledge.suggest = false;
+    let task = asked_about(&agent, WorkMode::Manual, "научи меня ржавчине").await;
+
+    assert!(agent.scope_suggestion(&task).await.is_none());
+    assert_eq!(fake.queries(), 0);
+}
+
+#[tokio::test]
+async fn a_suggestion_by_meaning_does_not_change_what_the_model_is_sent() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    agent.kb_command("attach learning").await;
+    let task = asked_about(&agent, WorkMode::Manual, "научи меня ржавчине").await;
+    let role = agent.role_of(&task).await;
+    let before = agent.knowledge_block(&role).await;
+
+    assert!(agent.scope_suggestion(&task).await.is_some());
+
+    assert_eq!(agent.knowledge_block(&role).await, before);
+}
+
+#[tokio::test]
+async fn a_search_action_finds_an_entry_by_meaning_in_another_language() {
+    let home = Home::new();
+    tea_entry(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let task = task_in(&agent, roles::READER, WorkMode::Manual).await;
+    let mut ui = Ui::saying(false);
+
+    let found = told(&agent, &mut ui, &task, vec![search_action("чай")]).await;
+
+    assert!(found.contains("Steeping"), "{found}");
+}
+
+#[tokio::test]
+async fn a_search_action_finds_nothing_by_meaning_while_the_vectors_are_missing() {
+    let home = Home::new();
+    tea_entry(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    knowing(&agent, &rust_and_tea()).await;
+    let task = task_in(&agent, roles::READER, WorkMode::Manual).await;
+    let mut ui = Ui::saying(false);
+
+    let by_meaning = told(&agent, &mut ui, &task, vec![search_action("чай")]).await;
+    let by_word = told(&agent, &mut ui, &task, vec![search_action("oolong")]).await;
+
+    assert!(by_meaning.contains("nothing found"), "{by_meaning}");
+    assert!(by_word.contains("Steeping"), "{by_word}");
+}
+
+#[tokio::test]
+async fn the_kb_search_command_finds_an_entry_by_meaning_in_another_language() {
+    let home = Home::new();
+    tea_entry(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    knowing(&agent, &rust_and_tea()).await;
+    agent.kb_catch_up().await.unwrap();
+
+    let said = agent.kb_command("search чай").await.join("\n");
+
+    assert!(said.contains("Steeping"), "{said}");
+}
+
+#[tokio::test]
+async fn a_search_action_without_a_model_is_plain_full_text() {
+    let home = Home::new();
+    tea_entry(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = task_in(&agent, roles::READER, WorkMode::Manual).await;
+    let mut ui = Ui::saying(false);
+
+    let by_meaning = told(&agent, &mut ui, &task, vec![search_action("beverage")]).await;
+    let by_word = told(&agent, &mut ui, &task, vec![search_action("oolong")]).await;
+
+    assert!(by_meaning.contains("nothing found"), "{by_meaning}");
+    assert!(by_word.contains("Steeping"), "{by_word}");
+}
+
+#[tokio::test]
+async fn using_the_knowledge_base_starts_embedding_in_the_background() {
+    let home = Home::new();
+    tea_entry(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+
+    agent.kb_command("").await;
+
+    let mut waited = 0;
+    while fake.passages() < 2 && waited < 100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    assert_eq!(fake.passages(), 2);
+}
+
+async fn two_scopes_about_rust(home: &Home) {
+    seed(home);
+    let mut kb = home.kb();
+    kb.change(|library, limits| library.graph.create("work", "the job", &[], limits))
+        .unwrap();
+    kb.change(|library, limits| {
+        library
+            .graph
+            .create("rust", "the daily code", &["work".to_string()], limits)
+    })
+    .unwrap();
+    kb.change(|library, limits| library.graph.create("cooking", "food", &[], limits))
+        .unwrap();
+}
+
+async fn attached_paths(agent: &Agent, home: &Home) -> Vec<String> {
+    let kb = home.kb();
+    let mut paths: Vec<String> = agent
+        .memory()
+        .kb_attached()
+        .await
+        .unwrap()
+        .iter()
+        .map(|id| kb.library().graph.path(id))
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[tokio::test]
+async fn accepting_attaches_exactly_the_scopes_that_were_suggested() {
+    let home = Home::new();
+    two_scopes_about_rust(&home).await;
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
+    let offer = agent.scope_suggestion(&task).await.expect("no suggestion");
+    assert!(
+        offer.contains("work.rust") && offer.contains("learning.rust"),
+        "{offer}"
+    );
+
+    let said = agent.kb_command("accept").await.join("\n");
+
+    assert!(said.contains("attached"), "{said}");
+    assert_eq!(
+        attached_paths(&agent, &home).await,
+        vec!["learning.rust", "work.rust"]
+    );
+}
+
+#[tokio::test]
+async fn accepting_one_named_scope_attaches_only_that_one_and_keeps_the_rest_pending() {
+    let home = Home::new();
+    two_scopes_about_rust(&home).await;
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
+    agent.scope_suggestion(&task).await.expect("no suggestion");
+
+    agent.kb_command("accept work.rust").await;
+
+    assert_eq!(attached_paths(&agent, &home).await, vec!["work.rust"]);
+    agent.kb_command("accept").await;
+    assert_eq!(
+        attached_paths(&agent, &home).await,
+        vec!["learning.rust", "work.rust"]
+    );
+}
+
+#[tokio::test]
+async fn accepting_with_nothing_suggested_is_refused_and_attaches_nothing() {
+    let home = Home::new();
+    two_scopes_about_rust(&home).await;
+    let agent = agent_over(WorkMode::Manual, &home).await;
+
+    let said = agent.kb_command("accept").await.join("\n");
+
+    assert!(said.contains("nothing is suggested"), "{said}");
+    assert!(attached_paths(&agent, &home).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_scope_that_was_not_suggested_cannot_be_accepted() {
+    let home = Home::new();
+    two_scopes_about_rust(&home).await;
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
+    agent.scope_suggestion(&task).await.expect("no suggestion");
+
+    let said = agent.kb_command("accept cooking").await.join("\n");
+
+    assert!(said.contains("was not suggested"), "{said}");
+    assert!(attached_paths(&agent, &home).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_later_task_without_a_suggestion_withdraws_the_earlier_one() {
+    let home = Home::new();
+    two_scopes_about_rust(&home).await;
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let first = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
+    agent.scope_suggestion(&first).await.expect("no suggestion");
+    let second = asked_about(&agent, WorkMode::Manual, "what is the weather today").await;
+    assert!(agent.scope_suggestion(&second).await.is_none());
+
+    let said = agent.kb_command("accept").await.join("\n");
+
+    assert!(said.contains("nothing is suggested"), "{said}");
+    assert!(attached_paths(&agent, &home).await.is_empty());
+}
+
+#[tokio::test]
+async fn accepting_a_suggestion_made_by_meaning_attaches_that_scope() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    knowing(&agent, &rust_and_tea()).await;
+    agent.kb_catch_up().await.unwrap();
+    let task = asked_about(&agent, WorkMode::Manual, "научи меня ржавчине").await;
+    agent.scope_suggestion(&task).await.expect("no suggestion");
+
+    agent.kb_command("accept").await;
+
+    assert_eq!(attached_paths(&agent, &home).await, vec!["learning.rust"]);
+}
+
+#[tokio::test]
+async fn the_plain_terminal_note_names_the_command_to_type_and_the_cockpit_note_names_the_key() {
+    let home = Home::new();
+    seed(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
+    let terminal = agent.scope_suggestion(&task).await.expect("no suggestion");
+    *agent.mode.write().await = InterfaceMode::Tui;
+
+    let cockpit = agent.scope_suggestion(&task).await.expect("no suggestion");
+
+    assert!(
+        terminal.contains("/kb accept") && terminal.contains("/kb attach learning.rust"),
+        "{terminal}"
+    );
+    assert!(!terminal.contains("Ctrl-Y"), "{terminal}");
+    assert!(
+        cockpit.contains("Ctrl-Y") && cockpit.contains("/kb accept"),
+        "{cockpit}"
+    );
+}
+
+struct Slow(Arc<crate::knowledge::vectors::fake::Meaning>);
+
+impl crate::embedding::Embedder for Slow {
+    fn model_tag(&self) -> String {
+        self.0.model_tag()
+    }
+
+    fn embed(
+        &self,
+        texts: &[String],
+        kind: crate::embedding::Kind,
+    ) -> JumabekResult<Vec<Vec<f32>>> {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        self.0.embed(texts, kind)
+    }
+}
+
+#[tokio::test]
+async fn a_kb_command_started_for_the_cockpit_leaves_the_caller_free_while_the_model_answers() {
+    use crate::embedding::Embedder;
+    let home = Home::new();
+    tea_entry(&home);
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let fake = rust_and_tea();
+    knowing(&agent, &fake).await;
+    agent.kb_catch_up().await.unwrap();
+    let slow: Arc<dyn Embedder> = Arc::new(Slow(fake.clone()));
+    *agent.kb_embedder.write().await = Some(slow);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let started = std::time::Instant::now();
+
+    crate::interfaces::tui::spawn_kb(
+        Arc::clone(&agent),
+        "search чай".to_string(),
+        move |lines| {
+            let _ = tx.send(lines);
+        },
+    );
+
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    let said = rx.await.unwrap().join("\n");
+    assert!(said.contains("Steeping"), "{said}");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(400));
 }
 
 #[tokio::test]

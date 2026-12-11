@@ -171,6 +171,13 @@ if [ -z "${JUMABEK_API_KEY:-}" ] && [ -r /dev/tty ] && [ -t 1 ]; then
 fi
 
 printf '\n'
+if [ -r /dev/tty ] && [ -t 1 ]; then
+    "$BIN_DIR/jumabek" model offer < /dev/tty || true
+else
+    say "Smart search needs a model (about 470 MB), not downloaded now:  jumabek model download"
+fi
+
+printf '\n'
 step "checking the setup"
 "$BIN_DIR/jumabek" doctor || true
 

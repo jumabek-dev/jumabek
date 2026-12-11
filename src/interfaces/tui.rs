@@ -666,11 +666,20 @@ impl Screen {
                     });
                 }
                 Effect::Kb(args) => {
-                    let lines = self.agent.kb_command(&args).await;
-                    self.note(Event::Report {
-                        title: "kb".to_string(),
-                        lines,
+                    let to_screen = self.to_screen.clone();
+                    spawn_kb(Arc::clone(&self.agent), args, move |lines| {
+                        report(&to_screen, "kb", lines)
                     });
+                }
+                Effect::KbAccept(scope) => {
+                    let to_screen = self.to_screen.clone();
+                    spawn_kb(
+                        Arc::clone(&self.agent),
+                        format!("accept {}", scope),
+                        move |lines| {
+                            let _ = to_screen.send(Incoming::Event(Event::Info(lines.join("\n"))));
+                        },
+                    );
                 }
                 Effect::KbScopes => self.load_kb_scopes().await,
                 Effect::KbEntries(scope) => self.load_kb_entries(scope).await,
@@ -1144,6 +1153,17 @@ pub async fn memory_lines(agent: &Agent, query: &str) -> Vec<String> {
         Err(e) => lines.push(format!("past messages could not be searched: {}", e)),
     }
     lines
+}
+
+pub fn spawn_kb(
+    agent: Arc<Agent>,
+    args: String,
+    deliver: impl FnOnce(Vec<String>) + Send + 'static,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let lines = agent.kb_command(&args).await;
+        deliver(lines);
+    })
 }
 
 fn report(to_screen: &UnboundedSender<Incoming>, title: &str, lines: Vec<String>) {

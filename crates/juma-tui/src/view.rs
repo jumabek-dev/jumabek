@@ -161,6 +161,14 @@ pub fn plan(w: u16, h: u16) -> Plan {
 }
 
 impl Plan {
+    pub fn with_draft(mut self, lines: usize) -> Plan {
+        if self.input_h > 1 {
+            let cap = (self.h as usize / 4).clamp(1, 6);
+            self.input_h = 2 + lines.clamp(1, cap) as u16;
+        }
+        self
+    }
+
     pub fn tier(&self) -> &'static str {
         if self.activity {
             "wide"
@@ -175,7 +183,7 @@ impl Plan {
 pub fn draw(f: &mut Frame, app: &App, th: &Theme) {
     let area = f.area();
     f.render_widget(Block::default().style(th.base()), area);
-    let pl = plan(area.width, area.height);
+    let pl = plan(area.width, area.height).with_draft(app.typing.split('\n').count());
     if pl.tiny {
         let msg = "terminal too small (need 30x8)";
         f.render_widget(
@@ -843,22 +851,23 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
     let avail = (r.width as usize)
         .saturating_sub(if boxed { 4 } else { 0 })
         .saturating_sub(3);
-    let line = if app.waiting() {
-        Line::from(vec![
+    let rows = if boxed { (pl.input_h - 2) as usize } else { 1 };
+    let lines: Vec<Line> = if app.waiting() {
+        vec![Line::from(vec![
             Span::styled(" ❯ ", th.c(th.dim)),
             Span::styled(
                 "answer the question first",
                 th.c(th.dim).add_modifier(Modifier::ITALIC),
             ),
-        ])
+        ])]
     } else if app.typing.is_empty()
         && let Some(hint) = placeholder(app)
     {
-        Line::from(vec![
+        vec![Line::from(vec![
             Span::styled(" ❯ ", th.bold(th.brand)),
             Span::styled(cursor, th.c(th.brand)),
             Span::styled(clip(&hint, avail.saturating_sub(1)), th.c(th.dim)),
-        ])
+        ])]
     } else if app.typing.is_empty() && app.msgs.is_empty() {
         let hint = if pl.w >= 96 {
             " Ask for anything. Missing a skill? Juma builds it. Type / for commands (Tab completes), /help explains."
@@ -867,37 +876,50 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         } else {
             " Ask · / commands"
         };
-        Line::from(vec![
+        vec![Line::from(vec![
             Span::styled(" ❯ ", th.bold(th.brand)),
             Span::styled(cursor, th.c(th.brand)),
             Span::styled(hint, th.c(th.dim)),
-        ])
+        ])]
     } else {
-        let (before, under, after) = input_window(&app.typing, app.cursor, avail);
-        let before_w = before.chars().count();
-        let mut sp = vec![
-            Span::styled(" ❯ ", th.bold(th.brand)),
-            Span::styled(before, th.base()),
-        ];
-        if under.is_empty() {
-            sp.push(Span::styled(cursor, th.c(th.brand)));
-        } else {
-            sp.push(Span::styled(
-                under,
-                th.base().add_modifier(Modifier::REVERSED),
-            ));
+        let draft: Vec<&str> = app.typing.split('\n').collect();
+        let (row, col) = app.cursor_line_col();
+        let first = (row + 1).saturating_sub(rows);
+        let mut out = vec![];
+        for (i, text) in draft.iter().enumerate().skip(first).take(rows) {
+            let lead = if i == 0 { " ❯ " } else { "   " };
+            let lead = Span::styled(lead, th.bold(th.brand));
+            if i != row {
+                out.push(Line::from(vec![
+                    lead,
+                    Span::styled(clip(text, avail), th.base()),
+                ]));
+                continue;
+            }
+            let (before, under, after) = input_window(text, col, avail);
+            let before_w = before.chars().count();
+            let mut sp = vec![lead, Span::styled(before, th.base())];
+            if under.is_empty() {
+                sp.push(Span::styled(cursor, th.c(th.brand)));
+            } else {
+                sp.push(Span::styled(
+                    under,
+                    th.base().add_modifier(Modifier::REVERSED),
+                ));
+            }
+            let room = avail.saturating_sub(before_w + 1 + after.chars().count());
+            sp.push(Span::styled(after, th.base()));
+            if let Some(hint) = app.hint()
+                && room > 3
+            {
+                sp.push(Span::styled(clip(&hint, room), th.c(th.dim)));
+            }
+            out.push(Line::from(sp));
         }
-        let room = avail.saturating_sub(before_w + 1 + after.chars().count());
-        sp.push(Span::styled(after, th.base()));
-        if let Some(hint) = app.hint()
-            && room > 3
-        {
-            sp.push(Span::styled(clip(&hint, room), th.c(th.dim)));
-        }
-        Line::from(sp)
+        out
     };
     if !boxed {
-        f.render_widget(Paragraph::new(line).style(th.base()), r);
+        f.render_widget(Paragraph::new(lines).style(th.base()), r);
     } else {
         let base = match attached_name(app) {
             Some(name) => format!("to {name}"),
@@ -908,7 +930,7 @@ fn input(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
             p => format!("{base}  ·  {} {}", p.label(), meter(app.voice.level, 5)),
         };
         let block = panel(th, &title, app.waiting());
-        f.render_widget(Paragraph::new(line).block(block).style(th.base()), r);
+        f.render_widget(Paragraph::new(lines).block(block).style(th.base()), r);
     }
 }
 
@@ -1242,6 +1264,14 @@ fn help(f: &mut Frame, r: Rect, app: &App, th: &Theme, pl: &Plan) {
         k("F5", "agents: select, enter attaches"),
         k("F6", "sessions: search, read, resume"),
         k("F7", "knowledge: scope tree, entries of the selected scope"),
+        k(
+            "enter",
+            "send; shift-enter (or alt-enter, ctrl-j) adds a new line",
+        ),
+        k(
+            "paste",
+            "multi-line text lands in the input, nothing is sent",
+        ),
         k("esc", "back; in an attached agent it detaches"),
         k("up down", "earlier lines you sent; selects in a list"),
         k("pgup pgdn", "scroll the conversation, a stream or a report"),

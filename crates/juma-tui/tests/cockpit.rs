@@ -41,6 +41,7 @@ impl MockAgent {
                 | Effect::Memory(_)
                 | Effect::Project(_)
                 | Effect::Kb(_)
+                | Effect::KbAccept(_)
                 | Effect::KbScopes
                 | Effect::KbEntries(_)
                 | Effect::Mic
@@ -964,6 +965,63 @@ fn kb_attach_and_detach_reach_the_agent_side_and_complete_with_tab() {
 }
 
 #[test]
+fn ctrl_y_asks_the_agent_side_to_accept_the_suggested_scopes() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+
+    ctrl(&mut app, &mut mock, 'y');
+
+    assert_eq!(mock.asked, vec![Effect::KbAccept(String::new())]);
+}
+
+#[test]
+fn accept_as_a_command_hands_the_chosen_scope_to_the_agent_side() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+
+    command(&mut app, &mut mock, "/accept");
+    command(&mut app, &mut mock, "/accept learning.rust");
+    command(&mut app, &mut mock, "/kb accept learning.rust");
+
+    assert_eq!(
+        mock.asked,
+        vec![
+            Effect::KbAccept(String::new()),
+            Effect::KbAccept("learning.rust".into()),
+            Effect::KbAccept("learning.rust".into())
+        ]
+    );
+}
+
+#[test]
+fn accept_is_completed_after_kb_and_listed_in_the_palette() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+
+    type_text(&mut app, &mut mock, "/kb acc");
+    assert_eq!(names(&app), vec!["accept"]);
+
+    let mut app = App::new("3.0.0");
+    app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    for c in "accept".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert!(app.filtered().iter().any(|c| c.value == "accept"));
+}
+
+#[test]
+fn ctrl_y_does_not_answer_yes_to_a_permission_question() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.apply(Event::Outstanding(vec![request("ab12", "medium", true)]));
+
+    ctrl(&mut app, &mut mock, 'y');
+
+    assert!(mock.decided.is_empty());
+    assert!(app.modal().is_some());
+}
+
+#[test]
 fn memory_needs_something_to_look_for_and_skills_lists_what_is_installed() {
     let mut app = App::new("3.0.0");
     let mut mock = MockAgent::default();
@@ -1714,4 +1772,88 @@ fn kb_match_and_open_complete_after_kb() {
     assert!(found.is_some());
     let found = commands::complete("/kb op", &commands::Hints::default(), Surface::Cockpit);
     assert!(found.is_some());
+}
+
+fn press_with(app: &mut App, mock: &mut MockAgent, code: KeyCode, mods: KeyModifiers) {
+    let effects = app.key(KeyEvent::new(code, mods));
+    mock.run(app, effects);
+}
+
+#[test]
+fn a_pasted_multiline_text_becomes_one_draft() {
+    let mut app = App::new("3.0.0");
+    let mock = MockAgent::default();
+    app.paste("a\nb\r\nc");
+    assert_eq!(app.typing, "a\nb\nc");
+    assert!(mock.lines.is_empty() && mock.asked.is_empty());
+}
+
+#[test]
+fn a_pasted_text_with_old_mac_line_breaks_is_split_into_lines() {
+    let mut app = App::new("3.0.0");
+    app.paste("a\rb");
+    assert_eq!(app.typing, "a\nb");
+}
+
+#[test]
+fn shift_enter_inserts_a_newline_and_sends_nothing() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "ab");
+    press_with(&mut app, &mut mock, KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(app.typing, "ab\n");
+    assert!(mock.lines.is_empty());
+}
+
+#[test]
+fn alt_enter_inserts_a_newline() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "ab");
+    press_with(&mut app, &mut mock, KeyCode::Enter, KeyModifiers::ALT);
+    assert_eq!(app.typing, "ab\n");
+}
+
+#[test]
+fn ctrl_j_inserts_a_newline() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    type_text(&mut app, &mut mock, "ab");
+    press_with(
+        &mut app,
+        &mut mock,
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL,
+    );
+    assert_eq!(app.typing, "ab\n");
+}
+
+#[test]
+fn enter_sends_the_whole_multiline_draft_with_its_newlines() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.paste("first\nsecond");
+    press(&mut app, &mut mock, KeyCode::Enter);
+    assert_eq!(mock.lines, vec!["first\nsecond".to_string()]);
+    assert!(app.typing.is_empty());
+}
+
+#[test]
+fn a_multiline_draft_shows_on_several_rows() {
+    let mut app = App::new("3.0.0");
+    app.paste("zebra\nyak\nxerus");
+    let rows = frame(&app, 100, 30);
+    let at = |word: &str| rows.iter().position(|r| r.contains(word));
+    let (one, two, three) = (at("zebra"), at("yak"), at("xerus"));
+    assert!(one.is_some() && two == one.map(|i| i + 1) && three == two.map(|i| i + 1));
+}
+
+#[test]
+fn up_in_a_multiline_draft_moves_the_cursor_to_the_line_above() {
+    let mut app = App::new("3.0.0");
+    let mut mock = MockAgent::default();
+    app.paste("abc\nde");
+    assert_eq!(app.cursor_line_col(), (1, 2));
+    press(&mut app, &mut mock, KeyCode::Up);
+    assert_eq!(app.cursor_line_col(), (0, 2));
 }

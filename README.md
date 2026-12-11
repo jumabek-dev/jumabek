@@ -118,7 +118,7 @@ The interface is a separate setting: `--interface` (`-i`) takes `cli` or `voice`
 
 ## Commands
 
-You do not need this page to find your way around. Type `/` and the commands that fit are listed with what they take and what they do; **Tab** completes the selected one, up and down pick, **Esc** closes the list. After a command name a dim hint shows what is still to come (`/attach` shows `<agent>`). **Tab** also completes the values: agent ids with their role and state, session numbers with their titles, snapshot ids with their dates, waiting request ids, modes, secret names, setting paths. The plain terminal (`--cli`) completes the same way and the cockpit's `ctrl-k` palette lists the same commands.
+You do not need this page to find your way around. Type `/` and the commands that fit are listed with what they take and what they do; **Tab** completes the selected one, up and down pick, **Esc** closes the list. After a command name a dim hint shows what is still to come (`/attach` shows `<agent>`). **Tab** also completes the values: agent ids with their role and state, session numbers with their titles, snapshot ids with their dates, waiting request ids, modes, secret names, setting paths. The plain terminal (`--cli`) completes the same way and the cockpit's `ctrl-k` palette lists the same commands. In the cockpit `enter` sends, `shift+enter` adds a new line (`alt+enter` or `ctrl+j` where the terminal cannot report shift+enter), and pasted multi-line text stays in the input as one draft until you press `enter`.
 
 `/help` lists every command by topic (chat and modes, agents, sessions and memory, settings and secrets, skills and system, interface) and explains the words it uses (role, snapshot, grant, preflight); `/help <command>` explains one in full. A word that is no command is never taken for a task: you are told, with the nearest command. A command used without what it needs prints its usage and where to find the value.
 
@@ -128,7 +128,7 @@ The cockpit and the plain terminal share one list of commands. A few belong to o
 | ----- | -------- |
 | Chat and modes | `/help [command]` `/mode [plan\|auto\|manual\|watch]` `/allow [id]` `/deny [id]` `/answer [id] <words>` `/waiting` `/quit` |
 | Agents | `/agents` `/attach <agent>` `/detach` `/pause <agent>` `/resume <agent>` `/stop <agent>` `/watch` |
-| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` `/kb [list\|show\|new\|exclude\|include\|usage\|scope\|playbook\|state\|remind\|review\|export\|attach\|detach\|tree\|match\|open\|refactor\|undo\|doctor\|...]` |
+| Sessions and memory | `/sessions` `/session [resume\|edit] <id>` `/memory <words>` `/project [init\|add\|search\|stale\|log]` `/kb [list\|show\|new\|exclude\|include\|usage\|scope\|playbook\|state\|remind\|review\|export\|attach\|detach\|tree\|match\|accept\|open\|refactor\|undo\|doctor\|...]` `/accept [scope]` (Ctrl-Y in the cockpit: attach the scopes just suggested; with the embedding model, `/kb search` and the suggestions work by meaning in any language) |
 | Settings and secrets | `/secret <set\|list\|remove> [name]` `/set <path> <value>` `/config` |
 | Skills and system | `/skills` `/doctor` `/backups` `/restore <backup>` `/update [check]` `/mic` |
 | Interface | `/tree` `/activity` `/status` `/kbview [scope]` (cockpit F7: scope tree and entries) `/interface <cli\|voice>` `/cli` `/voice` |
@@ -190,7 +190,7 @@ Every skill is a separate process. It reads one JSON line on stdin and writes on
 
 <br>
 
-- **Memory**: SQLite with full-text search in English and Russian. Facts can be pinned or scoped. Optional vector retrieval sits behind a cargo feature and is not in the released binaries.
+- **Memory**: SQLite with full-text search in English and Russian. Facts can be pinned or scoped. Smart search by meaning is built into every release and works in about 100 languages (the plain-text fallback stems only English and Russian). Its model, `multilingual-e5-small` (about 470 MB), is not bundled: the installers and `jumabek update` ask once, and `jumabek model status|download|remove` manages it. Without it everything keeps working with text search.
 - **Topics**: a conversation is split into sessions by topic, each with a title and a summary. The model can search them, go back to one, or correct a summary. `/sessions` lists them and `/session <id>` opens one.
 - **Compression**: once the transcript fills `[llm] compress_at_percent` of the context budget (70 by default, 0 turns it off), the oldest part is summarised by the cheapest model instead of dropped.
 - **Levels**: `[llm.intelligence]` names a `low`, `medium` and `high` model, and each can have its own endpoint and protocol. A role picks its level. See the next section.

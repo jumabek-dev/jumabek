@@ -398,6 +398,7 @@ pub enum Effect {
     Memory(String),
     Project(String),
     Kb(String),
+    KbAccept(String),
     KbScopes,
     KbEntries(String),
     Mic,
@@ -976,6 +977,7 @@ impl App {
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         if ctrl && k.code == KeyCode::Char('c') {
             return self.ctrl_c();
         }
@@ -1019,12 +1021,15 @@ impl App {
             KeyCode::Char('x') if ctrl && self.view == View::Agents => {
                 return self.steer(Steer::Stop, None);
             }
+            KeyCode::Char('y') if ctrl => return vec![Effect::KbAccept(String::new())],
             KeyCode::Char('r') if ctrl && self.view == View::Sessions => {
                 return self.resume_session(None);
             }
             KeyCode::Char('t') if ctrl && self.view == View::Sessions => {
                 self.edit_summary(None);
             }
+            KeyCode::Enter if shift || alt || ctrl => self.insert_newline(),
+            KeyCode::Char('j') if ctrl => self.insert_newline(),
             KeyCode::Enter if self.typing.trim().is_empty() && self.view == View::Agents => {
                 return self.attach_selected();
             }
@@ -1044,14 +1049,16 @@ impl App {
             {
                 self.move_selection(k.code == KeyCode::Down);
             }
+            KeyCode::Up | KeyCode::Down
+                if self.typing.contains('\n') && self.move_line(k.code == KeyCode::Up) => {}
             KeyCode::Up => self.history_step(true),
             KeyCode::Down => self.history_step(false),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.typing.chars().count()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.typing.chars().count(),
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::Char('e') if ctrl => self.cursor = self.typing.chars().count(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
             KeyCode::Char('u') if ctrl => {
                 self.typing.clear();
                 self.cursor = 0;
@@ -1109,12 +1116,79 @@ impl App {
         if self.waiting() || self.palette.is_some() {
             return;
         }
-        for c in text.chars().filter(|c| !c.is_control()) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        for c in text.chars().filter(|c| *c == '\n' || !c.is_control()) {
             let at = self.byte_at(self.cursor);
             self.typing.insert(at, c);
             self.cursor += 1;
         }
         self.touched();
+    }
+
+    fn insert_newline(&mut self) {
+        let at = self.byte_at(self.cursor);
+        self.typing.insert(at, '\n');
+        self.cursor += 1;
+        self.touched();
+    }
+
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let mut row = 0;
+        let mut col = 0;
+        for c in self.typing.chars().take(self.cursor) {
+            if c == '\n' {
+                row += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        (row, col)
+    }
+
+    fn line_starts(&self) -> Vec<usize> {
+        let mut starts = vec![0];
+        for (i, c) in self.typing.chars().enumerate() {
+            if c == '\n' {
+                starts.push(i + 1);
+            }
+        }
+        starts
+    }
+
+    fn line_start(&self) -> usize {
+        let (row, _) = self.cursor_line_col();
+        self.line_starts()[row]
+    }
+
+    fn line_end(&self) -> usize {
+        let (row, _) = self.cursor_line_col();
+        let starts = self.line_starts();
+        match starts.get(row + 1) {
+            Some(next) => next - 1,
+            None => self.typing.chars().count(),
+        }
+    }
+
+    fn move_line(&mut self, up: bool) -> bool {
+        let (row, col) = self.cursor_line_col();
+        let starts = self.line_starts();
+        let target = if up {
+            match row.checked_sub(1) {
+                Some(t) => t,
+                None => return false,
+            }
+        } else if row + 1 < starts.len() {
+            row + 1
+        } else {
+            return false;
+        };
+        let end = match starts.get(target + 1) {
+            Some(next) => next - 1,
+            None => self.typing.chars().count(),
+        };
+        self.cursor = (starts[target] + col).min(end);
+        true
     }
 
     fn byte_at(&self, chars: usize) -> usize {
@@ -1507,7 +1581,7 @@ impl App {
         let req = self.modal()?.clone();
         match &req.ask {
             Ask::Permission { .. } => match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => {
                     Some(self.resolve(&req.id, Answer::Allow(true)))
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -1732,6 +1806,10 @@ impl App {
             "project" => {
                 self.open_report("project", "reading the project...");
                 return vec![Effect::Project(arg.join(" "))];
+            }
+            "accept" => return vec![Effect::KbAccept(arg.join(" "))],
+            "kb" if arg.first() == Some(&"accept") => {
+                return vec![Effect::KbAccept(arg[1..].join(" "))];
             }
             "kbview" => return self.open_kb(arg.first().copied()),
             "kb" if arg.first() == Some(&"open") => return self.open_kb(arg.get(1).copied()),

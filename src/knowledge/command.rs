@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use super::actions;
 use super::library::{Library, NewEntry};
 use super::model::{BY_USER, DEFAULT_KIND, Entry, STATE_KIND, Scope, today};
+use super::vectors::Semantic;
 use super::{Kb, Settings, export, playbook, schedule, suggest};
 
 type Lines = Result<Vec<String>, String>;
@@ -12,7 +13,7 @@ fn usage() -> Vec<String> {
         "/kb                                  what the knowledge base holds",
         "/kb list [scope]                     entries, or what a scope sees (its own and inherited)",
         "/kb show <entry>                     one entry in full",
-        "/kb search <words>                   look through the entries",
+        "/kb search <words>                   look through the entries (by words, and by meaning when the embedding model is installed)",
         "/kb new <scope[,scope]> [kind=<k>] [source=<url>] <title>[: body]",
         "/kb edit <entry> title|body|kind|source|review <text>   (review: YYYY-MM-DD or none)",
         "/kb exclude <entry> <scope>          hide the entry in that scope and below, nowhere else",
@@ -43,6 +44,7 @@ fn usage() -> Vec<String> {
         "/kb attached                         what this conversation has attached",
         "/kb tree [scope]                     the scopes, or one scope with what it inherits",
         "/kb match <task>                     scopes that fit a task, best first; attaches nothing",
+        "/kb accept [scope]                   attach the scopes just suggested (Ctrl-Y in the cockpit), or one of them",
         "/kb open [scope]                     the scope tree and its entries, a cockpit view (F7)",
         "/kb refactor [apply [id,id]]         suggestions from how entries were used, with a diff; apply them",
         "/kb undo [force]                     restore the files as they were before the last taxonomy change; refused if files changed since, force overrides",
@@ -69,8 +71,17 @@ pub fn execute(settings: &Settings, args: &str) -> Lines {
 }
 
 pub fn execute_logged(settings: &Settings, args: &str) -> (Lines, Vec<String>) {
+    execute_with(settings, args, None)
+}
+
+pub fn execute_with(
+    settings: &Settings,
+    args: &str,
+    semantic: Option<Semantic>,
+) -> (Lines, Vec<String>) {
     match Kb::open(settings) {
         Ok(mut kb) => {
+            kb.with_semantic(semantic);
             let outcome = dispatch(&mut kb, args);
             (outcome, kb.take_journal())
         }
@@ -204,9 +215,9 @@ fn dispatch(kb: &mut Kb, args: &str) -> Lines {
              schedule inside one"
                 .to_string(),
         ),
-        "attach" | "detach" | "attached" => Err(
-            "attaching belongs to a conversation: use /kb attach, /kb detach and /kb attached \
-             inside a session"
+        "attach" | "detach" | "attached" | "accept" => Err(
+            "attaching belongs to a conversation: use /kb attach, /kb detach, /kb attached and \
+             /kb accept inside a session"
                 .to_string(),
         ),
         _ => Ok(usage()),

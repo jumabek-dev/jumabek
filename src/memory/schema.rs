@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 pub const KB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS kb_scopes (
@@ -41,6 +41,14 @@ CREATE TABLE IF NOT EXISTS kb_usage (
 );
 
 CREATE INDEX IF NOT EXISTS idx_kb_usage_entry ON kb_usage(entry_id, scope_id);
+
+CREATE TABLE IF NOT EXISTS kb_vectors (
+    kind   TEXT NOT NULL,
+    id     TEXT NOT NULL,
+    tag    TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (kind, id)
+);
 
 CREATE TABLE IF NOT EXISTS kb_meta (
     key   TEXT PRIMARY KEY,
@@ -123,6 +131,7 @@ CREATE TABLE IF NOT EXISTS facts (
     key        TEXT NOT NULL,
     value      TEXT NOT NULL,
     vector     BLOB,
+    vector_tag TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(owner, scope, scope_ref, subject, key, value)

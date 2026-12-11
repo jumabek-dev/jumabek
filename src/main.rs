@@ -3,6 +3,7 @@ mod configs;
 mod core;
 mod diag;
 mod doctor;
+mod embedding;
 mod error;
 mod interfaces;
 mod knowledge;
@@ -173,21 +174,20 @@ async fn main() -> JumabekResult<()> {
     let mut memory = Memory::open(&config.db_path(), mode.as_interface_mode().as_str()).await?;
 
     if config.memory.retrieval {
-        if one_shot.is_none() {
-            ui.show_status("memory · starting the local embedding model")
-                .await?;
-        }
-
         match memory.start_retrieval().await {
-            Ok(0) => {
+            Ok(None) => {}
+            Ok(Some(0)) => {
                 if one_shot.is_none() {
-                    ui.show_status("memory · retrieval on, every fact already has a vector")
+                    ui.show_status("memory · smart search on, every fact already has a vector")
                         .await?;
                 }
             }
-            Ok(done) => {
-                ui.show_status(&format!("memory · retrieval on, {} fact(s) embedded", done))
-                    .await?;
+            Ok(Some(done)) => {
+                ui.show_status(&format!(
+                    "memory · smart search on, {} fact(s) embedded",
+                    done
+                ))
+                .await?;
             }
             Err(e) => {
                 ui.show_error(&format!("{} Carrying on with every fact loaded.", e))
@@ -1164,6 +1164,19 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             doctor::print(&checks);
         }
 
+        Manage::Model { action } => match action {
+            None | Some(cli_args::ModelAction::Status) => embedding::console::status(),
+            Some(cli_args::ModelAction::Download) => embedding::console::download()
+                .await
+                .map_err(JumabekError::ConfigError)?,
+            Some(cli_args::ModelAction::Remove) => {
+                embedding::console::remove().map_err(JumabekError::ConfigError)?
+            }
+            Some(cli_args::ModelAction::Offer) => embedding::console::offer()
+                .await
+                .map_err(JumabekError::ConfigError)?,
+        },
+
         Manage::Update {
             check,
             yes,
@@ -1462,6 +1475,12 @@ fn parse_command(input: &str) -> Command {
                 .map(|(_, args)| args.trim().to_string())
                 .unwrap_or_default(),
         ),
+        "accept" => Command::Kb(format!(
+            "accept {}",
+            rest.split_once(char::is_whitespace)
+                .map(|(_, scope)| scope.trim())
+                .unwrap_or_default()
+        )),
         "mic" => Command::Mic,
         "update" => match argument {
             "" => Command::Update { check: false },

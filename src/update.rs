@@ -551,7 +551,7 @@ pub async fn install_now(found: &Available) -> Result<Vec<String>, String> {
     Ok(said)
 }
 
-fn asked_yes(answer: &str) -> bool {
+pub(crate) fn asked_yes(answer: &str) -> bool {
     matches!(
         answer.trim().to_lowercase().as_str(),
         "y" | "yes" | "д" | "да"
@@ -610,12 +610,30 @@ pub async fn console(check_only: bool, yes: bool, back: bool) -> Result<(), Stri
         println!("  {line}");
     }
     println!();
+    let _ = std::process::Command::new(&exe)
+        .args(["model", "offer"])
+        .stdin(if asks_about_model(yes) {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        })
+        .status();
     Ok(())
+}
+
+fn asks_about_model(yes: bool) -> bool {
+    !yes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_run_with_yes_never_stops_to_ask_about_the_model() {
+        assert!(!asks_about_model(true));
+        assert!(asks_about_model(false));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

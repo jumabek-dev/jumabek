@@ -86,6 +86,10 @@ pub enum Manage {
         seconds: u64,
     },
     Doctor,
+    Model {
+        #[command(subcommand)]
+        action: Option<ModelAction>,
+    },
     Where,
     Kb {
         #[arg(
@@ -110,6 +114,14 @@ pub enum SecretAction {
     Set { target: String },
     List,
     Remove { target: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ModelAction {
+    Status,
+    Download,
+    Remove,
+    Offer,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]

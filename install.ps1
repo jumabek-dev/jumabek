@@ -124,6 +124,13 @@ if ([Environment]::UserInteractive -and -not $env:JUMABEK_API_KEY) {
 }
 
 Write-Host ""
+if ([Environment]::UserInteractive) {
+    & (Join-Path $BinDir "jumabek.exe") model offer
+} else {
+    Say "Smart search needs a model (about 470 MB), not downloaded now:  jumabek model download"
+}
+
+Write-Host ""
 Step "checking the setup"
 & (Join-Path $BinDir "jumabek.exe") doctor
 

@@ -11,13 +11,19 @@ pub mod refactor;
 pub mod schedule;
 pub mod store;
 pub mod suggest;
+pub mod vectors;
 pub mod view;
 
 #[cfg(test)]
 mod playbook_tests;
 #[cfg(test)]
+mod real_model_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_tests;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::configs::{self, Config};
@@ -26,6 +32,7 @@ use index::Index;
 use library::Library;
 use model::Entry;
 use store::Store;
+use vectors::Semantic;
 
 pub const SEARCH_LIMIT: usize = 20;
 pub const OUTCOMES: [&str; 3] = ["helped", "did-not-fit", "user-rejected"];
@@ -69,6 +76,7 @@ pub struct Kb {
     library: Library,
     problems: Vec<String>,
     journal: Vec<String>,
+    semantic: Option<Semantic>,
 }
 
 impl Kb {
@@ -83,6 +91,7 @@ impl Kb {
             library: Library::default(),
             problems: Vec::new(),
             journal: Vec::new(),
+            semantic: None,
         };
         kb.refresh()?;
         Ok(kb)
@@ -191,8 +200,44 @@ impl Kb {
         self.index.usage(entry)
     }
 
+    pub fn with_semantic(&mut self, semantic: Option<Semantic>) {
+        self.semantic = semantic;
+    }
+
+    pub fn pending_vectors(&self, model_tag: &str) -> Result<Vec<vectors::Job>, String> {
+        vectors::pending(&self.index, &self.library, model_tag)
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<String>, String> {
-        self.index.search(query, SEARCH_LIMIT)
+        self.search_within(query, None)
+    }
+
+    pub fn search_within(
+        &self,
+        query: &str,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<String>, String> {
+        let permitted = |id: &String| allowed.is_none_or(|set| set.contains(id));
+        let lexical: Vec<String> = self
+            .index
+            .search(query, SEARCH_LIMIT)?
+            .into_iter()
+            .filter(permitted)
+            .collect();
+        let Some(semantic) = self.semantic.as_ref().filter(|s| s.query == query) else {
+            return Ok(lexical);
+        };
+
+        let tags = vectors::entry_tags(&self.library, &semantic.model_tag);
+        let rows = self
+            .index
+            .read_vectors(vectors::ENTRY, &tags)?
+            .into_iter()
+            .filter(|(id, _)| permitted(id))
+            .collect();
+        let mut meaning = vectors::rank(rows, &semantic.vector, vectors::ENTRY_MIN_SIMILARITY);
+        meaning.truncate(SEARCH_LIMIT);
+        Ok(vectors::fuse(&lexical, &meaning, SEARCH_LIMIT))
     }
 
     pub fn trashed(&self) -> Vec<Entry> {

@@ -219,32 +219,42 @@ pub fn visible_to(conn: &Connection, owner: &str) -> JumabekResult<Vec<Fact>> {
     Ok(rows)
 }
 
-pub fn awaiting_vectors(conn: &Connection, limit: usize) -> JumabekResult<Vec<(i64, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, subject, key, value FROM facts WHERE vector IS NULL ORDER BY id LIMIT ?1",
-    )?;
-
-    let rows = stmt
-        .query_map(params![limit as i64], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                format!(
-                    "{} {} {}",
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?
-                ),
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+fn embedded_text(subject: &str, key: &str, value: &str) -> String {
+    format!("{subject} {key} {value}")
 }
 
-pub fn set_vector(conn: &Connection, id: i64, blob: &[u8]) -> JumabekResult<()> {
+pub fn awaiting_vectors(
+    conn: &Connection,
+    model_tag: &str,
+    limit: usize,
+) -> JumabekResult<Vec<(i64, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT id, subject, key, value, vector_tag FROM facts ORDER BY id")?;
+
+    let mut waiting = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = embedded_text(
+            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(2)?,
+            &row.get::<_, String>(3)?,
+        );
+        let stored: Option<String> = row.get(4)?;
+        if stored.as_deref() != Some(crate::embedding::text_tag(model_tag, &text).as_str()) {
+            waiting.push((row.get::<_, i64>(0)?, text));
+            if waiting.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    Ok(waiting)
+}
+
+pub fn set_vector(conn: &Connection, id: i64, blob: &[u8], tag: &str) -> JumabekResult<()> {
     conn.execute(
-        "UPDATE facts SET vector = ?1 WHERE id = ?2",
-        params![blob, id],
+        "UPDATE facts SET vector = ?1, vector_tag = ?2 WHERE id = ?3",
+        params![blob, tag, id],
     )?;
     Ok(())
 }
@@ -252,9 +262,10 @@ pub fn set_vector(conn: &Connection, id: i64, blob: &[u8]) -> JumabekResult<()> 
 pub fn with_vectors(
     conn: &Connection,
     owner: &str,
+    model_tag: &str,
 ) -> JumabekResult<Vec<crate::memory::retrieval::Candidate>> {
     let mut stmt = conn.prepare(
-        "SELECT owner, scope, scope_ref, pinned, subject, key, value, vector
+        "SELECT owner, scope, scope_ref, pinned, subject, key, value, vector, vector_tag
            FROM facts f
           WHERE (f.owner = ?1 OR f.owner = ?2)
             AND NOT (
@@ -274,17 +285,26 @@ pub fn with_vectors(
     let rows = stmt
         .query_map(params![owner, SHARED], |row| {
             let blob: Option<Vec<u8>> = row.get(7)?;
+            let stored: Option<String> = row.get(8)?;
+            let fact = Fact {
+                owner: row.get(0)?,
+                scope: Scope::parse(&row.get::<_, String>(1)?).unwrap_or(Scope::Global),
+                scope_ref: row.get(2)?,
+                pinned: row.get::<_, i64>(3)? != 0,
+                subject: row.get(4)?,
+                key: row.get(5)?,
+                value: row.get(6)?,
+            };
+            let expected = crate::embedding::text_tag(
+                model_tag,
+                &embedded_text(&fact.subject, &fact.key, &fact.value),
+            );
+            let current = stored.as_deref() == Some(expected.as_str());
             Ok(crate::memory::retrieval::Candidate {
-                fact: Fact {
-                    owner: row.get(0)?,
-                    scope: Scope::parse(&row.get::<_, String>(1)?).unwrap_or(Scope::Global),
-                    scope_ref: row.get(2)?,
-                    pinned: row.get::<_, i64>(3)? != 0,
-                    subject: row.get(4)?,
-                    key: row.get(5)?,
-                    value: row.get(6)?,
-                },
-                vector: blob.map(|b| crate::memory::retrieval::from_blob(&b)),
+                vector: blob
+                    .filter(|_| current)
+                    .map(|b| crate::embedding::from_blob(&b)),
+                fact,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

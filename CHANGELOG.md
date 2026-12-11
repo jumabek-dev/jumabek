@@ -4,6 +4,31 @@
 
 ### Added
 
+- Smart search without a special build: an embedding engine written in pure Rust (candle) now ships in
+  every release and replaces the optional ONNX `retrieval` feature, which is gone. It uses
+  `multilingual-e5-small`, so meaning-based search works in about 100 languages (the plain-text
+  fallback still stems only Russian and English). The model (about 470 MB) is not bundled and is
+  never fetched silently: `jumabek model status|download|remove` manages it, the installers and
+  `jumabek update` ask once (a "no" is remembered until the pinned model changes), and
+  `jumabek doctor` reports it. It is downloaded from a pinned Hugging Face revision and every file is
+  checked by sha256. Remembered facts are now re-embedded when their text or the model changes
+  (schema 17). `[memory] retrieval` now defaults to on and does nothing until the model is installed.
+- Knowledge base: the similarity thresholds of smart search and scope suggestions were measured
+  against the real `multilingual-e5-small` on a multilingual fixture and tightened (entries 0.83,
+  scopes 0.82, best-hit band 0.03, median margin 0.04), so unrelated queries and tasks come back
+  empty instead of with junk. A scope literally named in the task now comes first and is never
+  pushed out by semantic hits, provided it is also reasonably close in meaning (0.76), so a task
+  that merely contains a common word equal to a scope name no longer suggests it. With fewer than
+  four scopes (no median to compare with) a scope needs 0.86 to be suggested.
+- Cockpit input is multi-line: `shift+enter` adds a new line (`alt+enter` and `ctrl+j` work where
+  the terminal cannot report shift+enter) and `enter` sends the whole text. Pasting multi-line text
+  now lands in the input as one draft instead of sending each line as a message, including on
+  Windows terminals that deliver a paste as a burst of keystrokes.
+- Knowledge base: the agent may change the body of your own `state` entry (for example to advance
+  `reviewed: N` in spaced repetition), like a playbook edit: `auto` applies it and shows the diff,
+  `manual` asks with the diff, `plan`, `watch` and background `manual` runs refuse, and `/kb undo`
+  restores the file exactly. Its title, scopes and kind, deleting it, and every other entry you
+  wrote stay off limits.
 - Knowledge base: if sealing a snapshot fails after a taxonomy change was written, the change is
   reported with a warning instead of as failed, and `/kb undo` of it needs `force`.
 - Project notes, kept in the repo like a `.claude/` folder: `.jumabek/project.md` (yours) and
@@ -86,7 +111,22 @@
   names, descriptions and entry titles, best three); nothing is attached, asked or sent to the
   model until you `/kb attach` one, it stays quiet in `watch` mode and in background runs, and
   `suggest = false` under `[knowledge]` turns it off. `/kb match <task>` shows the ranking on
-  demand. No model call and no semantic search are involved.
+  demand. No LLM call is involved; with the embedding model installed the match works by meaning
+  (see below).
+- Knowledge base, by meaning: with the embedding model installed, `KnowledgeSearch` and `/kb search`
+  combine the word search with a meaning search (reciprocal rank fusion, with a similarity floor so
+  unrelated entries are not returned), so an entry is found without sharing a word with the query, in
+  any language the model knows: a Russian question finds an English, Japanese, Arabic or Kazakh
+  entry. Entry and scope vectors are stored in the index keyed by model and text, are never
+  recomputed for unchanged entries (also across reindexes) and are made in the background; an entry
+  without a vector yet is still found by words. Hits must clear a similarity floor and sit close to
+  the best hit; a scope you name in the task is always offered too. The cockpit keeps drawing and
+  taking keys while the model loads or answers. Scope suggestions use the same vectors (falling back
+  to the word match while they are not ready, and without a model everything works as before).
+- Knowledge base: accept a suggestion in one action: `Ctrl-Y` in the cockpit, `/accept` or
+  `/kb accept` anywhere (`/accept <scope>` for one of them) attaches exactly the scopes JumaBek
+  suggested for your last task; with nothing suggested it says so. The status line now says how.
+  `Ctrl-Y` no longer answers yes to a permission question by accident.
 
 ### Fixed
 

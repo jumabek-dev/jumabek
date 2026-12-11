@@ -52,34 +52,51 @@ impl Check {
     }
 }
 
-fn check_retrieval(config: &crate::configs::Config) -> Check {
-    let compiled = crate::memory::retrieval::Embedder::COMPILED_IN;
+fn check_model() -> Check {
+    use crate::embedding::model::{self, ModelSpec, Status};
 
-    match (config.memory.retrieval, compiled) {
-        (false, _) => Check::new(
+    let spec = ModelSpec::e5_small();
+    let Some(root) = model::models_root() else {
+        return Check::new(
+            Level::Warn,
+            "smart search",
+            "cannot resolve the home directory",
+        );
+    };
+    let current = model::status(&model::model_dir(&root, &spec), &spec);
+
+    match current {
+        Status::Installed => Check::new(
+            Level::Ok,
+            "smart search",
+            format!("model {} installed; it runs locally", spec.tag()),
+        ),
+        other => Check::new(
+            Level::Warn,
+            "smart search",
+            format!("{}; search uses plain text only", other.describe(&spec)),
+        )
+        .with_hint(format!(
+            "`jumabek model download` installs it ({})",
+            model::APPROX_SIZE
+        )),
+    }
+}
+
+fn check_retrieval(config: &crate::configs::Config) -> Check {
+    if config.memory.retrieval {
+        Check::new(
+            Level::Ok,
+            "memory",
+            "facts are picked by meaning when the smart search model is installed",
+        )
+    } else {
+        Check::new(
             Level::Ok,
             "memory",
             "every fact is loaded every turn, nothing is ranked",
         )
-        .with_hint(if compiled {
-            "set [memory] retrieval = true to pick facts by meaning instead"
-        } else {
-            "this build carries no embedding model; rebuild with --features retrieval to \
-             pick facts by meaning instead"
-        }),
-
-        (true, true) => Check::new(
-            Level::Ok,
-            "memory",
-            "facts are picked by meaning; the model runs locally",
-        ),
-
-        (true, false) => Check::new(
-            Level::Fail,
-            "memory",
-            "[memory] retrieval is on but this build carries no embedding model",
-        )
-        .with_hint("rebuild with --features retrieval, or set retrieval = false"),
+        .with_hint("set [memory] retrieval = true to pick facts by meaning instead")
     }
 }
 
@@ -177,6 +194,7 @@ pub async fn run() -> JumabekResult<Vec<Check>> {
         checks.push(check_intelligence(config));
         checks.push(check_retrieval(config));
     }
+    checks.push(check_model());
     for language in Language::ALL {
         checks.push(check_language(language).await);
     }

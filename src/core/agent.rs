@@ -315,6 +315,8 @@ pub struct Agent {
     memberships: RwLock<std::collections::HashMap<String, String>>,
     project: RwLock<Option<String>>,
     knowledge: RwLock<Option<crate::knowledge::Settings>>,
+    kb_embedder: RwLock<Option<Arc<dyn crate::embedding::Embedder>>>,
+    suggested: RwLock<Vec<String>>,
     waiting: crate::core::asking::Waiting,
     applied: RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>,
 }
@@ -342,6 +344,7 @@ impl Agent {
         let questions = crate::core::questions::Questions::open(&config.db_path())?;
         let events = EventLog::open(&config.db_path())?;
         let work_mode = config.agent.mode;
+        let kb_embedder = memory.embedder();
         let applied: std::collections::HashMap<_, _> = registry
             .all()
             .map(|skill| {
@@ -376,6 +379,8 @@ impl Agent {
             memberships: RwLock::new(std::collections::HashMap::new()),
             project: RwLock::new(None),
             knowledge: RwLock::new(None),
+            kb_embedder: RwLock::new(kb_embedder),
+            suggested: RwLock::new(Vec::new()),
             waiting: crate::core::asking::Waiting::new(),
             applied: RwLock::new(applied),
         });
@@ -714,6 +719,10 @@ impl Agent {
             &format!("started · {}", task.message.trim()),
         )
         .await;
+
+        if kind == AgentKind::Main && task.grant.is_none() {
+            self.kb_warm().await;
+        }
 
         if kind == AgentKind::Main
             && let Some(offer) = self.scope_suggestion(&task).await

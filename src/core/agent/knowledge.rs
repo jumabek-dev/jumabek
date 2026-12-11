@@ -1,6 +1,8 @@
 use super::*;
 use crate::core::asking::Ask;
 use crate::knowledge::actions::{self, Draft, Patch, ScopeOp};
+use crate::knowledge::library::Library;
+use crate::knowledge::vectors::{self, Semantic};
 use crate::knowledge::{Kb, Settings};
 use crate::knowledge::{playbook, schedule, suggest, view};
 
@@ -55,7 +57,13 @@ fn describe(action: &ActionType) -> (String, String, &'static str) {
             id, title, body, ..
         } => (
             "change a knowledge entry".to_string(),
-            format!("{} {}: {}", id.trim(), title.trim(), first_line(body)),
+            format!(
+                "{} {}: {}. If this is your own state entry, a snapshot is taken first and \
+                 /kb undo takes it back.",
+                id.trim(),
+                title.trim(),
+                first_line(body)
+            ),
             "low",
         ),
         ActionType::KnowledgeDelete { id } => (
@@ -182,6 +190,8 @@ fn run(kb: &mut Kb, action: &ActionType, may_exclude: bool) -> Result<String, St
 }
 
 const PREVIEW_CHARS: usize = 3000;
+const SEARCH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+const SUGGEST_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl Agent {
     async fn knowledge_settings(&self) -> Result<Settings, String> {
@@ -230,6 +240,35 @@ impl Agent {
                 .and_then(|kb| actions::playbook_plan(&kb, &actions::PlaybookEdit { scope, body }));
             match planned {
                 Ok((_, diff)) => shown = diff,
+                Err(why) => return Ok(format!("[KNOWLEDGE REFUSED] {}", why)),
+            }
+        }
+
+        if let ActionType::KnowledgeUpdate {
+            id,
+            title,
+            kind,
+            body,
+            scopes,
+            sources,
+        } = action
+        {
+            let planned = Kb::open(settings).and_then(|kb| {
+                actions::state_plan(
+                    &kb,
+                    &Patch {
+                        id,
+                        title,
+                        kind,
+                        body,
+                        scopes,
+                        sources,
+                    },
+                )
+            });
+            match planned {
+                Ok(Some(diff)) => shown = diff,
+                Ok(None) => {}
                 Err(why) => return Ok(format!("[KNOWLEDGE REFUSED] {}", why)),
             }
         }
@@ -317,6 +356,10 @@ impl Agent {
             Err(why) => return Ok(format!("[KNOWLEDGE REFUSED] {}", why)),
         };
 
+        if let ActionType::KnowledgeSearch { query, .. } = action {
+            kb.with_semantic(self.query_meaning(query, SEARCH_PATIENCE).await);
+        }
+
         let unreviewed = !confirmed
             && matches!(
                 action,
@@ -325,7 +368,7 @@ impl Agent {
 
         let outcome = run(&mut kb, action, may_exclude);
         if outcome.is_ok() && !confirmed && !shown.is_empty() {
-            ui.show_status(&format!("playbook changed: {}", action.label()))
+            ui.show_status(&format!("changed: {}", action.label()))
                 .await?;
             for line in &shown {
                 ui.show_status(line).await?;
@@ -339,6 +382,8 @@ impl Agent {
             )
             .await;
         }
+        drop(kb);
+        self.kb_warm().await;
 
         Ok(match outcome {
             Ok(text) if unreviewed => format!(
@@ -363,7 +408,71 @@ impl Agent {
         table_of_contents(&settings, &attached)
     }
 
+    async fn query_meaning(&self, text: &str, patience: std::time::Duration) -> Option<Semantic> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let embedder = self.kb_embedder.read().await.clone()?;
+        tokio::time::timeout(patience, vectors::query_of(&embedder, text))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn kb_catch_up(&self) -> Result<usize, String> {
+        let Some(embedder) = self.kb_embedder.read().await.clone() else {
+            return Ok(0);
+        };
+        let settings = self.knowledge_settings().await?;
+        vectors::catch_up(settings, embedder).await
+    }
+
+    pub(super) async fn kb_warm(&self) {
+        let Some(embedder) = self.kb_embedder.read().await.clone() else {
+            return;
+        };
+        let Ok(settings) = self.knowledge_settings().await else {
+            return;
+        };
+        if !settings.root.exists() {
+            return;
+        }
+        let Some(claim) = vectors::claim(&settings.db) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _claim = claim;
+            let _ = vectors::catch_up(settings, embedder).await;
+        });
+    }
+
+    async fn suggested_scopes(
+        &self,
+        settings: &Settings,
+        library: &Library,
+        task: &str,
+        attached: &[String],
+    ) -> Vec<suggest::Suggestion> {
+        if let Some(embedder) = self.kb_embedder.read().await.clone()
+            && let Some(rows) = vectors::ready_scopes(&settings.db, library, &embedder.model_tag())
+            && let Some(semantic) = self.query_meaning(task, SUGGEST_PATIENCE).await
+        {
+            return vectors::rank_scopes(
+                library,
+                rows,
+                &semantic.vector,
+                task,
+                attached,
+                suggest::SUGGEST_LIMIT,
+            );
+        }
+        suggest::suggest(library, task, attached, suggest::SUGGEST_LIMIT)
+    }
+
     pub(super) async fn scope_suggestion(&self, task: &TaskObject) -> Option<String> {
+        self.suggested.write().await.clear();
         if self.work_mode().await.never_prompts()
             || task.grant.is_some()
             || !self.user_is_behind(task).await
@@ -379,12 +488,12 @@ impl Agent {
         }
         let attached = self.memory.kb_attached().await.ok()?;
         let loaded = crate::knowledge::store::Store::new(settings.root.clone()).load();
-        suggest::note(&suggest::suggest(
-            &loaded.library,
-            &task.message,
-            &attached,
-            suggest::SUGGEST_LIMIT,
-        ))
+        let found = self
+            .suggested_scopes(&settings, &loaded.library, &task.message, &attached)
+            .await;
+        *self.suggested.write().await = found.iter().map(|hit| hit.scope.clone()).collect();
+        let cockpit = matches!(*self.mode.read().await, InterfaceMode::Tui);
+        suggest::note(&found, cockpit)
     }
 
     pub async fn kb_scope_lines(&self) -> Result<Vec<view::ScopeLine>, String> {
@@ -403,7 +512,58 @@ impl Agent {
     async fn kb_match(&self, settings: &Settings, task: &str) -> Result<Vec<String>, String> {
         let attached = self.memory.kb_attached().await.map_err(|e| e.to_string())?;
         let kb = Kb::open(settings)?;
-        crate::knowledge::command::matching(&kb, task, &attached)
+        if task.trim().is_empty() {
+            return crate::knowledge::command::matching(&kb, task, &attached);
+        }
+        let found = self
+            .suggested_scopes(settings, kb.library(), task, &attached)
+            .await;
+        Ok(suggest::lines(&found))
+    }
+
+    async fn kb_accept(&self, settings: &Settings, reference: &str) -> Result<Vec<String>, String> {
+        let pending = self.suggested.read().await.clone();
+        if pending.is_empty() {
+            return Err(
+                "nothing is suggested right now: JumaBek offers scopes when a task fits one, \
+                 /kb match <task> asks, and /kb attach <scope> attaches one yourself"
+                    .to_string(),
+            );
+        }
+        let kb = Kb::open(settings)?;
+        let library = kb.library();
+        let live: Vec<String> = pending
+            .iter()
+            .filter_map(|id| actions::live_scope(library, id))
+            .collect();
+        let chosen: Vec<String> = if reference.is_empty() {
+            live
+        } else {
+            let id = library.graph.resolve(reference)?;
+            if !live.contains(&id) {
+                let paths: Vec<String> = live.iter().map(|id| library.graph.path(id)).collect();
+                return Err(format!(
+                    "{} was not suggested; the suggestion is {}",
+                    reference,
+                    paths.join(", ")
+                ));
+            }
+            vec![id]
+        };
+        if chosen.is_empty() {
+            self.suggested.write().await.clear();
+            return Err("the suggested scopes no longer exist".to_string());
+        }
+
+        let mut lines = Vec::new();
+        for id in &chosen {
+            lines.extend(self.kb_attach(settings, id).await?);
+        }
+        self.suggested
+            .write()
+            .await
+            .retain(|id| !chosen.contains(id) && actions::live_scope(library, id).is_some());
+        Ok(lines)
     }
 
     pub async fn kb_command(&self, args: &str) -> Vec<String> {
@@ -422,13 +582,18 @@ impl Agent {
             "detach" => self.kb_detach(&settings, rest).await,
             "attached" => self.kb_attached(&settings).await,
             "match" => self.kb_match(&settings, rest).await,
+            "accept" => self.kb_accept(&settings, rest).await,
             "remind" => self.kb_remind(&settings, rest).await,
             "review" if rest == "schedule" => self.kb_review_schedule().await,
             _ => {
                 let args = args.to_string();
+                let semantic = match word {
+                    "search" => self.query_meaning(rest, SEARCH_PATIENCE).await,
+                    _ => None,
+                };
                 let (lines, done) = tokio::task::spawn_blocking(move || {
                     let (outcome, done) =
-                        crate::knowledge::command::execute_logged(&settings, &args);
+                        crate::knowledge::command::execute_with(&settings, &args, semantic);
                     (crate::knowledge::command::lines_of(outcome), done)
                 })
                 .await
@@ -446,6 +611,7 @@ impl Agent {
                     )
                     .await;
                 }
+                self.kb_warm().await;
                 return lines;
             }
         };

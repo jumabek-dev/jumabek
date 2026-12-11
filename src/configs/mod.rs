@@ -102,7 +102,7 @@ fn default_ceiling() -> crate::core::task::Grant {
 pub struct MemorySection {
     #[serde(default = "default_db_path")]
     pub db_path: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub retrieval: bool,
 }
 

@@ -99,13 +99,29 @@ pub fn lines(found: &[Suggestion]) -> Vec<String> {
     lines
 }
 
-pub fn note(found: &[Suggestion]) -> Option<String> {
-    if found.is_empty() {
-        return None;
-    }
+pub fn note(found: &[Suggestion], cockpit: bool) -> Option<String> {
+    let first = found.first()?;
     let paths: Vec<&str> = found.iter().map(|hit| hit.path.as_str()).collect();
+    let (label, which) = if found.len() == 1 {
+        ("scope", "it")
+    } else {
+        ("scopes", "all of them")
+    };
+    let how = if cockpit {
+        format!(
+            "press Ctrl-Y or type /kb accept to attach {}; /kb attach {} for one",
+            which, first.path
+        )
+    } else {
+        format!(
+            "type /kb accept to attach {}; /kb attach {} for one",
+            which, first.path
+        )
+    };
     Some(format!(
-        "scopes that may fit this: {} (/kb attach <scope> to use one)",
-        paths.join(", ")
+        "{} that may fit this: {} ({})",
+        label,
+        paths.join(", "),
+        how
     ))
 }

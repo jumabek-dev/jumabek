@@ -5,11 +5,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as Raw,
+    Event as Raw, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use std::io;
 use std::sync::Arc;
@@ -36,6 +38,15 @@ pub fn enter() -> io::Result<Term> {
         if mouse_wanted() {
             execute!(out, EnableMouseCapture)?;
         }
+        if supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            ENHANCED.store(true, Ordering::SeqCst);
+        }
         Terminal::new(CrosstermBackend::new(out))
     })();
     if started.is_err() {
@@ -44,15 +55,35 @@ pub fn enter() -> io::Result<Term> {
     started
 }
 
+static ENHANCED: AtomicBool = AtomicBool::new(false);
+
 pub fn restore() {
     let _ = disable_raw_mode();
     let mut out = io::stdout();
+    if ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         out,
         DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
+}
+
+pub fn burst_newline(ev: Raw, more_pending: bool) -> Raw {
+    match ev {
+        Raw::Key(mut k)
+            if more_pending
+                && k.code == KeyCode::Enter
+                && k.kind != KeyEventKind::Release
+                && k.modifiers.is_empty() =>
+        {
+            k.modifiers = KeyModifiers::SHIFT;
+            Raw::Key(k)
+        }
+        other => other,
+    }
 }
 
 pub type PanicSink = Arc<dyn Fn(String) + Send + Sync>;
@@ -118,7 +149,8 @@ pub fn spawn_reader(
             match event::poll(Duration::from_millis(50)) {
                 Ok(true) => match event::read() {
                     Ok(ev) => {
-                        if !send(ev) {
+                        let more = event::poll(Duration::ZERO).unwrap_or(false);
+                        if !send(burst_newline(ev, more)) {
                             return;
                         }
                     }
@@ -164,7 +196,9 @@ pub fn run_demo(version: &str, th: Theme) -> io::Result<()> {
             draw(&mut term, &mut app, &th)?;
             let wait = TICK.saturating_sub(last.elapsed());
             if event::poll(wait)? {
-                handle(&mut app, event::read()?);
+                let ev = event::read()?;
+                let more = event::poll(Duration::ZERO).unwrap_or(false);
+                handle(&mut app, burst_newline(ev, more));
             }
             if last.elapsed() >= TICK {
                 last = Instant::now();
@@ -210,6 +244,35 @@ mod tests {
             "a sub-agent's panic ended the screen"
         );
         assert_eq!(heard.lock().unwrap().as_slice(), ["boom".to_string()]);
+    }
+
+    fn enter(modifiers: KeyModifiers) -> Raw {
+        Raw::Key(event::KeyEvent::new(KeyCode::Enter, modifiers))
+    }
+
+    fn modifiers_of(ev: Raw) -> KeyModifiers {
+        match ev {
+            Raw::Key(k) => k.modifiers,
+            _ => KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn an_enter_with_more_input_waiting_becomes_a_newline() {
+        let ev = burst_newline(enter(KeyModifiers::NONE), true);
+        assert_eq!(modifiers_of(ev), KeyModifiers::SHIFT);
+    }
+
+    #[test]
+    fn an_enter_with_nothing_waiting_stays_a_submit() {
+        let ev = burst_newline(enter(KeyModifiers::NONE), false);
+        assert_eq!(modifiers_of(ev), KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn a_letter_with_more_input_waiting_is_left_alone() {
+        let ev = Raw::Key(event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(modifiers_of(burst_newline(ev, true)), KeyModifiers::NONE);
     }
 
     #[test]

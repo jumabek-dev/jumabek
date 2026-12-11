@@ -1,41 +1,7 @@
-use crate::error::{JumabekError, JumabekResult};
+use crate::embedding::cosine;
 use crate::memory::facts::Fact;
 
 pub const KEPT: usize = 40;
-
-pub fn to_blob(vector: &[f32]) -> Vec<u8> {
-    vector.iter().flat_map(|n| n.to_le_bytes()).collect()
-}
-
-pub fn from_blob(blob: &[u8]) -> Vec<f32> {
-    blob.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|four| f32::from_le_bytes(*four))
-        .collect()
-}
-
-pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-
-    let mut dot = 0.0;
-    let mut left = 0.0;
-    let mut right = 0.0;
-
-    for (x, y) in a.iter().zip(b) {
-        dot += x * y;
-        left += x * x;
-        right += y * y;
-    }
-
-    if left == 0.0 || right == 0.0 {
-        return 0.0;
-    }
-
-    dot / (left.sqrt() * right.sqrt())
-}
 
 pub struct Candidate {
     pub fact: Fact,
@@ -92,69 +58,6 @@ pub fn choose(
     pinned
 }
 
-#[cfg(feature = "retrieval")]
-pub struct Embedder {
-    model: std::sync::Mutex<fastembed::TextEmbedding>,
-}
-
-#[cfg(feature = "retrieval")]
-impl Embedder {
-    pub const COMPILED_IN: bool = true;
-
-    pub fn open() -> JumabekResult<Embedder> {
-        let options = fastembed::InitOptions::new(fastembed::EmbeddingModel::MultilingualE5Small)
-            .with_show_download_progress(true);
-
-        let model = fastembed::TextEmbedding::try_new(options).map_err(|e| {
-            JumabekError::ConfigError(format!(
-                "cannot start the local embedding model: {}. Set [memory] retrieval = false \
-                 to carry on loading every fact instead.",
-                e
-            ))
-        })?;
-
-        Ok(Embedder {
-            model: std::sync::Mutex::new(model),
-        })
-    }
-
-    pub fn embed(&self, texts: Vec<String>) -> JumabekResult<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut model = self
-            .model
-            .lock()
-            .map_err(|_| JumabekError::InternalError("the embedding model died".to_string()))?;
-
-        model
-            .embed(texts, None)
-            .map_err(|e| JumabekError::InternalError(format!("could not embed: {}", e)))
-    }
-}
-
-#[cfg(not(feature = "retrieval"))]
-pub struct Embedder;
-
-#[cfg(not(feature = "retrieval"))]
-impl Embedder {
-    pub const COMPILED_IN: bool = false;
-
-    pub fn open() -> JumabekResult<Embedder> {
-        Err(JumabekError::ConfigError(
-            "[memory] retrieval is on, but this build was made without the 'retrieval' feature, \
-             so there is no embedding model in it. Rebuild with --features retrieval, or set \
-             retrieval = false to carry on loading every fact."
-                .to_string(),
-        ))
-    }
-
-    pub fn embed(&self, _texts: Vec<String>) -> JumabekResult<Vec<Vec<f32>>> {
-        Ok(Vec::new())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,33 +75,6 @@ mod tests {
             fact: Fact::new(subject, "key", "value").about(scope, scope_ref),
             vector: Some(vector),
         }
-    }
-
-    #[test]
-    fn a_vector_survives_the_trip_through_the_database() {
-        let original = vec![0.5, -0.25, 1.0, 0.0];
-        assert_eq!(from_blob(&to_blob(&original)), original);
-    }
-
-    #[test]
-    fn a_blob_that_is_not_a_whole_number_of_floats_is_read_as_far_as_it_goes() {
-        let mut blob = to_blob(&[1.0, 2.0]);
-        blob.push(9);
-        assert_eq!(from_blob(&blob), vec![1.0, 2.0]);
-    }
-
-    #[test]
-    fn the_same_direction_scores_higher_than_a_different_one() {
-        let query = vec![1.0, 0.0];
-        assert!(cosine(&query, &[1.0, 0.0]) > cosine(&query, &[0.0, 1.0]));
-        assert!((cosine(&query, &[2.0, 0.0]) - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn comparing_against_nothing_scores_nothing_rather_than_dividing_by_zero() {
-        assert_eq!(cosine(&[], &[]), 0.0);
-        assert_eq!(cosine(&[1.0, 0.0], &[0.0, 0.0]), 0.0);
-        assert_eq!(cosine(&[1.0], &[1.0, 0.0]), 0.0);
     }
 
     #[test]

@@ -167,7 +167,9 @@ pub const COMMANDS: &[Command] = &[
         "[command]",
         "what every command does",
         "Lists every command by topic. `/help <command>` explains one in full, for example \
-         `/help attach`. Tab completes command names after the slash.",
+         `/help attach`. Tab completes command names after the slash. Enter sends; Shift+Enter \
+         (or Alt+Enter, Ctrl+J where the terminal cannot report Shift+Enter) adds a new line, \
+         and pasted multi-line text stays in the input until you press Enter.",
         "",
         Group::Chat,
         Scope::Both,
@@ -379,7 +381,7 @@ pub const COMMANDS: &[Command] = &[
     command!(
         "kb",
         &["knowledge"],
-        "[list|show|search|new|edit|exclude|include|usage|rm|restore|trash|move|link|unlink|scope|playbook|state|remind|review|export|attach|detach|attached|tree|match|open|refactor|undo|snapshots|doctor|reindex] [text]",
+        "[list|show|search|new|edit|exclude|include|usage|rm|restore|trash|move|link|unlink|scope|playbook|state|remind|review|export|attach|detach|attached|tree|match|accept|open|refactor|undo|snapshots|doctor|reindex] [text]",
         "the knowledge base: scopes and entries",
         "The knowledge base keeps what was learned about a domain, as files in \
          ~/.jumabek/knowledge, filed under scopes that form a tree (a scope can have several \
@@ -417,10 +419,12 @@ pub const COMMANDS: &[Command] = &[
          state. `/kb match <task>` ranks the scopes that fit a task by their names, descriptions \
          and entry titles and attaches nothing; JumaBek also says which scopes may fit when you \
          start a task (never in watch mode or a background run; `suggest = false` under \
-         [knowledge] turns it off). `/kb open [scope]` is the cockpit view (F7).",
+         [knowledge] turns it off), and `/kb accept` (Ctrl-Y in the cockpit) attaches what it \
+         suggested. With the embedding model installed, `/kb search` and the suggestions also \
+         work by meaning, across languages. `/kb open [scope]` is the cockpit view (F7).",
         "list, show, search, new, edit, exclude, include, usage, rm, restore, trash, move, link, \
          unlink, scope, playbook, state, remind, review, export, attach, detach, attached, tree, \
-         match, open, refactor, undo, snapshots, doctor or reindex; /kb alone shows the \
+         match, accept, open, refactor, undo, snapshots, doctor or reindex; /kb alone shows the \
          counts and the usage",
         Group::Sessions,
         Scope::Both,
@@ -450,6 +454,7 @@ pub const COMMANDS: &[Command] = &[
             "attached",
             "tree",
             "match",
+            "accept",
             "open",
             "refactor",
             "undo",
@@ -457,6 +462,21 @@ pub const COMMANDS: &[Command] = &[
             "doctor",
             "reindex"
         ])],
+    ),
+    command!(
+        "accept",
+        &[],
+        "[scope]",
+        "attach the knowledge scopes just suggested (Ctrl-Y)",
+        "When a task fits a knowledge scope, JumaBek says so in the status line and attaches \
+         nothing. `/accept` (or Ctrl-Y in the cockpit, or `/kb accept`) attaches exactly the \
+         scopes it named, for this conversation; `/accept <scope>` attaches only that one of \
+         them. Without a suggestion it says so and changes nothing. Suggestions use meaning \
+         when the embedding model is installed (any language) and plain words otherwise.",
+        "one of the suggested scopes; without one all of them are attached",
+        Group::Sessions,
+        Scope::Both,
+        NONE,
     ),
     command!(
         "secret",
