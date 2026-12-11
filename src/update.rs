@@ -286,42 +286,37 @@ pub fn rollback(exe: &Path) -> Result<(), String> {
 }
 
 async fn sha256_of(file: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
     let file = file.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let attempts: Vec<(&str, Vec<std::ffi::OsString>)> = if cfg!(windows) {
-            vec![(
-                "certutil",
-                vec!["-hashfile".into(), file.clone().into(), "SHA256".into()],
-            )]
-        } else {
-            vec![
-                ("sha256sum", vec![file.clone().into()]),
-                (
-                    "shasum",
-                    vec!["-a".into(), "256".into(), file.clone().into()],
-                ),
-            ]
-        };
-        for (tool, args) in attempts {
-            let Ok(out) = std::process::Command::new(tool).args(&args).output() else {
-                continue;
-            };
-            if !out.status.success() {
-                continue;
+        let mut input =
+            std::fs::File::open(&file).map_err(|e| format!("cannot read the download: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = input
+                .read(&mut buf)
+                .map_err(|e| format!("cannot read the download: {e}"))?;
+            if n == 0 {
+                break;
             }
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            let hash = text
-                .lines()
-                .map(|l| l.split_whitespace().collect::<String>())
-                .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()));
-            if let Some(hash) = hash {
-                return Ok(hash.to_lowercase());
-            }
+            hasher.update(&buf[..n]);
         }
-        Err("no tool to check the download was found (sha256sum, shasum or certutil)".to_string())
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// True when the published `.sha256` text (`<hash>` or `<hash>  <file>`) names `actual`.
+fn checksum_matches(published: &str, actual: &str) -> bool {
+    let expected = published.split_whitespace().next().unwrap_or("");
+    !expected.is_empty() && expected.eq_ignore_ascii_case(actual)
 }
 
 async fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
@@ -427,8 +422,7 @@ is there a release built for {target}?",
     match http.get(format!("{url}.sha256")).send().await {
         Ok(published) if published.status().is_success() => {
             let text = published.text().await.unwrap_or_default();
-            let expected = text.split_whitespace().next().unwrap_or("").to_lowercase();
-            if sha256_of(&archive).await? != expected {
+            if !checksum_matches(&text, &sha256_of(&archive).await?) {
                 return Err(
                     "checksum mismatch: the download is not what the release published, nothing was changed"
                         .to_string(),
@@ -628,6 +622,27 @@ fn asks_about_model(yes: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[tokio::test]
+    async fn sha256_of_hashes_a_file_in_process() {
+        let path = std::env::temp_dir().join(format!("jumabek-sha-test-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let got = sha256_of(&path).await;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got.unwrap(), ABC_SHA256);
+    }
+
+    #[test]
+    fn checksum_comparison_ignores_case_and_filename() {
+        assert!(checksum_matches(ABC_SHA256, ABC_SHA256));
+        assert!(checksum_matches(&ABC_SHA256.to_uppercase(), ABC_SHA256));
+        let line = format!("{}  jumabek-x86_64.tar.gz\n", ABC_SHA256.to_uppercase());
+        assert!(checksum_matches(&line, ABC_SHA256));
+        assert!(!checksum_matches("deadbeef  f", ABC_SHA256));
+        assert!(!checksum_matches("", ABC_SHA256));
+    }
 
     #[test]
     fn an_update_run_with_yes_never_stops_to_ask_about_the_model() {

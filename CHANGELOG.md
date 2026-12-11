@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `jumabek update` no longer needs `sha256sum`, `shasum` or `certutil`: the download is checked
+  with a built-in sha256, which fixes "no tool to check the download was found" on macOS.
+
 ## 3.1.0
 
 ### Added
