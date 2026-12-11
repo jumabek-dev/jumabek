@@ -130,6 +130,15 @@
 
 ### Fixed
 
+- An agent no longer loops forever repeating the same answer. In a long task that outgrew the
+  context window the whole task was dropped, so the model forgot its own previous turns; now the
+  newest whole iterations are kept and only the oldest are trimmed, and earlier iterations no
+  longer resend the skills catalog. A turn of only `RespondToUser` with `is_done: false` counts as
+  a stall like an empty one, the correction says so, an identical message several turns in a row
+  adds a nudge, and after `MAX_IDLE_TURNS` (6) turns in a row that do nothing the run stops with
+  "agent stuck repeating itself, stopped". The system prompt now also says that `RespondToUser`
+  only displays text, that announcing a plan is not progress (the first real action goes in the
+  same turn) and that a finished task is `is_done: true`.
 - A scope attached to a conversation and later merged into another (or deleted into its parent)
   still shows in the table of contents instead of vanishing.
 - `jumabek kb ...` prints a plain message and exits non-zero on an error instead of

@@ -175,6 +175,14 @@ the language of the last thing the user actually said.
 you are answering now and `actions` MUST be empty. Never both at once: an action sent with
 `is_done: true` runs and its result is thrown away.
 
+`RespondToUser` only shows text to the user and runs nothing. A message that announces a plan
+("I'll search, then check...") is not progress: with `is_done: false` the same turn must carry
+the first real action, not just `RespondToUser`. If nothing remains to do, answer with
+`is_done: true` and no actions. Never send the same message twice.
+
+<!-- actions: ExecuteModule -->
+The first real action is usually `ExecuteModule` or `PromptToUser`.
+
 <!-- actions: SearchSessions -->
 `topic_changed` is optional and almost always absent. Add `"topic_changed":{"title":"..."}`
 only on the answer to a message in which the user has moved to a different subject (see

@@ -160,7 +160,7 @@ impl ContextBuilder {
         };
 
         let groups = group_by_task(history);
-        let (kept, trimmed_messages) = fit_groups(groups, self.budget - anchors);
+        let (kept, trimmed_messages) = fit_groups(groups, self.budget - anchors, &current.task_id);
 
         let mut messages = Vec::with_capacity(kept.len() + 4 + blocks.len());
         messages.push(LlmMessage::new("system", self.system_prompt.clone()).unchanging());
@@ -259,6 +259,19 @@ impl Group<'_> {
     }
 }
 
+fn per_turn_part(stored: &StoredMessage) -> String {
+    stored
+        .raw_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|task| {
+            task.get("system_response")
+                .and_then(|text| text.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| stored.content.clone())
+}
+
 fn group_by_task(history: &[StoredMessage]) -> Vec<Group<'_>> {
     group_rows(history, false)
 }
@@ -293,6 +306,11 @@ fn group_rows(history: &[StoredMessage], by_turn: bool) -> Vec<Group<'_>> {
             && !next_call
             && let Some(last) = groups.last_mut()
         {
+            let message = if role == "user" {
+                LlmMessage::new(role, per_turn_part(stored))
+            } else {
+                message
+            };
             last.rows.push(stored);
             last.messages.push(message);
             last.last_id = stored.id;
@@ -310,7 +328,30 @@ fn group_rows(history: &[StoredMessage], by_turn: bool) -> Vec<Group<'_>> {
     groups
 }
 
-fn fit_groups(groups: Vec<Group<'_>>, budget: usize) -> (Vec<LlmMessage>, usize) {
+fn iterations(messages: Vec<LlmMessage>) -> Vec<Vec<LlmMessage>> {
+    let mut found: Vec<Vec<LlmMessage>> = Vec::new();
+
+    for message in messages {
+        let starts_new = match found.last() {
+            Some(last) => message.role == "user" && last.iter().any(|m| m.role == "assistant"),
+            None => true,
+        };
+
+        if starts_new {
+            found.push(vec![message]);
+        } else if let Some(last) = found.last_mut() {
+            last.push(message);
+        }
+    }
+
+    found
+}
+
+fn fit_groups(
+    groups: Vec<Group<'_>>,
+    budget: usize,
+    current_task: &str,
+) -> (Vec<LlmMessage>, usize) {
     let mut kept_rev: Vec<Vec<LlmMessage>> = Vec::new();
     let mut used = 0usize;
     let mut trimmed = 0usize;
@@ -318,10 +359,36 @@ fn fit_groups(groups: Vec<Group<'_>>, budget: usize) -> (Vec<LlmMessage>, usize)
 
     for group in groups.into_iter().rev() {
         let cost = group.cost();
+        let in_flight = group
+            .rows
+            .first()
+            .is_some_and(|row| row.task_id.as_deref() == Some(current_task));
 
         if !exhausted && used + cost <= budget {
             used += cost;
             kept_rev.push(group.messages);
+        } else if !exhausted && in_flight {
+            exhausted = true;
+            let mut kept_tail: Vec<Vec<LlmMessage>> = Vec::new();
+            let mut full = false;
+
+            for turn in iterations(group.messages).into_iter().rev() {
+                let turn_cost: usize = turn
+                    .iter()
+                    .map(|m| token_counter::count_message(&m.role, &m.content))
+                    .sum();
+
+                if !full && used + turn_cost <= budget {
+                    used += turn_cost;
+                    kept_tail.push(turn);
+                } else {
+                    full = true;
+                    trimmed += turn.len();
+                }
+            }
+
+            kept_tail.reverse();
+            kept_rev.push(kept_tail.into_iter().flatten().collect());
         } else {
             exhausted = true;
             trimmed += group.messages.len();
@@ -643,6 +710,139 @@ mod tests {
             kept_old == 0 || kept_old == 2,
             "task group was split: {} of 2 kept",
             kept_old
+        );
+    }
+
+    fn long_running_task(iterations: i64) -> Vec<StoredMessage> {
+        let filler = "x ".repeat(120);
+        (1..=iterations)
+            .flat_map(|i| {
+                [
+                    stored(2 * i - 1, "t-now", "user", &format!("CALL{i} {filler}")),
+                    stored(2 * i, "t-now", "assistant", &format!("REPLY{i} {filler}")),
+                ]
+            })
+            .collect()
+    }
+
+    fn history_part(built: &BuiltContext) -> Vec<&LlmMessage> {
+        let mut part: Vec<&LlmMessage> = built
+            .messages
+            .iter()
+            .filter(|m| m.role != "system" && !m.content.contains("were trimmed"))
+            .collect();
+        part.pop();
+        part
+    }
+
+    #[test]
+    fn an_oversized_current_task_keeps_its_latest_iterations() {
+        let history = long_running_task(12);
+
+        let built = ContextBuilder::new("SYSTEM", 2_000)
+            .build(&history, &task_object())
+            .unwrap();
+
+        let kept: Vec<&LlmMessage> = history_part(&built);
+        assert!(built.trimmed_messages > 0, "nothing was trimmed");
+        assert!(!kept.is_empty(), "the whole in-flight task was dropped");
+        assert!(
+            kept.last().unwrap().content.starts_with("REPLY12"),
+            "the model cannot see what it said last"
+        );
+        assert!(!kept.iter().any(|m| m.content.starts_with("CALL1 ")));
+    }
+
+    #[test]
+    fn a_pair_of_the_current_task_is_never_split() {
+        for limit in [1_500, 1_800, 2_100, 2_400, 3_000] {
+            let built = ContextBuilder::new("SYSTEM", limit)
+                .build(&long_running_task(12), &task_object())
+                .unwrap();
+
+            let kept = history_part(&built);
+            assert_eq!(kept.len() % 2, 0, "half a pair was kept at {limit}");
+            for pair in kept.chunks(2) {
+                assert_eq!(pair[0].role, "user");
+                assert_eq!(pair[1].role, "assistant");
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_task_is_dropped_before_the_current_one_loses_anything() {
+        let filler = "y ".repeat(400);
+        let mut history = vec![
+            stored(1, "t-old", "user", &format!("OLD {filler}")),
+            stored(2, "t-old", "assistant", &format!("OLD {filler}")),
+        ];
+        history.push(stored(3, "t-now", "user", "CALL1 short"));
+        history.push(stored(4, "t-now", "assistant", "REPLY1 short"));
+
+        let built = ContextBuilder::new("SYSTEM", 700)
+            .build(&history, &task_object())
+            .unwrap();
+
+        let kept = history_part(&built);
+        assert!(kept.iter().any(|m| m.content.starts_with("REPLY1")));
+        assert!(!kept.iter().any(|m| m.content.starts_with("OLD")));
+    }
+
+    #[test]
+    fn a_prior_iteration_does_not_resend_the_task_object() {
+        let mut first = stored(1, "t-now", "user", "открой файл");
+        first.raw_json = Some(r#"{"task":"FULL-CATALOG"}"#.to_string());
+        let mut second = stored(3, "t-now", "user", "result of the call");
+        second.raw_json = Some(r#"{"task":"FULL-CATALOG"}"#.to_string());
+        let history = vec![
+            first,
+            stored(2, "t-now", "assistant", "calling"),
+            second,
+            stored(4, "t-now", "assistant", "calling again"),
+        ];
+
+        let built = ContextBuilder::new("SYSTEM", 20_000)
+            .build(&history, &task_object())
+            .unwrap();
+
+        let catalogs = built
+            .messages
+            .iter()
+            .filter(|m| m.content.contains("FULL-CATALOG"))
+            .count();
+        assert_eq!(catalogs, 1);
+        assert!(
+            built
+                .messages
+                .iter()
+                .any(|m| m.content == "result of the call")
+        );
+    }
+
+    #[test]
+    fn a_previous_iterations_long_result_reaches_the_context_whole() {
+        let long = "line of output ".repeat(300);
+        let mut second = stored(3, "t-now", "user", "result cut for the index");
+        second.raw_json = Some(
+            serde_json::json!({"system_response": long, "skills": "FULL-CATALOG"}).to_string(),
+        );
+        let history = vec![
+            stored(1, "t-now", "user", "открой файл"),
+            stored(2, "t-now", "assistant", "calling"),
+            second,
+            stored(4, "t-now", "assistant", "calling again"),
+        ];
+
+        let built = ContextBuilder::new("SYSTEM", 50_000)
+            .build(&history, &task_object())
+            .unwrap();
+
+        assert!(built.messages.iter().any(|m| m.content == long));
+        assert!(
+            !built
+                .messages
+                .iter()
+                .any(|m| m.content.contains("FULL-CATALOG"))
         );
     }
 

@@ -57,10 +57,15 @@ const PARSE_CORRECTION: &str = "Your previous answer could not be read as an age
      prose before or after it, no markdown fence. If the last answer was cut off, make this one \
      shorter.";
 
-const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no actions, so \
-     nothing actually ran — a message like \"one moment\" or \"checking now\" is not itself an \
-     action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) this turn, \
-     or set is_done: true if you are actually finished.";
+const STALL_CORRECTION: &str = "Your last answer said is_done: false but sent no action that \
+     does anything, so nothing actually ran — an empty actions list does nothing, and \
+     RespondToUser only shows text. A message like \"one moment\" or \"checking now\" is not \
+     itself an action. Either send a real action (ExecuteModule, PromptToUser, SpawnAgent, ...) \
+     this turn, or set is_done: true if you are actually finished.";
+
+const STUCK_MESSAGE: &str = "agent stuck repeating itself, stopped";
+
+const MAX_IDLE_TURNS: u32 = 6;
 
 pub const CAPABILITIES: [&str; 39] = [
     "ExecuteModule",
@@ -115,7 +120,54 @@ const CIRCLING_NOTE: &str = "\n[CIRCLING] you have sent the same thing several t
 const STALL_FINGERPRINT: &str = "__stall__";
 
 fn is_stall(response: &AgentResponse) -> bool {
+    !response.is_done
+        && response
+            .actions
+            .iter()
+            .all(|action| matches!(action, ActionType::RespondToUser))
+}
+
+fn sent_no_actions(response: &AgentResponse) -> bool {
     response.actions.is_empty() && !response.is_done
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Pace {
+    Moving,
+    Repeating,
+    Stuck,
+}
+
+#[derive(Default)]
+struct Stagnation {
+    idle_turns: u32,
+    messages: std::collections::VecDeque<String>,
+}
+
+impl Stagnation {
+    fn observe(&mut self, response: &AgentResponse) -> Pace {
+        if !is_stall(response) {
+            self.idle_turns = 0;
+            self.messages.clear();
+            return Pace::Moving;
+        }
+
+        self.idle_turns += 1;
+        if self.idle_turns >= MAX_IDLE_TURNS {
+            return Pace::Stuck;
+        }
+
+        self.messages.push_back(response.message.trim().to_string());
+        if self.messages.len() > CIRCLING_REPEATS {
+            self.messages.pop_front();
+        }
+        if is_circling(&self.messages) {
+            self.messages.clear();
+            return Pace::Repeating;
+        }
+
+        Pace::Moving
+    }
 }
 
 fn execute_fingerprint(response: &AgentResponse) -> Option<String> {
@@ -767,6 +819,7 @@ impl Agent {
         let mut last_message = String::new();
         let mut recent_calls: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
+        let mut stagnation = Stagnation::default();
 
         let cancel = self
             .agents
@@ -893,7 +946,7 @@ impl Agent {
                 }
             }
 
-            if !reply.response.message.trim().is_empty() && !is_stall(&reply.response) {
+            if !reply.response.message.trim().is_empty() && !sent_no_actions(&reply.response) {
                 last_message = reply.response.message.clone();
                 if task.depth == 0 {
                     if !drawn_live {
@@ -914,6 +967,7 @@ impl Agent {
                     return Ok(Ended::stopped(reason));
                 }
                 StepOutcome::Continue(mut system_response) => {
+                    let mut circling = false;
                     if let Some(fingerprint) = execute_fingerprint(&reply.response) {
                         recent_calls.push_back(fingerprint);
                         if recent_calls.len() > CIRCLING_REPEATS {
@@ -921,10 +975,25 @@ impl Agent {
                         }
                         if is_circling(&recent_calls) {
                             recent_calls.clear();
-                            system_response.push_str(CIRCLING_NOTE);
+                            circling = true;
                         }
                     } else {
                         recent_calls.clear();
+                    }
+
+                    match stagnation.observe(&reply.response) {
+                        Pace::Stuck => {
+                            if task.depth == 0 {
+                                ui.show_error(STUCK_MESSAGE).await?;
+                            }
+                            return Ok(Ended::stopped(STUCK_MESSAGE.to_string()));
+                        }
+                        Pace::Repeating => circling = true,
+                        Pace::Moving => {}
+                    }
+
+                    if circling {
+                        system_response.push_str(CIRCLING_NOTE);
                     }
 
                     task.iteration += 1;
@@ -1043,7 +1112,8 @@ impl Agent {
 
         match &outcome {
             Ok(reply)
-                if !reply.response.message.trim().is_empty() && !is_stall(&reply.response) =>
+                if !reply.response.message.trim().is_empty()
+                    && !sent_no_actions(&reply.response) =>
             {
                 ui.stream_end(Some(&reply.response.message)).await?
             }
@@ -5061,9 +5131,96 @@ mod expansion_tests {
         }
     }
 
+    fn saying(message: &str, actions: Vec<ActionType>) -> AgentResponse {
+        AgentResponse {
+            message: message.to_string(),
+            is_done: false,
+            actions,
+            topic_changed: None,
+        }
+    }
+
     #[test]
-    fn a_plain_answer_has_no_fingerprint() {
-        assert!(execute_fingerprint(&response_with(vec![ActionType::RespondToUser])).is_none());
+    fn a_finished_plain_answer_has_no_fingerprint() {
+        let answered = AgentResponse {
+            message: "done".to_string(),
+            is_done: true,
+            actions: vec![ActionType::RespondToUser],
+            topic_changed: None,
+        };
+        assert!(execute_fingerprint(&answered).is_none());
+    }
+
+    #[test]
+    fn a_turn_of_only_respond_to_user_counts_as_a_stall() {
+        let response = response_with(vec![ActionType::RespondToUser]);
+
+        assert!(is_stall(&response));
+        assert_eq!(
+            execute_fingerprint(&response),
+            Some(STALL_FINGERPRINT.to_string())
+        );
+    }
+
+    #[test]
+    fn a_respond_to_user_next_to_a_real_action_is_not_a_stall() {
+        let response = response_with(vec![
+            ActionType::RespondToUser,
+            execute("shell_executor", "run", "ls"),
+        ]);
+
+        assert!(!is_stall(&response));
+    }
+
+    #[test]
+    fn the_stall_correction_names_respond_to_user() {
+        assert!(STALL_CORRECTION.contains("RespondToUser"));
+        assert!(STALL_CORRECTION.contains("is_done: true"));
+    }
+
+    #[test]
+    fn an_agent_repeating_itself_is_told_it_is_circling() {
+        let mut stagnation = Stagnation::default();
+        let turn = saying("  same words ", vec![ActionType::RespondToUser]);
+
+        assert_eq!(stagnation.observe(&turn), Pace::Moving);
+        assert_eq!(stagnation.observe(&turn), Pace::Moving);
+        assert_eq!(stagnation.observe(&turn), Pace::Repeating);
+    }
+
+    #[test]
+    fn an_agent_repeating_itself_is_stopped() {
+        let mut stagnation = Stagnation::default();
+        let turn = saying("same words", vec![ActionType::RespondToUser]);
+
+        let last = (0..MAX_IDLE_TURNS)
+            .map(|_| stagnation.observe(&turn))
+            .last();
+
+        assert_eq!(last, Some(Pace::Stuck));
+    }
+
+    #[test]
+    fn a_real_action_resets_the_count_of_idle_turns() {
+        let mut stagnation = Stagnation::default();
+        let idle = saying("same words", Vec::new());
+        let working = saying("on it", vec![execute("shell_executor", "run", "ls")]);
+
+        for _ in 0..MAX_IDLE_TURNS - 1 {
+            assert_ne!(stagnation.observe(&idle), Pace::Stuck);
+        }
+        assert_eq!(stagnation.observe(&working), Pace::Moving);
+        assert_ne!(stagnation.observe(&idle), Pace::Stuck);
+    }
+
+    #[test]
+    fn different_messages_are_not_repeating() {
+        let mut stagnation = Stagnation::default();
+
+        for text in ["one", "two", "three"] {
+            let turn = saying(text, Vec::new());
+            assert_eq!(stagnation.observe(&turn), Pace::Moving);
+        }
     }
 
     #[test]
