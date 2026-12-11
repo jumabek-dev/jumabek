@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 3.1.0
 
 ### Added
 
+- Cockpit chat history: opening the cockpit now shows the last 20 messages of your conversation
+  with the main agent, across all sessions (replies of sub-agents are left out), with the skill
+  calls shown under the reply they belong to; skill calls do not count toward the 20. Scrolling up
+  to the top loads the 20 before them, one request at a time, keeping the line you were reading in
+  place, until a "start of history" line. Schema 18 adds `kind` and `label` to `messages`; older
+  conversations keep their replies and typed messages but show no skill calls.
 - Smart search without a special build: an embedding engine written in pure Rust (candle) now ships in
   every release and replaces the optional ONNX `retrieval` feature, which is gone. It uses
   `multilingual-e5-small`, so meaning-based search works in about 100 languages (the plain-text
