@@ -35,6 +35,36 @@ pub enum Msg {
     Info(String),
     Error(String),
     Stamp(String),
+    Edge,
+}
+
+pub const HISTORY_PAGE: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastKind {
+    Said,
+    Reply,
+    Call,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastRow {
+    pub id: i64,
+    pub kind: PastKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastPage {
+    pub rows: Vec<PastRow>,
+    pub has_more: bool,
+}
+
+#[derive(Default)]
+struct Past {
+    oldest: Option<i64>,
+    more: bool,
+    loading: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -403,6 +433,7 @@ pub enum Effect {
     KbEntries(String),
     Mic,
     Core(String),
+    MorePast(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -452,6 +483,8 @@ pub enum Event {
         lines: Vec<String>,
     },
     ReportLine(String),
+    Past(PastPage),
+    PastFailed,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -533,6 +566,7 @@ pub struct App {
     pub confirm: Option<Confirm>,
     pub pane_scroll: usize,
     pub pane_max: Cell<usize>,
+    past: Past,
 }
 
 impl App {
@@ -590,6 +624,7 @@ impl App {
             confirm: None,
             pane_scroll: 0,
             pane_max: Cell::new(0),
+            past: Past::default(),
         }
     }
 
@@ -831,8 +866,48 @@ impl App {
                     report.lines.push(line);
                 }
             }
+            Event::Past(page) => self.take_past(page),
+            Event::PastFailed => self.past.loading = false,
         }
         vec![]
+    }
+
+    fn take_past(&mut self, page: PastPage) {
+        self.past.loading = false;
+
+        let counted = page
+            .rows
+            .iter()
+            .filter(|row| row.kind != PastKind::Call)
+            .count();
+        self.past.more = page.has_more && counted >= HISTORY_PAGE;
+
+        let oldest = page
+            .rows
+            .iter()
+            .filter(|row| row.kind != PastKind::Call)
+            .map(|row| row.id)
+            .min();
+        self.past.oldest = match (self.past.oldest, oldest) {
+            (Some(had), Some(now)) => Some(had.min(now)),
+            (had, now) => had.or(now),
+        };
+
+        let mut older: Vec<Msg> = page
+            .rows
+            .into_iter()
+            .map(|row| match row.kind {
+                PastKind::Said => Msg::User(row.text),
+                PastKind::Reply => Msg::Juma(row.text),
+                PastKind::Call => Msg::Info(row.text),
+            })
+            .collect();
+        if !self.past.more && self.msgs.first() != Some(&Msg::Edge) {
+            older.insert(0, Msg::Edge);
+        }
+
+        self.pipe_at += older.len();
+        self.msgs.splice(0..0, older);
     }
 
     fn set_kb_scopes(&mut self, rows: Vec<KbScopeRow>) {
@@ -1010,8 +1085,8 @@ impl App {
             KeyCode::F(6) => return self.enter(View::Sessions),
             KeyCode::F(7) => return self.enter(View::Kb),
             KeyCode::Esc => return self.escape(),
-            KeyCode::PageUp => self.scroll_by(8, true),
-            KeyCode::PageDown => self.scroll_by(8, false),
+            KeyCode::PageUp => return self.scroll_by(8, true),
+            KeyCode::PageDown => return self.scroll_by(8, false),
             KeyCode::Char('p') if ctrl && self.view == View::Agents => {
                 return self.steer(Steer::Pause, None);
             }
@@ -1094,11 +1169,11 @@ impl App {
         vec![]
     }
 
-    pub fn mouse(&mut self, m: MouseEvent) {
+    pub fn mouse(&mut self, m: MouseEvent) -> Vec<Effect> {
         match m.kind {
             MouseEventKind::ScrollUp => self.scroll_by(3, true),
             MouseEventKind::ScrollDown => self.scroll_by(3, false),
-            _ => {}
+            _ => vec![],
         }
     }
 
@@ -1216,7 +1291,7 @@ impl App {
         self.cursor = at;
     }
 
-    fn scroll_by(&mut self, n: usize, up: bool) {
+    fn scroll_by(&mut self, n: usize, up: bool) -> Vec<Effect> {
         match self.view {
             View::Report | View::Help | View::Sessions => {
                 self.pane_scroll = if up {
@@ -1224,7 +1299,7 @@ impl App {
                 } else {
                     (self.pane_scroll + n).min(self.pane_max.get())
                 };
-                return;
+                return vec![];
             }
             View::Agents => {
                 self.pane_scroll = if up {
@@ -1232,14 +1307,26 @@ impl App {
                 } else {
                     self.pane_scroll.saturating_sub(n)
                 };
-                return;
+                return vec![];
             }
             _ => {}
         }
         if up {
             self.scroll = (self.scroll + n).min(self.scroll_max.get());
-        } else {
-            self.scroll = self.scroll.saturating_sub(n);
+            return self.ask_for_older();
+        }
+        self.scroll = self.scroll.saturating_sub(n);
+        vec![]
+    }
+
+    fn ask_for_older(&mut self) -> Vec<Effect> {
+        let at_top = self.view == View::Main && self.scroll >= self.scroll_max.get();
+        match self.past.oldest {
+            Some(before) if at_top && self.past.more && !self.past.loading => {
+                self.past.loading = true;
+                vec![Effect::MorePast(before)]
+            }
+            _ => vec![],
         }
     }
 

@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 pub const KB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS kb_scopes (
@@ -115,7 +115,9 @@ CREATE TABLE IF NOT EXISTS messages (
     level          TEXT,
     level_change   TEXT,
     created_at     TEXT NOT NULL,
-    hidden         INTEGER NOT NULL DEFAULT 0
+    hidden         INTEGER NOT NULL DEFAULT 0,
+    kind           TEXT,
+    label          TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);

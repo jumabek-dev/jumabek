@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use juma_tui::app::{
     ActivityLine, Answer, App, Ask as Question, Cockpit as Panels, Effect, Event, FeedKind,
-    FeedLine, KbEntryRow, KbScopeRow, Member, Request, RoleLine, SessionRow, UsageView, VoicePhase,
+    FeedLine, HISTORY_PAGE, KbEntryRow, KbScopeRow, Member, PastKind, PastPage, PastRow, Request,
+    RoleLine, SessionRow, UsageView, VoicePhase,
 };
 use juma_tui::commands;
 use juma_tui::term::{self, Term};
@@ -23,6 +24,8 @@ use crate::core::task::Choice;
 use crate::core::work_mode::WorkMode;
 use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
+use crate::memory::Memory;
+use crate::memory::chat::Kind as ChatKind;
 use crate::voice::{Echo, Note, Voice};
 
 const WAITING_POLL: Duration = Duration::from_millis(250);
@@ -387,6 +390,29 @@ struct Screen {
     narrator: Narrator,
 }
 
+async fn past_page(memory: &Memory, before: Option<i64>) -> Result<PastPage, String> {
+    memory
+        .chat_before(before, HISTORY_PAGE)
+        .await
+        .map(|page| PastPage {
+            rows: page
+                .rows
+                .into_iter()
+                .map(|row| PastRow {
+                    id: row.id,
+                    kind: match row.kind {
+                        ChatKind::Said => PastKind::Said,
+                        ChatKind::Reply => PastKind::Reply,
+                        ChatKind::Call => PastKind::Call,
+                    },
+                    text: row.text,
+                })
+                .collect(),
+            has_more: page.has_more,
+        })
+        .map_err(|e| e.to_string())
+}
+
 const SESSIONS_SHOWN: u32 = 40;
 const AGENTS_EVERY: u32 = 4;
 
@@ -429,6 +455,7 @@ async fn run(pending: Pending, agent: Arc<Agent>, options: Options) -> io::Resul
             screen.note(Event::Activity(line));
         }
     }
+    screen.load_past(None).await;
     screen.refresh().await;
     screen.refresh_agents().await;
     screen.poll_waiting().await;
@@ -683,6 +710,7 @@ impl Screen {
                 }
                 Effect::KbScopes => self.load_kb_scopes().await,
                 Effect::KbEntries(scope) => self.load_kb_entries(scope).await,
+                Effect::MorePast(before) => self.load_past(Some(before)).await,
                 Effect::Mic => self.mic_check(),
                 Effect::UpdateCheck { ask } => {
                     let to_screen = self.to_screen.clone();
@@ -790,6 +818,16 @@ impl Screen {
             })
             .collect();
         self.note(Event::Agents(rows));
+    }
+
+    async fn load_past(&mut self, before: Option<i64>) {
+        match past_page(self.agent.memory(), before).await {
+            Ok(page) => self.note(Event::Past(page)),
+            Err(why) => {
+                self.note(Event::PastFailed);
+                self.note(Event::Error(why));
+            }
+        }
     }
 
     async fn load_sessions(&mut self, query: Option<String>) {
@@ -1320,6 +1358,65 @@ mod tests {
             ask,
             user_only,
         }
+    }
+
+    async fn memory_with_replies(count: usize) -> Memory {
+        use crate::memory::{NewMessage, Role};
+        let path = std::env::temp_dir().join(format!("jumabek-tui-{}.db", uuid::Uuid::new_v4()));
+        let memory = Memory::open(&path, "tui").await.expect("memory");
+        for n in 0..count {
+            memory
+                .log(
+                    NewMessage::new(Role::Assistant, format!("reply {n}"))
+                        .shown_as(Some(ChatKind::Reply)),
+                )
+                .await
+                .unwrap();
+            for call in 0..3 {
+                memory
+                    .log(NewMessage::new(Role::Skill, "out").call(format!("shell · {call}")))
+                    .await
+                    .unwrap();
+            }
+        }
+        memory
+    }
+
+    #[tokio::test]
+    async fn opening_the_cockpit_loads_the_last_page_of_replies_with_their_calls() {
+        let memory = memory_with_replies(HISTORY_PAGE + 5).await;
+
+        let page = past_page(&memory, None).await.unwrap();
+
+        let replies: Vec<&PastRow> = page
+            .rows
+            .iter()
+            .filter(|row| row.kind != PastKind::Call)
+            .collect();
+        assert_eq!(replies.len(), HISTORY_PAGE);
+        assert_eq!(
+            replies.last().unwrap().text,
+            format!("reply {}", HISTORY_PAGE + 4)
+        );
+        assert_eq!(page.rows.len(), HISTORY_PAGE * 4);
+        assert!(page.has_more);
+    }
+
+    #[tokio::test]
+    async fn the_page_before_the_oldest_loaded_reply_holds_the_remaining_ones() {
+        let memory = memory_with_replies(HISTORY_PAGE + 5).await;
+        let first = past_page(&memory, None).await.unwrap();
+        let oldest = first.rows.first().unwrap().id;
+
+        let second = past_page(&memory, Some(oldest)).await.unwrap();
+
+        let replies = second
+            .rows
+            .iter()
+            .filter(|row| row.kind != PastKind::Call)
+            .count();
+        assert_eq!(replies, 5);
+        assert!(!second.has_more);
     }
 
     #[test]

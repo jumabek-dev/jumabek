@@ -1,4 +1,5 @@
 pub mod attached;
+pub mod chat;
 pub mod facts;
 pub mod query;
 pub mod retrieval;
@@ -46,6 +47,8 @@ pub struct NewMessage {
     pub raw_json: Option<String>,
     pub level: Option<String>,
     pub level_change: Option<String>,
+    pub kind: Option<chat::Kind>,
+    pub label: Option<String>,
 }
 
 impl NewMessage {
@@ -58,7 +61,20 @@ impl NewMessage {
             raw_json: None,
             level: None,
             level_change: None,
+            kind: None,
+            label: None,
         }
+    }
+
+    pub fn shown_as(mut self, kind: Option<chat::Kind>) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn call(mut self, label: impl Into<String>) -> Self {
+        self.kind = Some(chat::Kind::Call);
+        self.label = Some(label.into());
+        self
     }
 
     pub fn task(mut self, task_id: impl Into<String>) -> Self {
@@ -296,8 +312,8 @@ impl Memory {
         conn.execute(
             "INSERT INTO messages
                  (session_id, task_id, parent_task_id, role, content, raw_json, level,
-                  level_change, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  level_change, created_at, kind, label)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 self.session_id(),
                 message.task_id,
@@ -308,6 +324,8 @@ impl Memory {
                 message.level,
                 message.level_change,
                 Utc::now().to_rfc3339(),
+                message.kind.map(chat::Kind::as_str),
+                message.label,
             ],
         )?;
 
@@ -706,6 +724,22 @@ fn add_missing_columns(conn: &Connection) -> JumabekResult<()> {
              UPDATE messages SET hidden = 1 WHERE parent_task_id IS NOT NULL;",
         )?;
     }
+
+    if !existing.iter().any(|name| name == "kind") {
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN kind TEXT;
+             ALTER TABLE messages ADD COLUMN label TEXT;
+             UPDATE messages SET kind = 'said'
+              WHERE role = 'user' AND hidden = 0 AND parent_task_id IS NULL
+                AND raw_json LIKE '%\"system_response\":null%'
+                AND raw_json NOT LIKE '%\"unattended\":true%';
+             UPDATE messages SET kind = 'reply'
+              WHERE role = 'assistant' AND hidden = 0 AND parent_task_id IS NULL
+                AND trim(content) <> ''
+                AND task_id IN (SELECT task_id FROM messages WHERE kind = 'said');",
+        )?;
+    }
+    conn.execute_batch(chat::INDEX)?;
 
     let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
     let have: Vec<String> = stmt
@@ -1119,6 +1153,51 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(hidden, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_version_seventeen_database_gains_the_chat_columns_and_keeps_its_old_replies_visible() {
+        let conn = seeded(&[]);
+        conn.execute(
+            "INSERT INTO messages (session_id, task_id, role, content, raw_json, created_at)
+             VALUES (1, 'typed', 'user', 'typed words', '{\"system_response\":null}', 'now'),
+                    (1, 'typed', 'assistant', 'content', 'x', 'now'),
+                    (1, 'typed', 'user', 'a tool result', '{\"system_response\":\"[x] y\"}', 'now'),
+                    (1, 'job', 'user', 'a job', '{\"system_response\":null,\"unattended\":true}', 'now'),
+                    (1, 'job', 'assistant', 'job answer', 'x', 'now')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages DROP COLUMN kind;
+             ALTER TABLE messages DROP COLUMN label;
+             PRAGMA user_version = 17;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let kinds: Vec<Option<String>> = conn
+            .prepare("SELECT kind FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            kinds,
+            vec![
+                Some("said".to_string()),
+                Some("reply".to_string()),
+                None,
+                None,
+                None
+            ]
+        );
+        assert!(
+            conn.prepare("SELECT label FROM messages").is_ok(),
+            "the label column is missing"
+        );
     }
 
     async fn opened(name: &str) -> (Memory, std::path::PathBuf) {

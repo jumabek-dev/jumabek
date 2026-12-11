@@ -45,6 +45,7 @@ impl MockAgent {
                 | Effect::KbScopes
                 | Effect::KbEntries(_)
                 | Effect::Mic
+                | Effect::MorePast(_)
                 | Effect::UpdateCheck { .. }
                 | Effect::Update
                 | Effect::Core(_)) => self.asked.push(other),

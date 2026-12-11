@@ -23,6 +23,7 @@ use crate::core::task::{
 use crate::core::work_mode::{self, WorkMode};
 use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
+use crate::memory::chat::Kind as ChatKind;
 use crate::memory::{Memory, NewMessage, Role, TurnUsage};
 use crate::skill_layer::SkillRegistry;
 use crate::skill_layer::rpc_client::SkillRpcClient;
@@ -129,6 +130,19 @@ fn is_stall(response: &AgentResponse) -> bool {
 
 fn sent_no_actions(response: &AgentResponse) -> bool {
     response.actions.is_empty() && !response.is_done
+}
+
+fn in_the_chat(task: &TaskObject) -> bool {
+    task.depth == 0 && task.parent_task_id.is_none() && task.origin.is_none() && !task.unattended
+}
+
+fn call_row(task: &TaskObject, module: &str, method: &str, text: &str) -> NewMessage {
+    let row = NewMessage::new(Role::Skill, text).task(&task.task_id);
+    if in_the_chat(task) {
+        row.call(format!("{} · {}", module, method))
+    } else {
+        row
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2095,13 +2109,17 @@ impl Agent {
         let task_json = serde_json::to_string(task)
             .map_err(|e| JumabekError::ParseError(format!("cannot encode task object: {}", e)))?;
         let level = task.intelligence.as_ref().map(|s| s.level.id().to_string());
+        let chat = in_the_chat(task);
+        let typed = chat && task.system_response.is_none();
+        let answered = chat && !response.message.trim().is_empty() && !sent_no_actions(response);
 
         self.memory
             .log(
                 NewMessage::new(Role::User, sent)
                     .task(&task.task_id)
                     .parent(task.parent_task_id.clone())
-                    .raw(task_json),
+                    .raw(task_json)
+                    .shown_as(typed.then_some(ChatKind::Said)),
             )
             .await?;
 
@@ -2111,7 +2129,8 @@ impl Agent {
                     .task(&task.task_id)
                     .parent(task.parent_task_id.clone())
                     .level(level)
-                    .raw(raw_content.to_string()),
+                    .raw(raw_content.to_string())
+                    .shown_as(answered.then_some(ChatKind::Reply)),
             )
             .await?;
 
@@ -2273,17 +2292,14 @@ impl Agent {
                         Ok(output) => {
                             let text = render_output(output);
                             self.memory
-                                .log(NewMessage::new(Role::Skill, &text).task(&task.task_id))
+                                .log(call_row(task, module, method, &text))
                                 .await?;
                             results.push(format!("[{}::{}] {}", module, method, text));
                         }
                         Err(err) => {
                             let wrapped = JumabekError::SkillError(err);
                             self.memory
-                                .log(
-                                    NewMessage::new(Role::Skill, wrapped.to_string())
-                                        .task(&task.task_id),
-                                )
+                                .log(call_row(task, module, method, &wrapped.to_string()))
                                 .await?;
 
                             if !wrapped.is_recoverable() {
@@ -3702,14 +3718,14 @@ Blocked by a safety rule: {}.",
                 Ok(output) => {
                     let text = render_output(output);
                     self.memory
-                        .log(NewMessage::new(Role::Skill, &text).task(&task.task_id))
+                        .log(call_row(task, &module, &method, &text))
                         .await?;
                     results.push(format!("[{}::{}] {}", module, method, text));
                 }
                 Err(err) => {
                     let wrapped = JumabekError::SkillError(err);
                     self.memory
-                        .log(NewMessage::new(Role::Skill, wrapped.to_string()).task(&task.task_id))
+                        .log(call_row(task, &module, &method, &wrapped.to_string()))
                         .await?;
 
                     if !wrapped.is_recoverable() {
@@ -4339,6 +4355,31 @@ mod subagent_tests {
             unattended: false,
             knowledge: None,
         }
+    }
+
+    #[test]
+    fn a_skill_call_of_the_users_own_turn_is_listed_in_the_chat() {
+        let row = call_row(&task_with(None), "shell", "run", "out");
+
+        assert_eq!(row.kind, Some(ChatKind::Call));
+    }
+
+    #[test]
+    fn a_skill_call_of_an_unattended_job_is_not_listed_in_the_chat() {
+        let mut task = task_with(None);
+        task.unattended = true;
+
+        let row = call_row(&task, "shell", "run", "out");
+
+        assert_eq!(row.kind, None);
+    }
+
+    #[test]
+    fn an_unattended_turn_is_not_a_chat_turn() {
+        let mut task = task_with(None);
+        task.unattended = true;
+
+        assert!(!in_the_chat(&task));
     }
 
     fn mail_with(narrow: Option<Grant>, widen: Option<Grant>) -> crate::core::mailbox::Mail {

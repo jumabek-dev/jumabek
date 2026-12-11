@@ -166,10 +166,7 @@ pub fn spawn_reader(
 pub fn handle(app: &mut App, ev: Raw) -> Vec<Effect> {
     match ev {
         Raw::Key(k) => app.key(k),
-        Raw::Mouse(m) => {
-            app.mouse(m);
-            vec![]
-        }
+        Raw::Mouse(m) => app.mouse(m),
         Raw::Paste(text) => {
             app.paste(&text);
             vec![]

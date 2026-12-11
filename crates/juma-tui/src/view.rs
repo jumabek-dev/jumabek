@@ -413,6 +413,14 @@ fn msg_lines(m: &Msg, w: usize, th: &Theme, out: &mut Vec<Line<'static>>) {
                 out.push(Line::from(vec![head, Span::styled(l, th.c(th.brand))]));
             }
         }
+        Msg::Edge => {
+            let label = " start of history ";
+            let side = w.saturating_sub(label.chars().count()) / 2;
+            out.push(Line::from(Span::styled(
+                format!("{}{}{}", "─".repeat(side), label, "─".repeat(side)),
+                th.c(th.dim),
+            )));
+        }
         Msg::Stamp(t) => {
             let mut sp = vec![
                 Span::styled(
