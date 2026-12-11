@@ -139,6 +139,10 @@ impl Kb {
         let mut next = self.library.clone();
         let result = operation(&mut next, &self.limits)?;
         let snapshot = self.store.snapshot(label)?;
+        if let Err(why) = self.store.expect_seal(&snapshot) {
+            self.store.discard_snapshot(&snapshot);
+            return Err(why);
+        }
         if let Err(why) = self.store.persist(&self.library, &next) {
             let rolled_back = self.store.restore_latest_snapshot(true).is_ok();
             self.reindex()?;
@@ -148,9 +152,15 @@ impl Kb {
                 why
             });
         }
-        self.store.seal_snapshot(&snapshot)?;
+        let sealed = self.store.seal_snapshot(&snapshot);
         self.refresh()?;
         self.journal.push(label.to_string());
+        if let Err(why) = sealed {
+            self.journal.push(format!(
+                "warning: {}; /kb undo will need force for '{}'",
+                why, label
+            ));
+        }
         Ok(result)
     }
 

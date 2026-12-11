@@ -46,6 +46,7 @@ pub(super) struct Ui {
     pub(super) described: Vec<String>,
     pub(super) statuses: Vec<String>,
     choices: usize,
+    while_asking: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Ui {
@@ -56,7 +57,13 @@ impl Ui {
             described: Vec::new(),
             statuses: Vec::new(),
             choices: 0,
+            while_asking: None,
         }
+    }
+
+    pub(super) fn meanwhile(mut self, happening: impl Fn() + Send + Sync + 'static) -> Ui {
+        self.while_asking = Some(Box::new(happening));
+        self
     }
 }
 
@@ -88,6 +95,9 @@ impl UserInterface for Ui {
     ) -> JumabekResult<bool> {
         self.permissions.push(action.to_string());
         self.described.push(description.to_string());
+        if let Some(happening) = &self.while_asking {
+            happening();
+        }
         Ok(self.says_yes)
     }
 

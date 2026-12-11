@@ -5,7 +5,7 @@ use super::command;
 use super::graph::Limits;
 use super::library::NewEntry;
 use super::refactor::{self, Change};
-use super::store::SNAPSHOTS_KEPT;
+use super::store::{SNAPSHOTS_DIR, SNAPSHOTS_KEPT};
 use super::{Kb, Settings};
 
 struct Home(PathBuf);
@@ -1330,6 +1330,48 @@ fn undo_force_restores_even_though_a_later_entry_is_lost() {
 
     assert!(run("tree").unwrap().join("\n").contains("no scopes yet"));
     assert!(run("list").unwrap().join("\n").contains("0 entries"));
+}
+
+fn unseal_latest_snapshot(kb: &Kb) {
+    let latest = kb.snapshots().into_iter().next().unwrap().0;
+    let dir = kb.root().join(SNAPSHOTS_DIR).join(latest);
+    std::fs::remove_file(dir.join("after.txt")).unwrap();
+    std::fs::write(dir.join("pending-seal"), "").unwrap();
+}
+
+#[test]
+fn undo_of_a_taxonomy_change_whose_seal_is_missing_is_refused_without_force() {
+    let home = Home::new();
+    let mut kb = home.open(Limits::default());
+    let learning = scope(&mut kb, "learning", &[]);
+    kb.restructure("scope delete", |library, limits| {
+        library.delete_scope(&learning, limits)
+    })
+    .unwrap();
+    unseal_latest_snapshot(&kb);
+    let files = files_of(kb.root());
+
+    let refused = kb.undo(false).unwrap_err();
+
+    assert!(refused.contains("never sealed"), "{refused}");
+    assert_eq!(files_of(kb.root()), files);
+}
+
+#[test]
+fn undo_force_restores_a_taxonomy_change_whose_seal_is_missing() {
+    let home = Home::new();
+    let mut kb = home.open(Limits::default());
+    let learning = scope(&mut kb, "learning", &[]);
+    let before = files_of(kb.root());
+    kb.restructure("scope delete", |library, limits| {
+        library.delete_scope(&learning, limits)
+    })
+    .unwrap();
+    unseal_latest_snapshot(&kb);
+
+    kb.undo(true).unwrap();
+
+    assert_eq!(files_of(kb.root()), before);
 }
 
 #[test]

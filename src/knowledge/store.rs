@@ -15,6 +15,7 @@ pub const SNAPSHOTS_KEPT: usize = 20;
 const TREES: [&str; 3] = [ENTRIES_DIR, SCOPES_DIR, TRASH_DIR];
 const LABEL_FILE: &str = "label.txt";
 const AFTER_FILE: &str = "after.txt";
+const PENDING_FILE: &str = "pending-seal";
 
 pub struct Store {
     root: PathBuf,
@@ -281,14 +282,27 @@ impl Store {
         found
     }
 
+    pub fn expect_seal(&self, name: &str) -> Result<(), String> {
+        std::fs::write(self.snapshots_dir().join(name).join(PENDING_FILE), "")
+            .map_err(|e| format!("cannot mark the snapshot: {}", e))
+    }
+
     pub fn seal_snapshot(&self, name: &str) -> Result<(), String> {
         let text: String = self
             .contents()
             .iter()
             .map(|(file, hash)| format!("{}\t{}\n", file, hash))
             .collect();
-        std::fs::write(self.snapshots_dir().join(name).join(AFTER_FILE), text)
-            .map_err(|e| format!("cannot seal the snapshot: {}", e))
+        let dir = self.snapshots_dir().join(name);
+        std::fs::write(dir.join(AFTER_FILE), text)
+            .map_err(|e| format!("cannot seal the snapshot: {}", e))?;
+        let _ = std::fs::remove_file(dir.join(PENDING_FILE));
+        Ok(())
+    }
+
+    fn lacks_expected_seal(&self, name: &str) -> bool {
+        let dir = self.snapshots_dir().join(name);
+        dir.join(PENDING_FILE).exists() && !dir.join(AFTER_FILE).exists()
     }
 
     fn changed_since(&self, name: &str) -> Option<Vec<String>> {
@@ -318,6 +332,13 @@ impl Store {
         let Some((name, label)) = self.snapshots().into_iter().next() else {
             return Err("there is nothing to undo: no snapshot has been taken".to_string());
         };
+        if !force && self.lacks_expected_seal(&name) {
+            return Err(format!(
+                "the snapshot of '{}' was never sealed, so undo cannot tell whether it would \
+                 destroy later changes; /kb undo force restores anyway",
+                label
+            ));
+        }
         if !force
             && let Some(differing) = self.changed_since(&name)
             && !differing.is_empty()

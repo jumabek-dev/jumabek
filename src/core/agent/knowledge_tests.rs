@@ -1244,6 +1244,57 @@ async fn manual_mode_asks_before_applying_a_refactoring_and_shows_the_diff() {
 }
 
 #[tokio::test]
+async fn manual_mode_applies_exactly_the_refactorings_the_user_was_shown() {
+    let home = Home::new();
+    refactor_world(&home, "agent-derived");
+    let agent = agent_over(WorkMode::Manual, &home).await;
+    let task = task_in(&agent, roles::DOER, WorkMode::Manual).await;
+    let settings = home.settings();
+    let mut ui = Ui::saying(true).meanwhile(move || {
+        let mut kb = Kb::open(&settings).unwrap();
+        let scopes = ["learning".to_string()];
+        let id = kb
+            .change(|library, limits| {
+                library.add_entry(
+                    &NewEntry {
+                        title: "Scales",
+                        kind: "method",
+                        body: "practice slowly",
+                        scopes: &scopes,
+                        sources: &[],
+                        provenance: "agent-derived",
+                    },
+                    limits,
+                )
+            })
+            .unwrap();
+        for (scope, outcome, times) in [
+            ("learning.rust", "helped", 2),
+            ("learning.guitar", "did-not-fit", 1),
+        ] {
+            let scope = kb.library().graph.resolve(scope).unwrap();
+            for _ in 0..times {
+                kb.record_usage(&id, &scope, outcome).unwrap();
+            }
+        }
+    });
+
+    let said = told(&agent, &mut ui, &task, vec![refactor_action(true)]).await;
+
+    assert!(said.contains("applied 1 refactoring"), "{said}");
+    assert!(refactored(&home));
+    let kb = home.kb();
+    let learning = kb.library().graph.resolve("learning").unwrap();
+    let late = kb
+        .library()
+        .entries
+        .values()
+        .find(|entry| entry.title == "Scales")
+        .unwrap();
+    assert_eq!(late.scopes, vec![learning]);
+}
+
+#[tokio::test]
 async fn auto_mode_applies_a_refactoring_without_asking_and_reports_it() {
     let home = Home::new();
     refactor_world(&home, "agent-derived");
@@ -2346,7 +2397,7 @@ async fn a_default_test_agent_never_looks_at_a_knowledge_base_it_was_not_given()
     let task = asked_about(&agent, WorkMode::Manual, "teach me rust").await;
 
     assert!(agent.scope_suggestion(&task).await.is_none());
-    assert!(agent.knowledge.read().await.is_none());
+    assert!(agent.knowledge.read().await.is_none() && !agent.config.read().await.knowledge.suggest);
 }
 
 #[tokio::test]

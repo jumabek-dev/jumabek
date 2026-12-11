@@ -4,6 +4,8 @@
 
 ### Added
 
+- Knowledge base: if sealing a snapshot fails after a taxonomy change was written, the change is
+  reported with a warning instead of as failed, and `/kb undo` of it needs `force`.
 - Project notes, kept in the repo like a `.claude/` folder: `.jumabek/project.md` (yours) and
   `.jumabek/notes/` (one entry per file, with a generated `INDEX.md`). The project is found from
   the folder JumaBek starts in: the nearest `.jumabek/`, else the nearest `.git`; the home
