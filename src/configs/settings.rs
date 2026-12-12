@@ -21,8 +21,9 @@ pub const ALLOWED: &[&str] = &[
     "llm.max_tokens",
     "llm.compress_at_percent",
     "llm.reasoning_effort",
+    "llm.structured_output",
     "llm.intelligence.<low|medium|high>",
-    "llm.intelligence.endpoints.<level>.<base_uri|context_token_limit|max_tokens|reasoning_effort|protocol>",
+    "llm.intelligence.endpoints.<level>.<base_uri|context_token_limit|max_tokens|reasoning_effort|protocol|structured_output>",
     "roles.<name>.<level|model>",
     "agent.mode",
     "agent.language",
@@ -50,6 +51,8 @@ pub const SHOWN: &[&str] = &[
     "agent.skill_timeout_sec",
     "agent.voice_name",
 ];
+
+const STRUCTURED_OUTPUT: &[&str] = &["auto", "tool", "json_schema", "off"];
 
 enum Kind {
     Text,
@@ -106,6 +109,7 @@ fn kind_of(segments: &[&str]) -> Result<Kind, String> {
         ["llm", "max_tokens"] => Ok(Number(1, 1_000_000)),
         ["llm", "compress_at_percent"] => Ok(Number(0, 100)),
         ["llm", "reasoning_effort"] => Ok(Word),
+        ["llm", "structured_output"] => Ok(OneOf(STRUCTURED_OUTPUT)),
         ["llm", "intelligence", level] if level_name(level) => Ok(Text),
         ["llm", "intelligence", "endpoints", level, field] if level_name(level) => match *field {
             "base_uri" => Ok(Url),
@@ -113,6 +117,7 @@ fn kind_of(segments: &[&str]) -> Result<Kind, String> {
             "max_tokens" => Ok(Number(1, 1_000_000)),
             "reasoning_effort" => Ok(Word),
             "protocol" => Ok(OneOf(&["openai", "anthropic"])),
+            "structured_output" => Ok(OneOf(STRUCTURED_OUTPUT)),
             other => Err(format!("'{}' is not a setting of a level endpoint", other)),
         },
         ["roles", name, field] if plain_name(name) => match *field {

@@ -53,6 +53,10 @@ const REMIND_BEFORE_GIVING_UP: std::time::Duration = std::time::Duration::from_s
 
 const PARSE_RETRIES: u32 = 2;
 
+const UNREADABLE_PREVIEW: usize = 400;
+
+const PLAIN_TEXT_NOTE: &str = "answered in plain text; structured output not followed";
+
 const PARSE_CORRECTION: &str = "Your previous answer could not be read as an agent response and \
      was discarded. Answer the same request again. Reply with one JSON object and nothing else: no \
      prose before or after it, no markdown fence. If the last answer was cut off, make this one \
@@ -336,7 +340,9 @@ fn target_for(config: &Config, level: Level, role_model: Option<&str>) -> Reques
     let reasoning_effort = overrides
         .and_then(|e| e.reasoning_effort.as_deref())
         .unwrap_or(&config.llm.reasoning_effort);
-    let structured_output = overrides.and_then(|e| e.structured_output).unwrap_or(true);
+    let structured_output = overrides
+        .and_then(|e| e.structured_output)
+        .unwrap_or(config.llm.structured_output);
     let protocol_raw = overrides
         .and_then(|e| e.protocol.as_deref())
         .unwrap_or(&config.llm.protocol);
@@ -897,7 +903,7 @@ impl Agent {
 
             let drawn_live = ui.streams() && task.depth == 0;
             let reply = tokio::select! {
-                reply = self.ask_until_readable(ui, &built.messages, &target, drawn_live) => reply?,
+                reply = self.ask_until_readable(ui, &task.agent_id, &built.messages, &target, drawn_live) => reply?,
                 _ = async {
                     match &cancel {
                         Some(cancel) => cancel.cancelled().await,
@@ -963,7 +969,7 @@ impl Agent {
             if !reply.response.message.trim().is_empty() && !sent_no_actions(&reply.response) {
                 last_message = reply.response.message.clone();
                 if task.depth == 0 {
-                    if !drawn_live {
+                    if !drawn_live || reply.plain_text {
                         ui.show_response(&reply.response.message).await?;
                     }
                 } else {
@@ -1098,7 +1104,7 @@ impl Agent {
         sent: &[crate::core::task::LlmMessage],
         target: &crate::core::llm::RequestTarget,
         live: bool,
-    ) -> JumabekResult<crate::core::llm::LlmReply> {
+    ) -> Result<crate::core::llm::LlmReply, crate::core::llm::Failed> {
         let client = self.llm.read().await.clone();
 
         if !live {
@@ -1140,6 +1146,7 @@ impl Agent {
     async fn ask_until_readable(
         &self,
         ui: &mut dyn UserInterface,
+        agent_id: &str,
         messages: &[crate::core::task::LlmMessage],
         target: &RequestTarget,
         live: bool,
@@ -1155,21 +1162,67 @@ impl Agent {
                 ));
             }
 
-            match self.ask_once(ui, &sent, target, live).await {
+            let failed = match self.ask_once(ui, &sent, target, live).await {
                 Ok(reply) => return Ok(reply),
-                Err(JumabekError::ParseError(detail)) if attempt < PARSE_RETRIES => {
-                    attempt += 1;
-                    ui.show_status(&format!(
-                        "unreadable answer, asking again ({}/{}): {}",
-                        attempt,
-                        PARSE_RETRIES,
-                        first_line(&detail)
-                    ))
-                    .await?;
-                }
-                Err(e) => return Err(e),
+                Err(failed) => failed,
+            };
+
+            let JumabekError::ParseError(detail) = &failed.error else {
+                return Err(failed.error);
+            };
+
+            self.note_unreadable(agent_id, target, &failed).await;
+
+            if attempt < PARSE_RETRIES {
+                attempt += 1;
+                ui.show_status(&format!(
+                    "unreadable answer, asking again ({}/{}): {}",
+                    attempt,
+                    PARSE_RETRIES,
+                    first_line(detail)
+                ))
+                .await?;
+                continue;
             }
+
+            if let Some(raw) = &failed.raw
+                && let Some(response) = crate::core::llm::plain_text_answer(raw)
+            {
+                self.note(agent_id, EventKind::Status, PLAIN_TEXT_NOTE)
+                    .await;
+                ui.show_status(PLAIN_TEXT_NOTE).await?;
+                return Ok(crate::core::llm::LlmReply {
+                    raw_content: response.message.clone(),
+                    response,
+                    usage: None,
+                    plain_text: true,
+                });
+            }
+
+            return Err(failed.error);
         }
+    }
+
+    async fn note_unreadable(
+        &self,
+        agent_id: &str,
+        target: &RequestTarget,
+        failed: &crate::core::llm::Failed,
+    ) {
+        let raw = failed.raw.as_deref().unwrap_or("");
+        self.note(
+            agent_id,
+            EventKind::Status,
+            &format!(
+                "unreadable answer · protocol {} · mode {} · host {} · model {} · output: {}",
+                target.protocol.id(),
+                failed.mode,
+                target.host(),
+                target.model,
+                raw.chars().take(UNREADABLE_PREVIEW).collect::<String>()
+            ),
+        )
+        .await;
     }
 
     async fn new_task(&self, task_id: &str, request: String) -> TaskObject {
@@ -4687,6 +4740,9 @@ pub use cockpit::Glance;
 
 #[cfg(test)]
 mod mode_tests;
+
+#[cfg(test)]
+mod structured_tests;
 
 #[cfg(test)]
 mod control_tests;

@@ -5,6 +5,8 @@ pub struct Assembler {
     protocol: Protocol,
     pending: String,
     answer: String,
+    arguments: String,
+    call_index: Option<u64>,
     usage: Option<Usage>,
     shown: usize,
     done: bool,
@@ -17,6 +19,8 @@ impl Assembler {
             protocol,
             pending: String::new(),
             answer: String::new(),
+            arguments: String::new(),
+            call_index: None,
             usage: None,
             shown: 0,
             done: false,
@@ -42,7 +46,25 @@ impl Assembler {
             self.take(leftover.trim_end_matches('\r'));
         }
 
-        (self.answer, self.usage)
+        let answer = if self.arguments.is_empty() {
+            self.answer
+        } else {
+            self.arguments
+        };
+
+        (answer, self.usage)
+    }
+
+    pub fn used_tool(&self) -> bool {
+        !self.arguments.is_empty()
+    }
+
+    fn current(&self) -> &str {
+        if self.arguments.is_empty() {
+            &self.answer
+        } else {
+            &self.arguments
+        }
     }
 
     pub fn saw_the_end(&self) -> bool {
@@ -98,15 +120,20 @@ impl Assembler {
             self.answer.push_str(text);
         }
 
-        if let Some(arguments) = delta
-            .get("tool_calls")
-            .and_then(|calls| calls.as_array())
-            .and_then(|calls| calls.first())
-            .and_then(|call| call.get("function"))
-            .and_then(|f| f.get("arguments"))
-            .and_then(|a| a.as_str())
-        {
-            self.answer.push_str(arguments);
+        let calls = delta.get("tool_calls").and_then(|calls| calls.as_array());
+        for call in calls.into_iter().flatten() {
+            let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+            if *self.call_index.get_or_insert(index) != index {
+                continue;
+            }
+
+            if let Some(arguments) = call
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(|a| a.as_str())
+            {
+                self.arguments.push_str(arguments);
+            }
         }
     }
 
@@ -125,10 +152,12 @@ impl Assembler {
                     return;
                 };
 
-                for field in ["text", "partial_json"] {
-                    if let Some(text) = delta.get(field).and_then(|t| t.as_str()) {
-                        self.answer.push_str(text);
-                    }
+                if let Some(text) = delta.get("text").and_then(|t| t.as_str()) {
+                    self.answer.push_str(text);
+                }
+
+                if let Some(partial) = delta.get("partial_json").and_then(|t| t.as_str()) {
+                    self.arguments.push_str(partial);
                 }
             }
 
@@ -150,13 +179,13 @@ impl Assembler {
     }
 
     fn newly_visible(&mut self) -> Option<String> {
-        let whole = visible_message(&self.answer)?;
+        let whole = visible_message(self.current())?;
 
         if whole.len() <= self.shown {
             return None;
         }
 
-        let fresh = whole[self.shown..].to_string();
+        let fresh = whole.get(self.shown..)?.to_string();
         self.shown = whole.len();
         Some(fresh)
     }
@@ -264,6 +293,31 @@ mod tests {
         let a = openai(&[
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"1}\"}}]}}]}\n",
+        ]);
+
+        let (answer, _) = a.finish();
+        assert_eq!(answer, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn tool_arguments_win_over_chatter_and_are_flagged() {
+        let mut a = Assembler::new(Protocol::OpenAi);
+        a.feed("data: {\"choices\":[{\"delta\":{\"content\":\"Sure. \"}}]}\n");
+        a.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"message\\\":\\\"Hel\"}}]}}]}\n");
+        let shown = a.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"lo\\\"}\"}}]}}]}\n");
+
+        assert_eq!(shown.as_deref(), Some("lo"));
+        assert!(a.used_tool());
+        let (answer, _) = a.finish();
+        assert_eq!(answer, r#"{"message":"Hello"}"#);
+    }
+
+    #[test]
+    fn only_the_first_of_several_tool_calls_is_read() {
+        let a = openai(&[
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"b\\\":2}\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n",
         ]);
 
         let (answer, _) = a.finish();

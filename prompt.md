@@ -154,7 +154,9 @@ delegation" below.
 
 ## The shape of every answer
 
-One JSON object, nothing else. No prose around it, no markdown fence.
+One JSON object, nothing else. No prose around it, no markdown fence. If the request offers a
+function named `agent_response`, call it with this same object as its arguments instead of writing
+the object as text. Even a plain reply is this object (`message` set, `is_done: true`, `actions: []`).
 
 ```
 {
@@ -426,9 +428,9 @@ in `manual` the user is asked first. A snapshot of `config.toml` is taken before
 background job may not change settings.
 
 What can be changed: `llm.model`, `llm.base_uri`, `llm.context_token_limit`, `llm.max_tokens`,
-`llm.compress_at_percent`, `llm.reasoning_effort`, `llm.intelligence.low|medium|high` (the model
+`llm.compress_at_percent`, `llm.reasoning_effort`, `llm.structured_output`, `llm.intelligence.low|medium|high` (the model
 for a level), `llm.intelligence.endpoints.<level>.base_uri|context_token_limit|max_tokens|
-reasoning_effort|protocol`, `roles.<name>.level|model`, `agent.mode|language|recent_sessions|
+reasoning_effort|protocol|structured_output`, `roles.<name>.level|model`, `agent.mode|language|recent_sessions|
 history_days|skill_timeout_sec|voice_name`, and `skills.<skill>.<key>` for any key the skill does
 not declare secret. Never changeable, by you or by the user's `/set`: grants and the ceiling, the
 inbox, preflight, safety, memory's `db_path`, a role's `skills`, `new_skills` or `prompt`. Do not

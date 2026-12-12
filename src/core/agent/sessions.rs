@@ -209,7 +209,7 @@ impl Agent {
     async fn cheap_answer(&self, system: &str, user: &str) -> Option<String> {
         let llm = self.llm.read().await.clone();
         let mut target = target_for(&*self.config.read().await, Level::Low, None);
-        target.structured_output = false;
+        target.structured_output = crate::core::llm::StructuredOutput::Off;
 
         match llm.complete(system, user, &target).await {
             Ok(text) if !text.trim().is_empty() => Some(text.trim().to_string()),

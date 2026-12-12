@@ -283,7 +283,7 @@ struct LlmProbe {
     base_uri: String,
     api_key: String,
     protocol: crate::core::llm::Protocol,
-    models: Vec<String>,
+    models: Vec<(String, crate::core::llm::StructuredOutput)>,
 }
 
 fn llm_probes(config: &Config) -> Vec<LlmProbe> {
@@ -295,7 +295,7 @@ fn llm_probes(config: &Config) -> Vec<LlmProbe> {
         base_uri: config.llm.base_uri.clone(),
         api_key: config.api_key.clone(),
         protocol: global_protocol,
-        models: vec![config.llm.model.clone()],
+        models: vec![(config.llm.model.clone(), config.llm.structured_output)],
     }];
 
     if !config.llm.intelligence.enabled() {
@@ -305,6 +305,9 @@ fn llm_probes(config: &Config) -> Vec<LlmProbe> {
     for level in crate::core::intelligence::Level::ALL {
         let overrides = config.llm.intelligence.endpoint(level);
         let model = config.llm.intelligence.model(level).to_string();
+        let structured = overrides
+            .and_then(|e| e.structured_output)
+            .unwrap_or(config.llm.structured_output);
         let base_uri = overrides
             .and_then(|e| e.base_uri.clone())
             .unwrap_or_else(|| config.llm.base_uri.clone());
@@ -320,8 +323,8 @@ fn llm_probes(config: &Config) -> Vec<LlmProbe> {
                 && p.protocol == protocol
         }) {
             Some(existing) => {
-                if !existing.models.contains(&model) {
-                    existing.models.push(model);
+                if !existing.models.iter().any(|(name, _)| *name == model) {
+                    existing.models.push((model, structured));
                 }
             }
             None => probes.push(LlmProbe {
@@ -329,7 +332,7 @@ fn llm_probes(config: &Config) -> Vec<LlmProbe> {
                 base_uri,
                 api_key,
                 protocol,
-                models: vec![model],
+                models: vec![(model, structured)],
             }),
         }
     }
@@ -367,7 +370,7 @@ async fn probe_llm_endpoint(client: &reqwest::Client, probe: &LlmProbe) -> Check
     let endpoint = crate::core::llm::models_endpoint(&probe.base_uri);
     let hint = "point base_uri at any OpenAI- or Anthropic-compatible endpoint (set protocol\n\
                 accordingly): a local runner such as Ollama or LM Studio, Ollama Cloud,\n\
-                OmniRoute, or a provider directly. An endpoint that wants no API key needs\n\
+                a router or proxy, or a provider directly. An endpoint that wants no API key needs\n\
                 none.";
 
     match client
@@ -381,6 +384,7 @@ async fn probe_llm_endpoint(client: &reqwest::Client, probe: &LlmProbe) -> Check
             let missing = probe
                 .models
                 .iter()
+                .map(|(model, _)| model)
                 .filter(|model| !body.contains(model.as_str()))
                 .collect::<Vec<_>>();
 
@@ -388,7 +392,21 @@ async fn probe_llm_endpoint(client: &reqwest::Client, probe: &LlmProbe) -> Check
                 Check::new(
                     Level::Ok,
                     &probe.label,
-                    format!("{} · {}", probe.base_uri, probe.models.join(", ")),
+                    format!(
+                        "{} · {} · protocol {}",
+                        probe.base_uri,
+                        probe
+                            .models
+                            .iter()
+                            .map(|(model, mode)| format!(
+                                "{} (structured_output: {})",
+                                model,
+                                mode.id()
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        probe.protocol.id()
+                    ),
                 )
             } else {
                 Check::new(

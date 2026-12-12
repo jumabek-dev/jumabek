@@ -196,7 +196,7 @@ pub(super) async fn model_serving(
     (format!("http://127.0.0.1:{port}"), seen)
 }
 
-async fn model_that_says(script: Vec<String>) -> String {
+pub(super) async fn model_that_says(script: Vec<String>) -> String {
     model_that_says_noting(script).await.0
 }
 
@@ -248,7 +248,7 @@ fn many_calls_then_done(calls: usize) -> Vec<String> {
     script
 }
 
-async fn agent_in(mode: WorkMode, base_uri: &str) -> (Arc<Agent>, Arc<AtomicUsize>) {
+pub(super) async fn agent_in(mode: WorkMode, base_uri: &str) -> (Arc<Agent>, Arc<AtomicUsize>) {
     agent_with(mode, base_uri, "").await
 }
 

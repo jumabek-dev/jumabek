@@ -8,6 +8,24 @@
   reads with no shell, so plan and watch modes and the reader role can look at files.
   `execute_command` stays non-read-only.
 - `telegram` method `peek` shows watched messages without clearing them (`drain` still clears).
+- `[llm] structured_output = "auto" | "tool" | "json_schema" | "off"` (also per level under
+  `[llm.intelligence.endpoints.<level>]`, and settable with `/set`). `auto` asks for a forced
+  `agent_response` function call first, then a JSON-schema `response_format`, then plain prompting,
+  stepping down when the endpoint refuses or keeps ignoring the parameters; the outcome is
+  remembered per endpoint and model. The old boolean (`false` = `off`) still reads.
+- Every unreadable model answer is recorded as an event with protocol, mode, endpoint host, model
+  and the first 400 characters of the output.
+- `jumabek doctor` shows the structured-output mode of each configured model.
+
+### Fixed
+
+- A model that answers in plain prose instead of the JSON format (common through routers that do
+  not enforce a schema) no longer fails the turn with `[PARSE ERROR]`: after the corrective
+  retries its text is delivered as the final reply, for the main agent and sub-agents alike.
+  Truncated JSON still fails. Quick `complete` calls (query expansion) never send structured
+  parameters.
+- `jumabek update` no longer needs `sha256sum`, `shasum` or `certutil`: the download is checked
+  with a built-in sha256, which fixes "no tool to check the download was found" on macOS.
 
 ### Security
 
@@ -20,11 +38,6 @@
 
 - The skill templates in `docs/writing-skills.md` and `prompt.md` now include
   `ModuleMetadata.settings`; `docs/safety.md` lists the read-only methods of the bundled skills.
-
-### Fixed
-
-- `jumabek update` no longer needs `sha256sum`, `shasum` or `certutil`: the download is checked
-  with a built-in sha256, which fixes "no tool to check the download was found" on macOS.
 
 ## 3.1.0
 

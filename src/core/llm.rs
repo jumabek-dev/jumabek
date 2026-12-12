@@ -11,6 +11,7 @@ use crate::error::{JumabekError, JumabekResult};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_THINKING_BUDGET: u32 = 4096;
+const AGENT_RESPONSE_TOOL: &str = "agent_response";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Protocol {
@@ -36,6 +37,109 @@ impl Protocol {
     }
 }
 
+/// How the agent asks the endpoint for a structured answer.
+///
+/// `Auto` tries a forced tool call, then a JSON-schema response format, then
+/// plain prompting, stepping down only when the endpoint refuses or keeps
+/// ignoring what was asked. The other values pin the starting point (a refusal
+/// still steps down, since the request would fail otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StructuredOutput {
+    #[default]
+    Auto,
+    Tool,
+    JsonSchema,
+    Off,
+}
+
+impl StructuredOutput {
+    pub fn parse(raw: &str) -> Option<StructuredOutput> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "true" => Some(StructuredOutput::Auto),
+            "tool" | "tools" => Some(StructuredOutput::Tool),
+            "json_schema" | "json-schema" | "schema" => Some(StructuredOutput::JsonSchema),
+            "off" | "none" | "false" => Some(StructuredOutput::Off),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            StructuredOutput::Auto => "auto",
+            StructuredOutput::Tool => "tool",
+            StructuredOutput::JsonSchema => "json_schema",
+            StructuredOutput::Off => "off",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            StructuredOutput::Auto | StructuredOutput::Tool => 0,
+            StructuredOutput::JsonSchema => 1,
+            StructuredOutput::Off => 2,
+        }
+    }
+
+    /// The mode actually sent: never `Auto`, and for the anthropic protocol the
+    /// forced tool is the only structured path.
+    fn first_step(self, protocol: Protocol) -> StructuredOutput {
+        match (self, protocol) {
+            (StructuredOutput::Off, _) => StructuredOutput::Off,
+            (StructuredOutput::JsonSchema, Protocol::OpenAi) => StructuredOutput::JsonSchema,
+            _ => StructuredOutput::Tool,
+        }
+    }
+
+    fn step_down(self, protocol: Protocol) -> StructuredOutput {
+        match (self, protocol) {
+            (StructuredOutput::Tool | StructuredOutput::Auto, Protocol::OpenAi) => {
+                StructuredOutput::JsonSchema
+            }
+            _ => StructuredOutput::Off,
+        }
+    }
+}
+
+impl serde::Serialize for StructuredOutput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.id())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StructuredOutput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Text(String),
+        }
+
+        match Raw::deserialize(deserializer)? {
+            Raw::Flag(true) => Ok(StructuredOutput::Auto),
+            Raw::Flag(false) => Ok(StructuredOutput::Off),
+            Raw::Text(text) => StructuredOutput::parse(&text).ok_or_else(|| {
+                D::Error::custom(format!(
+                    "structured_output must be auto, tool, json_schema or off, not '{}'",
+                    text
+                ))
+            }),
+        }
+    }
+}
+
+/// After this many answers in a row that came back unreadable although the
+/// endpoint accepted the structured parameters, the client stops sending them.
+const IGNORED_LIMIT: u32 = 6;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Capability {
+    floor: Option<StructuredOutput>,
+    ignored: u32,
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
@@ -43,7 +147,7 @@ pub struct LlmClient {
     initial_delay_ms: u64,
     cache_markers: std::sync::Arc<std::sync::atomic::AtomicBool>,
     streaming: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    unstructured: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    capabilities: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Capability>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +157,7 @@ pub struct RequestTarget {
     pub endpoint: String,
     pub api_key: String,
     pub reasoning_effort: String,
-    pub structured_output: bool,
+    pub structured_output: StructuredOutput,
     pub max_tokens: u32,
 }
 
@@ -66,21 +170,60 @@ impl RequestTarget {
             endpoint: chat_endpoint(&config.llm.base_uri, protocol),
             api_key: config.api_key.clone(),
             reasoning_effort: config.llm.reasoning_effort.trim().to_string(),
-            structured_output: true,
+            structured_output: config.llm.structured_output,
             max_tokens: config.llm.max_tokens,
         }
     }
+
+    /// Host of the endpoint, for diagnostics. Never includes credentials.
+    pub fn host(&self) -> String {
+        let rest = self
+            .endpoint
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&self.endpoint);
+        let authority = rest.split('/').next().unwrap_or(rest);
+        authority
+            .rsplit('@')
+            .next()
+            .unwrap_or(authority)
+            .to_string()
+    }
 }
 
+#[derive(Debug)]
 pub struct LlmReply {
     pub response: AgentResponse,
     pub raw_content: String,
     pub usage: Option<crate::core::usage::Usage>,
+    pub plain_text: bool,
 }
 
+/// An answer the client could not turn into an agent response, with what is
+/// needed to inspect or salvage it.
+#[derive(Debug)]
+pub struct Failed {
+    pub error: JumabekError,
+    pub raw: Option<String>,
+    pub mode: &'static str,
+}
+
+impl From<JumabekError> for Failed {
+    fn from(error: JumabekError) -> Self {
+        Failed {
+            error,
+            raw: None,
+            mode: "",
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Answer {
     pub content: String,
     pub usage: Option<crate::core::usage::Usage>,
+    pub via_tool: bool,
+    pub mode: StructuredOutput,
 }
 
 pub type Watcher = tokio::sync::mpsc::UnboundedSender<String>;
@@ -99,20 +242,57 @@ impl LlmClient {
             initial_delay_ms: config.llm.retry_initial_delay_ms,
             cache_markers: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             streaming: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            unstructured: std::sync::Arc::default(),
+            capabilities: std::sync::Arc::default(),
         })
     }
 
-    fn lacks_structured_output(&self, target: &RequestTarget) -> bool {
-        self.unstructured
+    /// The structured-output mode that will be sent next to this endpoint and
+    /// model: the configured starting point, lowered by whatever the endpoint
+    /// has already refused or ignored.
+    pub fn mode_for(&self, target: &RequestTarget) -> StructuredOutput {
+        let start = target.structured_output.first_step(target.protocol);
+        let floor = self
+            .capabilities
             .lock()
-            .map(|seen| seen.contains(&structured_key(target)))
-            .unwrap_or(false)
+            .ok()
+            .and_then(|seen| seen.get(&structured_key(target)).and_then(|c| c.floor));
+
+        match floor {
+            Some(floor) if floor.rank() > start.rank() => floor,
+            _ => start,
+        }
     }
 
-    fn note_no_structured_output(&self, target: &RequestTarget) {
-        if let Ok(mut seen) = self.unstructured.lock() {
-            seen.insert(structured_key(target));
+    fn remember_mode(&self, target: &RequestTarget, mode: StructuredOutput) {
+        if let Ok(mut seen) = self.capabilities.lock() {
+            let entry = seen.entry(structured_key(target)).or_default();
+            entry.floor = Some(mode);
+            entry.ignored = 0;
+        }
+    }
+
+    fn judge_structured(&self, target: &RequestTarget, answer: &Answer, readable: bool) {
+        if answer.mode == StructuredOutput::Off {
+            return;
+        }
+
+        let Ok(mut seen) = self.capabilities.lock() else {
+            return;
+        };
+        let entry = seen.entry(structured_key(target)).or_default();
+
+        if readable || answer.via_tool {
+            entry.ignored = 0;
+            return;
+        }
+
+        entry.ignored += 1;
+        let give_up =
+            target.structured_output == StructuredOutput::Auto && entry.ignored >= IGNORED_LIMIT;
+        drop(seen);
+
+        if give_up {
+            self.remember_mode(target, answer.mode.step_down(target.protocol));
         }
     }
 
@@ -120,7 +300,7 @@ impl LlmClient {
         &self,
         messages: &[LlmMessage],
         target: &RequestTarget,
-    ) -> JumabekResult<LlmReply> {
+    ) -> Result<LlmReply, Failed> {
         self.ask_watched(messages, target, None).await
     }
 
@@ -129,14 +309,28 @@ impl LlmClient {
         messages: &[LlmMessage],
         target: &RequestTarget,
         watcher: Option<Watcher>,
-    ) -> JumabekResult<LlmReply> {
+    ) -> Result<LlmReply, Failed> {
         let answer = self.request(messages, target, watcher).await?;
-        let response = parse_agent_response(&answer.content)?;
-        Ok(LlmReply {
-            response,
-            raw_content: json_repair::extract_json_payload(&answer.content),
-            usage: answer.usage,
-        })
+
+        match parse_agent_response(&answer.content) {
+            Ok(response) => {
+                self.judge_structured(target, &answer, true);
+                Ok(LlmReply {
+                    response,
+                    raw_content: json_repair::extract_json_payload(&answer.content),
+                    usage: answer.usage,
+                    plain_text: false,
+                })
+            }
+            Err(error) => {
+                self.judge_structured(target, &answer, false);
+                Err(Failed {
+                    error,
+                    raw: Some(answer.content),
+                    mode: answer.mode.id(),
+                })
+            }
+        }
     }
 
     pub async fn complete(
@@ -149,7 +343,9 @@ impl LlmClient {
             LlmMessage::new("system", system),
             LlmMessage::new("user", user),
         ];
-        Ok(self.request(&messages, target, None).await?.content)
+        let mut plain = target.clone();
+        plain.structured_output = StructuredOutput::Off;
+        Ok(self.request(&messages, &plain, None).await?.content)
     }
 
     async fn request(
@@ -163,9 +359,8 @@ impl LlmClient {
             .load(std::sync::atomic::Ordering::Relaxed);
         let mut flowing = self.streaming.load(std::sync::atomic::Ordering::Relaxed);
         let mut target = target.clone();
-        if target.structured_output && self.lacks_structured_output(&target) {
-            target.structured_output = false;
-        }
+        target.structured_output = self.mode_for(&target);
+        let mut stepped = false;
         let mut body = self.body_for(messages, &target, marking, flowing);
 
         let mut last_error = JumabekError::LlmUnavailable("no attempt was made".to_string());
@@ -180,9 +375,16 @@ impl LlmClient {
             };
 
             match outcome {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => {
+                    if stepped {
+                        self.remember_mode(&target, target.structured_output);
+                    }
+                    return Ok(answer);
+                }
                 Err(AttemptError::Fatal(e))
-                    if marking && refused_the_marker(&e) && !refused_structured_output(&e) =>
+                    if marking
+                        && refused_the_marker(&e)
+                        && (mentions_cache_control(&e) || !refused_structured_output(&e)) =>
                 {
                     self.cache_markers
                         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -200,10 +402,11 @@ impl LlmClient {
                     continue;
                 }
                 Err(AttemptError::Fatal(e))
-                    if target.structured_output && refused_structured_output(&e) =>
+                    if target.structured_output != StructuredOutput::Off
+                        && refused_structured_output(&e) =>
                 {
-                    self.note_no_structured_output(&target);
-                    target.structured_output = false;
+                    target.structured_output = target.structured_output.step_down(target.protocol);
+                    stepped = true;
                     body = self.body_for(messages, &target, marking, flowing);
                     last_error = e;
                     continue;
@@ -276,8 +479,8 @@ impl LlmClient {
         }
 
         if !assembler.saw_any_events() {
-            let content =
-                extract_content(&whole_body, target.protocol).map_err(AttemptError::Retryable)?;
+            let (content, via_tool) =
+                extract_answer(&whole_body, target.protocol).map_err(AttemptError::Retryable)?;
 
             if let Some(watcher) = watcher
                 && let Some(message) = crate::core::stream::visible_message(&content)
@@ -288,10 +491,13 @@ impl LlmClient {
             return Ok(Answer {
                 content,
                 usage: crate::core::usage::parse(&whole_body),
+                via_tool,
+                mode: target.structured_output,
             });
         }
 
         let finished = assembler.saw_the_end();
+        let via_tool = assembler.used_tool();
         let (content, usage) = assembler.finish();
 
         if content.trim().is_empty() {
@@ -309,7 +515,12 @@ impl LlmClient {
             )));
         }
 
-        Ok(Answer { content, usage })
+        Ok(Answer {
+            content,
+            usage,
+            via_tool,
+            mode: target.structured_output,
+        })
     }
 
     async fn send(
@@ -410,9 +621,15 @@ impl LlmClient {
         }
 
         let usage = crate::core::usage::parse(&text);
-        let content = extract_content(&text, target.protocol).map_err(AttemptError::Fatal)?;
+        let (content, via_tool) =
+            extract_answer(&text, target.protocol).map_err(AttemptError::Fatal)?;
 
-        Ok(Answer { content, usage })
+        Ok(Answer {
+            content,
+            usage,
+            via_tool,
+            mode: target.structured_output,
+        })
     }
 }
 
@@ -460,15 +677,32 @@ fn build_openai_body(
         body["reasoning_effort"] = serde_json::Value::String(target.reasoning_effort.clone());
     }
 
-    if target.structured_output {
-        body["response_format"] = serde_json::json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "agent_response",
-                "schema": agent_response_schema(),
-                "strict": true
-            }
-        });
+    match target.structured_output {
+        StructuredOutput::Auto | StructuredOutput::Tool => {
+            body["tools"] = serde_json::json!([{
+                "type": "function",
+                "function": {
+                    "name": AGENT_RESPONSE_TOOL,
+                    "description": "Send your answer for this turn. Every reply goes through this function.",
+                    "parameters": agent_response_schema()
+                }
+            }]);
+            body["tool_choice"] = serde_json::json!({
+                "type": "function",
+                "function": { "name": AGENT_RESPONSE_TOOL }
+            });
+        }
+        StructuredOutput::JsonSchema => {
+            body["response_format"] = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": AGENT_RESPONSE_TOOL,
+                    "schema": agent_response_schema(),
+                    "strict": true
+                }
+            });
+        }
+        StructuredOutput::Off => {}
     }
 
     body
@@ -525,12 +759,12 @@ fn build_anthropic_body(
         }
     }
 
-    if target.structured_output {
+    if target.structured_output != StructuredOutput::Off {
         body["tools"] = serde_json::json!([{
-            "name": "agent_response",
+            "name": AGENT_RESPONSE_TOOL,
             "input_schema": agent_response_schema()
         }]);
-        body["tool_choice"] = serde_json::json!({ "type": "tool", "name": "agent_response" });
+        body["tool_choice"] = serde_json::json!({ "type": "tool", "name": AGENT_RESPONSE_TOOL });
     }
 
     body
@@ -542,15 +776,56 @@ fn structured_key(target: &RequestTarget) -> String {
 
 fn refused_structured_output(error: &JumabekError) -> bool {
     let text = error.to_string().to_lowercase();
-    [
+
+    const TOO_LONG: [&str; 8] = [
+        "context length",
+        "context_length",
+        "maximum context",
+        "reduce the length",
+        "too many tokens",
+        "prompt is too long",
+        "token limit",
+        "context window",
+    ];
+    if TOO_LONG.iter().any(|phrase| text.contains(phrase)) {
+        return false;
+    }
+
+    const NAMED: [&str; 7] = [
         "response_format",
         "json_schema",
         "structured output",
         "structured_output",
         "tool_choice",
-    ]
-    .iter()
-    .any(|word| text.contains(word))
+        "oneof",
+        "unknown name",
+    ];
+    if NAMED.iter().any(|word| text.contains(word)) {
+        return true;
+    }
+
+    const MESSAGE_SHAPE: [&str; 3] = ["messages.", "input should be", "valid string"];
+    if MESSAGE_SHAPE.iter().any(|word| text.contains(word)) {
+        return false;
+    }
+
+    const COMPLAINT: [&str; 7] = [
+        "not supported",
+        "unsupported",
+        "does not support",
+        "invalid",
+        "unknown",
+        "not allowed",
+        "unrecognized",
+    ];
+    ["tool", "function", "schema"]
+        .iter()
+        .any(|word| text.contains(word))
+        && COMPLAINT.iter().any(|word| text.contains(word))
+}
+
+fn mentions_cache_control(error: &JumabekError) -> bool {
+    error.to_string().to_lowercase().contains("cache_control")
 }
 
 fn refused_the_flow(error: &JumabekError) -> bool {
@@ -645,7 +920,7 @@ fn summarise_error_body(body: &str) -> String {
     trimmed.chars().take(300).collect()
 }
 
-fn extract_content(body: &str, protocol: Protocol) -> JumabekResult<String> {
+fn extract_answer(body: &str, protocol: Protocol) -> JumabekResult<(String, bool)> {
     let raw: serde_json::Value = serde_json::from_str(body).map_err(|e| {
         JumabekError::LlmInvalidResponse(format!(
             "provider returned non-JSON: {} — body starts with: {}",
@@ -660,7 +935,7 @@ fn extract_content(body: &str, protocol: Protocol) -> JumabekResult<String> {
     }
 }
 
-fn extract_openai_content(raw: &serde_json::Value, body: &str) -> JumabekResult<String> {
+fn extract_openai_content(raw: &serde_json::Value, body: &str) -> JumabekResult<(String, bool)> {
     let choices = raw.get("choices").and_then(|c| c.as_array());
     let Some(choices) = choices else {
         return Err(JumabekError::LlmInvalidResponse(format!(
@@ -675,16 +950,6 @@ fn extract_openai_content(raw: &serde_json::Value, body: &str) -> JumabekResult<
         ));
     };
 
-    let content = first
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
-
-    if !content.trim().is_empty() {
-        return Ok(content.to_string());
-    }
-
     let tool_arguments = first
         .get("message")
         .and_then(|m| m.get("tool_calls"))
@@ -692,12 +957,26 @@ fn extract_openai_content(raw: &serde_json::Value, body: &str) -> JumabekResult<
         .and_then(|calls| calls.first())
         .and_then(|call| call.get("function"))
         .and_then(|f| f.get("arguments"))
-        .and_then(|a| a.as_str());
+        .and_then(|a| match a {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Object(_) => Some(a.to_string()),
+            _ => None,
+        });
 
     if let Some(arguments) = tool_arguments
         && !arguments.trim().is_empty()
     {
-        return Ok(arguments.to_string());
+        return Ok((arguments, true));
+    }
+
+    let content = first
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+
+    if !content.trim().is_empty() {
+        return Ok((content.to_string(), false));
     }
 
     let finish_reason = first
@@ -710,7 +989,7 @@ fn extract_openai_content(raw: &serde_json::Value, body: &str) -> JumabekResult<
     )))
 }
 
-fn extract_anthropic_content(raw: &serde_json::Value, body: &str) -> JumabekResult<String> {
+fn extract_anthropic_content(raw: &serde_json::Value, body: &str) -> JumabekResult<(String, bool)> {
     let blocks = raw.get("content").and_then(|c| c.as_array());
     let Some(blocks) = blocks else {
         return Err(JumabekError::LlmInvalidResponse(format!(
@@ -728,9 +1007,11 @@ fn extract_anthropic_content(raw: &serde_json::Value, body: &str) -> JumabekResu
             .get("input")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        return serde_json::to_string(&input).map_err(|e| {
-            JumabekError::LlmInvalidResponse(format!("cannot encode tool_use input: {}", e))
-        });
+        return serde_json::to_string(&input)
+            .map(|text| (text, true))
+            .map_err(|e| {
+                JumabekError::LlmInvalidResponse(format!("cannot encode tool_use input: {}", e))
+            });
     }
 
     let text = blocks
@@ -751,7 +1032,19 @@ fn extract_anthropic_content(raw: &serde_json::Value, body: &str) -> JumabekResu
         )));
     }
 
-    Ok(text.to_string())
+    Ok((text.to_string(), false))
+}
+
+/// A model that ignored the structured format and just answered in prose:
+/// the text becomes the final reply, so the user still gets it.
+pub fn plain_text_answer(content: &str) -> Option<AgentResponse> {
+    let message = json_repair::plain_prose(content)?;
+    Some(AgentResponse {
+        message,
+        is_done: true,
+        actions: Vec::new(),
+        topic_changed: None,
+    })
 }
 
 pub fn parse_agent_response(content: &str) -> JumabekResult<AgentResponse> {
@@ -967,6 +1260,10 @@ mod tests {
         assert!(err.contains("max_tokens"), "got: {err}");
     }
 
+    fn extract_content(body: &str, protocol: Protocol) -> JumabekResult<String> {
+        super::extract_answer(body, protocol).map(|(content, _)| content)
+    }
+
     fn target(protocol: Protocol) -> RequestTarget {
         RequestTarget {
             protocol,
@@ -974,7 +1271,7 @@ mod tests {
             endpoint: "http://localhost/x".to_string(),
             api_key: String::new(),
             reasoning_effort: String::new(),
-            structured_output: false,
+            structured_output: StructuredOutput::Off,
             max_tokens: 8192,
         }
     }
@@ -1117,7 +1414,7 @@ mod tests {
     #[test]
     fn anthropic_structured_output_forces_the_agent_response_tool() {
         let mut t = target(Protocol::Anthropic);
-        t.structured_output = true;
+        t.structured_output = StructuredOutput::Auto;
         let body = build_anthropic_body(&[], &t, false);
 
         assert_eq!(body["tool_choice"]["name"], "agent_response");
@@ -1137,14 +1434,18 @@ mod tests {
         )));
     }
 
-    async fn serving_no_structured_output() -> (String, std::sync::Arc<std::sync::Mutex<Vec<bool>>>)
-    {
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    async fn serving(
+        handle: impl Fn(&serde_json::Value) -> (u16, serde_json::Value) + Send + Sync + 'static,
+    ) -> (String, Seen) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+        let seen: Seen = Default::default();
         let noted = std::sync::Arc::clone(&seen);
+        let handle = std::sync::Arc::new(handle);
 
         tokio::spawn(async move {
             loop {
@@ -1152,6 +1453,7 @@ mod tests {
                     return;
                 };
                 let noted = std::sync::Arc::clone(&noted);
+                let handle = std::sync::Arc::clone(&handle);
 
                 tokio::spawn(async move {
                     let mut received = Vec::new();
@@ -1178,25 +1480,17 @@ mod tests {
                         }
                     }
 
-                    let structured = String::from_utf8_lossy(&received).contains("response_format");
-                    noted.lock().unwrap().push(structured);
+                    let text = String::from_utf8_lossy(&received).to_string();
+                    let request: serde_json::Value = text
+                        .split_once("\r\n\r\n")
+                        .and_then(|(_, body)| serde_json::from_str(body).ok())
+                        .unwrap_or_default();
+                    noted.lock().unwrap().push(request.clone());
 
-                    let (status, body) = if structured {
-                        (
-                            "400 Bad Request",
-                            serde_json::json!({"error": {"message":
-                                "response_format is not supported by this provider"}}),
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            serde_json::json!({"choices": [{"message": {"role": "assistant",
-                                "content": "{\"message\":\"hi\",\"is_done\":true,\"actions\":[]}"}}]}),
-                        )
-                    };
+                    let (status, body) = handle(&request);
                     let body = body.to_string();
                     let reply = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status} Whatever\r\nContent-Type: application/json\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -1208,32 +1502,326 @@ mod tests {
         (format!("http://127.0.0.1:{port}/v1/chat/completions"), seen)
     }
 
-    #[tokio::test]
-    async fn a_rejected_structured_output_request_is_retried_without_it() {
-        let (endpoint, seen) = serving_no_structured_output().await;
+    const ANSWER: &str = "{\"message\":\"hi\",\"is_done\":true,\"actions\":[]}";
+
+    fn says(content: &str) -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content}}]}),
+        )
+    }
+
+    fn calls_the_tool(arguments: &str) -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": null,
+                "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "agent_response", "arguments": arguments}}]}}]}),
+        )
+    }
+
+    fn refuses(message: &str) -> (u16, serde_json::Value) {
+        (400, serde_json::json!({"error": {"message": message}}))
+    }
+
+    fn modes(seen: &Seen) -> Vec<&'static str> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                if r.get("tools").is_some() {
+                    "tool"
+                } else if r.get("response_format").is_some() {
+                    "json_schema"
+                } else {
+                    "off"
+                }
+            })
+            .collect()
+    }
+
+    fn client() -> LlmClient {
         let config: Config = toml::from_str(
             "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://x'\nretry_max_retries = 1\n[agent]\n",
         )
         .expect("the test config did not parse");
-        let client = LlmClient::new(&config).unwrap();
+        LlmClient::new(&config).unwrap()
+    }
+
+    fn asking(endpoint: String, mode: StructuredOutput) -> RequestTarget {
         let mut asking = target(Protocol::OpenAi);
         asking.endpoint = endpoint;
-        asking.structured_output = true;
-        let messages = vec![LlmMessage::new("user", "hi")];
+        asking.structured_output = mode;
+        asking
+    }
 
-        let answer = client
-            .request(&messages, &asking, None)
-            .await
-            .expect("the refusal was passed on instead of being worked around");
-        assert!(answer.content.contains("\"is_done\":true"));
-        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
+    fn hello() -> Vec<LlmMessage> {
+        vec![LlmMessage::new("user", "hi")]
+    }
 
-        client.request(&messages, &asking, None).await.unwrap();
+    #[test]
+    fn structured_output_reads_its_four_values_and_the_old_flag() {
+        let read = |text: &str| {
+            toml::from_str::<std::collections::HashMap<String, StructuredOutput>>(text)
+        };
+
+        for (word, expected) in [
+            ("auto", StructuredOutput::Auto),
+            ("tool", StructuredOutput::Tool),
+            ("json_schema", StructuredOutput::JsonSchema),
+            ("off", StructuredOutput::Off),
+        ] {
+            let parsed = read(&format!("m = '{word}'")).unwrap();
+            assert_eq!(parsed["m"], expected);
+        }
+        assert_eq!(read("m = false").unwrap()["m"], StructuredOutput::Off);
+        assert_eq!(read("m = true").unwrap()["m"], StructuredOutput::Auto);
+        assert!(read("m = 'sometimes'").is_err());
+    }
+
+    #[test]
+    fn the_openai_tool_mode_sends_the_schema_as_a_forced_function() {
+        let mut t = target(Protocol::OpenAi);
+        t.structured_output = StructuredOutput::Tool;
+        let body = build_openai_body(&hello(), &t, false);
+
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "agent_response");
         assert_eq!(
-            *seen.lock().unwrap(),
-            vec![true, false, false],
-            "an endpoint that refused the schema was asked with it again"
+            body["tools"][0]["function"]["parameters"],
+            agent_response_schema()
         );
+        assert_eq!(body["tool_choice"]["function"]["name"], "agent_response");
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn json_schema_and_off_modes_send_what_they_name() {
+        let mut t = target(Protocol::OpenAi);
+        t.structured_output = StructuredOutput::JsonSchema;
+        let body = build_openai_body(&hello(), &t, false);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert!(body.get("tools").is_none());
+
+        t.structured_output = StructuredOutput::Off;
+        let body = build_openai_body(&hello(), &t, false);
+        assert!(body.get("tools").is_none() && body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn a_tool_call_is_read_in_preference_to_stray_content() {
+        let body = calls_the_tool(ANSWER).1.to_string();
+        let (content, via_tool) = extract_answer(&body, Protocol::OpenAi).unwrap();
+        assert!(via_tool);
+        assert_eq!(content, ANSWER);
+
+        let body = says("just words").1.to_string();
+        let (content, via_tool) = extract_answer(&body, Protocol::OpenAi).unwrap();
+        assert!(!via_tool);
+        assert_eq!(content, "just words");
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_answer_over_http_becomes_an_agent_response() {
+        let (endpoint, seen) = serving(|_| calls_the_tool(ANSWER)).await;
+        let client = client();
+
+        let reply = client
+            .ask_as(&hello(), &asking(endpoint, StructuredOutput::Auto))
+            .await
+            .expect("the tool call was not read");
+
+        assert_eq!(reply.response.message, "hi");
+        assert_eq!(modes(&seen), vec!["tool"]);
+    }
+
+    #[tokio::test]
+    async fn content_in_place_of_a_tool_call_is_still_parsed() {
+        let (endpoint, _) = serving(|_| says(ANSWER)).await;
+        let reply = client()
+            .ask_as(&hello(), &asking(endpoint, StructuredOutput::Tool))
+            .await
+            .expect("the content was not read");
+        assert_eq!(reply.response.message, "hi");
+    }
+
+    #[tokio::test]
+    async fn auto_falls_back_from_tools_to_json_schema_and_remembers() {
+        let (endpoint, seen) = serving(|request| {
+            if request.get("tools").is_some() {
+                refuses("tools are not supported by this model")
+            } else {
+                says(ANSWER)
+            }
+        })
+        .await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Auto);
+
+        client.request(&hello(), &target, None).await.unwrap();
+        client.request(&hello(), &target, None).await.unwrap();
+
+        assert_eq!(modes(&seen), vec!["tool", "json_schema", "json_schema"]);
+        assert_eq!(client.mode_for(&target), StructuredOutput::JsonSchema);
+    }
+
+    #[tokio::test]
+    async fn auto_falls_back_to_off_when_both_are_refused_and_remembers() {
+        let (endpoint, seen) = serving(|request| {
+            if request.get("tools").is_some() {
+                refuses("tool_choice is not supported")
+            } else if request.get("response_format").is_some() {
+                refuses("response_format json_schema is not supported")
+            } else {
+                says(ANSWER)
+            }
+        })
+        .await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Auto);
+
+        client.request(&hello(), &target, None).await.unwrap();
+        client.request(&hello(), &target, None).await.unwrap();
+
+        assert_eq!(modes(&seen), vec!["tool", "json_schema", "off", "off"]);
+        assert_eq!(client.mode_for(&target), StructuredOutput::Off);
+    }
+
+    #[tokio::test]
+    async fn a_schema_the_endpoint_rejects_walks_the_same_chain() {
+        let (endpoint, seen) = serving(|request| {
+            if request.get("tools").is_some() {
+                refuses("Invalid JSON payload received. Unknown name \"const\" at 'tools'")
+            } else {
+                says(ANSWER)
+            }
+        })
+        .await;
+        client()
+            .request(&hello(), &asking(endpoint, StructuredOutput::Auto), None)
+            .await
+            .unwrap();
+        assert_eq!(modes(&seen), vec!["tool", "json_schema"]);
+    }
+
+    #[tokio::test]
+    async fn a_context_overflow_does_not_cost_the_endpoint_its_tool_mode() {
+        let (endpoint, _) = serving(|_| {
+            refuses(
+                "This model's maximum context length is 8192 tokens. However, your messages \
+                 resulted in 9000 tokens (8000 in the messages, 1000 in the functions). \
+                 Please reduce the length of the messages or functions.",
+            )
+        })
+        .await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Auto);
+
+        client.request(&hello(), &target, None).await.unwrap_err();
+        assert_eq!(client.mode_for(&target), StructuredOutput::Tool);
+    }
+
+    #[tokio::test]
+    async fn a_lower_mode_that_also_fails_records_nothing() {
+        let (endpoint, seen) = serving(|request| {
+            if request.get("tools").is_some() {
+                refuses("tools are not supported")
+            } else {
+                (500, serde_json::json!({"error": {"message": "boom"}}))
+            }
+        })
+        .await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Auto);
+
+        client.request(&hello(), &target, None).await.unwrap_err();
+        assert_eq!(modes(&seen), vec!["tool", "json_schema"]);
+        assert_eq!(client.mode_for(&target), StructuredOutput::Tool);
+    }
+
+    #[test]
+    fn a_marker_rejection_naming_a_tool_variant_is_not_a_structured_output_refusal() {
+        let pydantic = JumabekError::LlmUnavailable(
+            "400: messages.1.content: Input should be a valid string or a list; tool_use invalid"
+                .to_string(),
+        );
+        assert!(!refused_structured_output(&pydantic));
+        assert!(refused_the_marker(&pydantic));
+
+        let named = JumabekError::LlmUnavailable(
+            "400: messages.0.content.0.tool_use: cache_control is invalid".to_string(),
+        );
+        assert!(refused_the_marker(&named) && mentions_cache_control(&named));
+    }
+
+    #[tokio::test]
+    async fn memory_is_kept_per_endpoint_and_model() {
+        let (endpoint, _) = serving(|request| {
+            if request.get("tools").is_some() {
+                refuses("tools are not supported")
+            } else {
+                says(ANSWER)
+            }
+        })
+        .await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Auto);
+        client.request(&hello(), &target, None).await.unwrap();
+
+        let mut other = target.clone();
+        other.model = "another".to_string();
+        assert_eq!(client.mode_for(&other), StructuredOutput::Tool);
+        assert_eq!(client.mode_for(&target), StructuredOutput::JsonSchema);
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_keeps_ignoring_the_parameters_is_stepped_down() {
+        let (endpoint, seen) = serving(|_| says("Плату вижу, но картинки пока нет.")).await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Auto);
+
+        for _ in 0..IGNORED_LIMIT {
+            let failed = client.ask_as(&hello(), &target).await.unwrap_err();
+            assert!(matches!(failed.error, JumabekError::ParseError(_)));
+            assert_eq!(failed.mode, "tool");
+        }
+        assert_eq!(client.mode_for(&target), StructuredOutput::JsonSchema);
+
+        client.ask_as(&hello(), &target).await.unwrap_err();
+        assert_eq!(modes(&seen).last(), Some(&"json_schema"));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_mode_is_not_stepped_down_for_being_ignored() {
+        let (endpoint, _) = serving(|_| says("words only")).await;
+        let client = client();
+        let target = asking(endpoint, StructuredOutput::Tool);
+
+        for _ in 0..IGNORED_LIMIT + 2 {
+            client.ask_as(&hello(), &target).await.unwrap_err();
+        }
+        assert_eq!(client.mode_for(&target), StructuredOutput::Tool);
+    }
+
+    #[test]
+    fn prose_becomes_a_final_answer_but_json_never_does() {
+        let reply = plain_text_answer("Плату вижу, но картинки пока нет.").unwrap();
+        assert_eq!(reply.message, "Плату вижу, но картинки пока нет.");
+        assert!(reply.is_done && reply.actions.is_empty());
+
+        assert!(plain_text_answer("").is_none());
+        assert!(plain_text_answer("<think>hm</think>").is_none());
+        assert!(plain_text_answer(r#"{"message":"half a sen"#).is_none());
+        assert!(plain_text_answer("```json\n{\"message\":\"half").is_none());
+        assert!(plain_text_answer(r#"Here you go: {"message":"x","oops":"#).is_none());
+        assert!(plain_text_answer(r#"{"message":"fine"}"#).is_none());
+    }
+
+    #[test]
+    fn the_host_in_a_diagnostic_never_carries_credentials() {
+        let mut t = target(Protocol::OpenAi);
+        t.endpoint = "https://user:secret@router.example:8443/v1/chat/completions".to_string();
+        assert_eq!(t.host(), "router.example:8443");
     }
 
     #[test]

@@ -20,6 +20,13 @@ context_token_limit = 200000
 compress_at_percent = 70
 retry_max_retries = 3
 retry_initial_delay_ms = 1000
+# How the answer is requested in a machine-readable shape: "auto" (try a forced
+# `agent_response` function call, then a JSON-schema response_format, then plain
+# prompting, stepping down only when the endpoint refuses or keeps ignoring it),
+# "tool", "json_schema" or "off". Levels may override it under
+# [llm.intelligence.endpoints.<level>]. Works the same with any OpenAI- or
+# Anthropic-compatible endpoint, including routers and proxies.
+structured_output = "auto"
 
 # Ollama on the desktop, for when it is wanted again. It listens on 11434, not
 # 20128 — nothing is on 20128 over there. `reasoning_effort = "none"` is what

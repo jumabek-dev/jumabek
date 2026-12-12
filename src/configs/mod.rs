@@ -126,6 +126,8 @@ pub struct LlmSection {
     pub reasoning_effort: String,
     #[serde(default)]
     pub protocol: String,
+    #[serde(default)]
+    pub structured_output: crate::core::llm::StructuredOutput,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     #[serde(default)]
@@ -153,7 +155,7 @@ pub struct LevelEndpoint {
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
-    pub structured_output: Option<bool>,
+    pub structured_output: Option<crate::core::llm::StructuredOutput>,
     #[serde(default)]
     pub context_token_limit: Option<u32>,
     #[serde(default)]

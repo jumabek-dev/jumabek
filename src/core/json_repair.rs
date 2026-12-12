@@ -62,6 +62,37 @@ pub fn looks_truncated(content: &str) -> bool {
     has_open && extract_braced_substring(trimmed).is_none()
 }
 
+/// The text of an answer that carries no JSON at all: not empty, not an
+/// attempt at an object or array (finished or cut off), and not prose that
+/// trails into an unclosed brace. Reasoning blocks are dropped.
+pub fn plain_prose(content: &str) -> Option<String> {
+    let text = strip_reasoning(content.trim()).trim();
+
+    if text.is_empty() || text.starts_with('{') || text.starts_with('[') {
+        return None;
+    }
+
+    if text.starts_with("```") && strip_code_fence(text).trim_start().starts_with(['{', '[']) {
+        return None;
+    }
+
+    if looks_truncated(text) {
+        return None;
+    }
+
+    if let Some(candidate) = extract_braced_substring(text)
+        && candidate.starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(&escape_raw_control_chars_in_strings(
+            &candidate,
+        ))
+        .is_ok_and(|value| value.is_object())
+    {
+        return None;
+    }
+
+    Some(text.to_string())
+}
+
 fn strip_reasoning(text: &str) -> &str {
     const BLOCKS: [(&str, &str); 3] = [
         ("<think>", "</think>"),
