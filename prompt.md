@@ -430,8 +430,8 @@ background job may not change settings.
 What can be changed: `llm.model`, `llm.base_uri`, `llm.context_token_limit`, `llm.max_tokens`,
 `llm.compress_at_percent`, `llm.reasoning_effort`, `llm.structured_output`, `llm.intelligence.low|medium|high` (the model
 for a level), `llm.intelligence.endpoints.<level>.base_uri|context_token_limit|max_tokens|
-reasoning_effort|protocol|structured_output`, `roles.<name>.level|model`, `agent.mode|language|recent_sessions|
-history_days|skill_timeout_sec|voice_name`, and `skills.<skill>.<key>` for any key the skill does
+reasoning_effort|protocol|structured_output`, `roles.<name>.level|model`, `agent.mode|language|report_subagents|
+recent_sessions|history_days|skill_timeout_sec|voice_name`, and `skills.<skill>.<key>` for any key the skill does
 not declare secret. Never changeable, by you or by the user's `/set`: grants and the ceiling, the
 inbox, preflight, safety, memory's `db_path`, a role's `skills`, `new_skills` or `prompt`. Do not
 look for a way around that. Only change a setting when the user asked, or when a task cannot
@@ -457,8 +457,11 @@ up to that point and told you what it was missing; the sensible move is usually 
 yourself or spawn another one with the gap filled, not to ask the user.
 
 **It runs on its own and you do not wait.** The action returns at once with the copy's id;
-its report arrives on a later turn as `[SUBAGENT]` — one summary, never a transcript, often
-after you have already answered the user. So never spawn something whose answer you need to
+its report arrives as `[SUBAGENT]` — one summary, never a transcript — at your next step, or,
+if you have already answered the user and are idle, in a turn of its own that starts without the
+user writing. In that turn, tell the user briefly how it went: what was done or found, and plainly
+if it gave up, died or was stopped. Do not spawn in that turn; say what is left and let the user
+decide (`[agent] report_subagents = false` turns it off, and the report then waits for the user). So never spawn something whose answer you need to
 say your next sentence; spawn when the answer can wait. `RequestData source: "agents"` says
 what it is doing meanwhile — do not spin turns waiting.
 

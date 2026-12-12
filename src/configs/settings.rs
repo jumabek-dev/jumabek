@@ -27,6 +27,7 @@ pub const ALLOWED: &[&str] = &[
     "roles.<name>.<level|model>",
     "agent.mode",
     "agent.language",
+    "agent.report_subagents",
     "agent.recent_sessions",
     "agent.history_days",
     "agent.skill_timeout_sec",
@@ -46,6 +47,7 @@ pub const SHOWN: &[&str] = &[
     "llm.intelligence.high",
     "agent.mode",
     "agent.language",
+    "agent.report_subagents",
     "agent.recent_sessions",
     "agent.history_days",
     "agent.skill_timeout_sec",
@@ -59,6 +61,7 @@ enum Kind {
     Word,
     Url,
     Number(u64, u64),
+    Bool,
     OneOf(&'static [&'static str]),
     Mode,
     Tier,
@@ -131,6 +134,7 @@ fn kind_of(segments: &[&str]) -> Result<Kind, String> {
         },
         ["agent", "mode"] => Ok(Mode),
         ["agent", "language"] => Ok(Word),
+        ["agent", "report_subagents"] => Ok(Bool),
         ["agent", "recent_sessions"] => Ok(Number(0, 50)),
         ["agent", "history_days"] => Ok(Number(0, 3650)),
         ["agent", "skill_timeout_sec"] => Ok(Number(1, 86_400)),
@@ -214,6 +218,15 @@ pub fn check(path: &str, value: &str) -> Result<Change, String> {
                 return Err(format!("{} must be between {} and {}", path, min, max));
             }
             (number.to_string(), number.to_string())
+        }
+        Kind::Bool => {
+            let lowered = value.to_ascii_lowercase();
+            let on = match lowered.as_str() {
+                "true" | "on" | "yes" => true,
+                "false" | "off" | "no" => false,
+                _ => return Err(format!("{} must be true or false", path)),
+            };
+            (on.to_string(), on.to_string())
         }
         Kind::OneOf(options) => {
             let lowered = value.to_ascii_lowercase();

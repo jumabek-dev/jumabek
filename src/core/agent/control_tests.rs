@@ -2221,3 +2221,325 @@ async fn a_sub_of_the_attended_root_may_still_decide_for_its_child() {
 
     assert!(!sub.unattended && said.contains("[DECIDED]"), "{said}");
 }
+
+#[derive(Clone, Default)]
+struct Heard(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl crate::core::scheduler::Notifier for Heard {
+    fn notify(&self, text: String) {
+        self.0.lock().unwrap().push(text);
+    }
+}
+
+impl Heard {
+    fn all(&self) -> String {
+        self.0.lock().unwrap().join("\n")
+    }
+}
+
+async fn listening(rig: &Rig) -> Heard {
+    let heard = Heard::default();
+    rig.agent.answer_urgent_notes(Arc::new(heard.clone()));
+    heard
+}
+
+async fn quiet_for_a_while(rig: &Rig) {
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let _ = rig;
+}
+
+async fn unread_reports(rig: &Rig) -> usize {
+    rig.agent
+        .mailbox
+        .pending(&rig.agent.session_id)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|mail| mail.kind == MailKind::ChildReport)
+        .count()
+}
+
+#[tokio::test]
+async fn an_idle_root_tells_the_user_when_its_sub_agent_finishes() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("The doer is done: ALL-GOOD")]),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    spawn_doer(&rig, "tidy the desk").await;
+
+    until("the root to tell the user", || heard.all().contains("ALL-GOOD")).await;
+    let asked = rig.asked("high-m");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("[SUBAGENT]") && asked[0].contains("tidy the desk"),
+        "{}",
+        asked[0]
+    );
+    assert_eq!(unread_reports(&rig).await, 0);
+}
+
+#[tokio::test]
+async fn two_sub_agents_finishing_together_are_told_in_one_turn() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("Both are done")]),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    let root = task_as(&rig.agent, roles::ORCHESTRATOR).await;
+    for errand in ["first errand", "second errand"] {
+        say(
+            &rig,
+            &root,
+            ActionType::SpawnAgent {
+                task: errand.to_string(),
+                reason: String::new(),
+                role: "doer".to_string(),
+            },
+        )
+        .await;
+    }
+
+    until("the root to tell the user", || {
+        heard.all().contains("Both are done")
+    })
+    .await;
+    quiet_for_a_while(&rig).await;
+
+    let asked = rig.asked("high-m");
+    assert_eq!(asked.len(), 1, "one turn per report: {asked:?}");
+    assert!(
+        asked[0].contains("first errand") && asked[0].contains("second errand"),
+        "{}",
+        asked[0]
+    );
+}
+
+#[tokio::test]
+async fn a_busy_root_reads_the_report_at_its_next_checkpoint_without_a_turn_of_its_own() {
+    let rig = rig(vec![
+        (
+            "high-m",
+            vec![
+                spawn_a("doer", "quick errand"),
+                wait_at_the_gate("waiting"),
+                only_says("Finished, and the doer too"),
+            ],
+        ),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    let agent = Arc::clone(&rig.agent);
+    let turn = tokio::spawn(async move {
+        agent
+            .handle(&mut Ui::saying(true), "go".to_string())
+            .await
+            .unwrap();
+    });
+
+    until("the root to wait at the gate", || rig.gate.started() == 1).await;
+    until("the doer to be done", || rig.asked("medium-m").len() == 1).await;
+    quiet_for_a_while(&rig).await;
+    assert_eq!(rig.asked("high-m").len(), 2, "a turn started while busy");
+
+    rig.gate.open(1);
+    turn.await.unwrap();
+    quiet_for_a_while(&rig).await;
+
+    let asked = rig.asked("high-m");
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(asked[2].contains("[SUBAGENT]"), "{}", asked[2]);
+    assert!(!heard.all().contains("Finished"), "{}", heard.all());
+    assert_eq!(unread_reports(&rig).await, 0);
+}
+
+#[tokio::test]
+async fn a_report_turn_cannot_start_new_sub_agents() {
+    let rig = rig(vec![
+        (
+            "high-m",
+            vec![spawn_a("doer", "again"), only_says("Nothing more to start")],
+        ),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    spawn_doer(&rig, "first and only").await;
+
+    until("the root to tell the user", || {
+        heard.all().contains("Nothing more to start")
+    })
+    .await;
+    quiet_for_a_while(&rig).await;
+
+    let asked = rig.asked("high-m");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[1].contains("[SUBAGENT ERROR]"), "{}", asked[1]);
+    assert_eq!(rig.asked("medium-m").len(), 1, "a second agent started");
+}
+
+#[tokio::test]
+async fn report_turns_in_a_row_are_capped_until_the_user_speaks() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("Told")]),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+    rig.agent
+        .report_turns
+        .store(control::MAX_REPORT_TURNS, Ordering::SeqCst);
+
+    let (_, child) = spawn_doer(&rig, "one too many").await;
+    until_over(&rig.agent, &child).await;
+    quiet_for_a_while(&rig).await;
+
+    assert!(rig.asked("high-m").is_empty());
+    assert_eq!(unread_reports(&rig).await, 1);
+
+    rig.agent
+        .handle(&mut Ui::saying(true), "hello".to_string())
+        .await
+        .unwrap();
+    assert_eq!(rig.agent.report_turns.load(Ordering::SeqCst), 0);
+    let asked = rig.asked("high-m");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("[SUBAGENT]"), "{}", asked[0]);
+    assert_eq!(unread_reports(&rig).await, 0);
+    assert!(heard.all().is_empty(), "{}", heard.all());
+}
+
+#[tokio::test]
+async fn with_reporting_switched_off_the_report_waits_for_the_user() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("Told")]),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    rig.agent.config.write().await.agent.report_subagents = false;
+    let _heard = listening(&rig).await;
+
+    let (_, child) = spawn_doer(&rig, "quietly").await;
+    until_over(&rig.agent, &child).await;
+    quiet_for_a_while(&rig).await;
+
+    assert!(rig.asked("high-m").is_empty());
+    assert_eq!(unread_reports(&rig).await, 1);
+}
+
+#[tokio::test]
+async fn a_stopped_sub_agent_is_reported_to_the_user_too() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("The doer was stopped")]),
+        ("medium-m", vec![wait_at_the_gate("starting"), finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    let (root, child) = spawn_doer(&rig, "slow errand").await;
+    until("the doer to be inside its skill call", || {
+        rig.gate.started() == 1
+    })
+    .await;
+    say(&rig, &root, ActionType::StopAgent { agent_id: child }).await;
+
+    until("the root to tell the user", || {
+        heard.all().contains("The doer was stopped")
+    })
+    .await;
+    let asked = rig.asked("high-m");
+    assert!(asked[0].contains("was stopped"), "{}", asked[0]);
+}
+
+#[tokio::test]
+async fn a_sub_agent_that_gave_up_is_reported_to_the_user_too() {
+    let stuck = serde_json::json!({ "message": "I am stuck", "is_done": false, "actions": [] })
+        .to_string();
+    let rig = rig(vec![
+        ("high-m", vec![only_says("The doer failed")]),
+        ("medium-m", vec![stuck]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    spawn_doer(&rig, "hopeless errand").await;
+
+    until("the root to tell the user", || {
+        heard.all().contains("The doer failed")
+    })
+    .await;
+    let asked = rig.asked("high-m");
+    assert!(
+        asked[0].contains("[SUBAGENT]")
+            && (asked[0].contains("did NOT finish") || asked[0].contains("died")),
+        "{}",
+        asked[0]
+    );
+}
+
+#[tokio::test]
+async fn a_report_turn_leaves_no_said_row_for_its_own_prompt_in_the_chat() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("The doer is done: CHAT-REPLY")]),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    spawn_doer(&rig, "tidy the desk").await;
+    until("the root to tell the user", || {
+        heard.all().contains("CHAT-REPLY")
+    })
+    .await;
+    quiet_for_a_while(&rig).await;
+
+    let page = rig.agent.memory().chat_before(None, 20).await.unwrap();
+    assert!(
+        page.rows
+            .iter()
+            .all(|row| row.kind != crate::memory::chat::Kind::Said),
+        "{:?}",
+        page.rows
+    );
+    assert!(
+        page.rows
+            .iter()
+            .any(|row| row.kind == crate::memory::chat::Kind::Reply
+                && row.text.contains("CHAT-REPLY")),
+        "{:?}",
+        page.rows
+    );
+}
+
+#[tokio::test]
+async fn a_user_turn_that_reads_the_reports_first_leaves_nothing_for_a_report_turn() {
+    let rig = rig(vec![
+        ("high-m", vec![only_says("Told")]),
+        ("medium-m", vec![finished()]),
+    ])
+    .await;
+    let heard = listening(&rig).await;
+
+    let held = rig.agent.root_turn.lock().await;
+    let (_, child) = spawn_doer(&rig, "raced").await;
+    until_over(&rig.agent, &child).await;
+    quiet_for_a_while(&rig).await;
+
+    rig.agent
+        .mailbox
+        .take_kinds(&rig.agent.session_id, &[MailKind::ChildReport])
+        .await
+        .unwrap();
+    drop(held);
+    quiet_for_a_while(&rig).await;
+
+    assert!(rig.asked("high-m").is_empty(), "a report turn ran on nothing");
+    assert!(heard.all().is_empty(), "{}", heard.all());
+}

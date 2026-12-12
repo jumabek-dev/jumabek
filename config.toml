@@ -102,6 +102,10 @@ voice_name = "Microsoft Irina Desktop"
 language = "ru"
 # How many earlier topics (title + one line) a new session is told about.
 recent_sessions = 5
+# When a sub-agent finishes while the main agent is idle, the main agent takes a short turn
+# of its own to tell you the outcome (unattended: in manual mode a command needing
+# confirmation is refused there). false: the report waits until you next write.
+report_subagents = true
 
 [preflight]
 enabled = true

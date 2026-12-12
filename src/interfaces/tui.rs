@@ -274,9 +274,21 @@ impl UserInterface for TuiUi {
 
 struct CockpitNotifier {
     screen: UnboundedSender<Incoming>,
+    speaker: Speaker,
 }
 
 impl Notifier for CockpitNotifier {
+    fn reply(&self, text: String) {
+        let _ = self
+            .screen
+            .send(Incoming::Event(Event::Say(text.clone())));
+        if let Ok(guard) = self.speaker.lock()
+            && let Some(speaker) = guard.as_ref()
+        {
+            let _ = speaker.send(crate::interfaces::markdown::to_speech(&text));
+        }
+    }
+
     fn notify(&self, text: String) {
         let text = text.replace('\u{7}', "");
         let text = text.trim_end();
@@ -304,6 +316,7 @@ impl Pending {
     pub fn notifier(&self) -> Arc<dyn Notifier> {
         Arc::new(CockpitNotifier {
             screen: self.screen.clone(),
+            speaker: Arc::clone(&self.speaker),
         })
     }
 
@@ -1485,6 +1498,7 @@ mod tests {
         let mut incoming = pending.incoming;
         let notifier = CockpitNotifier {
             screen: pending.screen,
+            speaker: pending.speaker,
         };
         notifier.notify("\u{7}  ? abcd the doer wants to run it".to_string());
         notifier.notify("   ".to_string());
@@ -1497,6 +1511,22 @@ mod tests {
             _ => panic!("the line never reached the screen"),
         }
         assert!(incoming.try_recv().is_err(), "an empty line was shown");
+    }
+
+    #[test]
+    fn the_agent_speaking_for_itself_reaches_the_cockpit_as_a_reply() {
+        let (_ui, pending) = channel();
+        let mut incoming = pending.incoming;
+        let notifier = CockpitNotifier {
+            screen: pending.screen,
+            speaker: pending.speaker,
+        };
+        notifier.reply("The doer is done.".to_string());
+
+        match incoming.try_recv() {
+            Ok(Incoming::Event(Event::Say(text))) => assert_eq!(text, "The doer is done."),
+            _ => panic!("the reply did not arrive as a reply"),
+        }
     }
 
     #[tokio::test]

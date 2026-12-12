@@ -381,6 +381,7 @@ pub struct Agent {
     events: EventLog,
     urgent: tokio::sync::Notify,
     root_turn: tokio::sync::Mutex<()>,
+    report_turns: std::sync::atomic::AtomicU32,
     restoring: Arc<tokio::sync::RwLock<()>>,
     board: crate::core::board::Board,
     questions: crate::core::questions::Questions,
@@ -445,6 +446,7 @@ impl Agent {
             events,
             urgent: tokio::sync::Notify::new(),
             root_turn: tokio::sync::Mutex::new(()),
+            report_turns: std::sync::atomic::AtomicU32::new(0),
             restoring: Arc::new(tokio::sync::RwLock::new(())),
             board,
             questions,
@@ -704,11 +706,36 @@ impl Agent {
     }
 
     pub async fn handle(&self, ui: &mut dyn UserInterface, request: String) -> JumabekResult<()> {
-        let _turn = self.root_turn.lock().await;
+        self.report_turns
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.take_turn(ui, request).await
+    }
+
+    /// A root turn nobody typed: the request comes from the agent itself, so it
+    /// does not count as the user speaking.
+    pub(super) async fn take_turn(
+        &self,
+        ui: &mut dyn UserInterface,
+        request: String,
+    ) -> JumabekResult<()> {
+        let turn = self.root_turn.lock().await;
+        self.run_turn(ui, request, turn).await
+    }
+
+    /// Runs a root turn the caller already holds the turn lock for, so it can
+    /// look at the world once nobody else can start one before it.
+    pub(super) async fn run_turn(
+        &self,
+        ui: &mut dyn UserInterface,
+        request: String,
+        _turn: tokio::sync::MutexGuard<'_, ()>,
+    ) -> JumabekResult<()> {
         let _gate = self.restoring.read().await;
         let task_id = uuid::Uuid::new_v4().to_string();
         let task = self.new_task(&task_id, request).await;
-        self.run(ui, task).await.map(|_| ())
+        let ended = self.run(ui, task).await.map(|_| ());
+        self.reports_left_unread().await;
+        ended
     }
 
     fn run<'a>(
@@ -2163,7 +2190,7 @@ impl Agent {
             .map_err(|e| JumabekError::ParseError(format!("cannot encode task object: {}", e)))?;
         let level = task.intelligence.as_ref().map(|s| s.level.id().to_string());
         let chat = in_the_chat(task);
-        let typed = chat && task.system_response.is_none();
+        let typed = chat && task.system_response.is_none() && !control::self_started();
         let answered = chat && !response.message.trim().is_empty() && !sent_no_actions(response);
 
         self.memory
@@ -2755,6 +2782,16 @@ impl Agent {
                         continue;
                     }
 
+                    if control::reporting() {
+                        results.push(
+                            "[SUBAGENT ERROR] this turn only tells the user what the finished \
+                             agents reported. Do not start new ones: say what is still to be \
+                             done and let the user decide."
+                                .to_string(),
+                        );
+                        continue;
+                    }
+
                     if task.depth >= MAX_DEPTH {
                         results.push(format!(
                             "[SUBAGENT ERROR] already {} levels deep, which is the limit. \
@@ -2852,8 +2889,9 @@ impl Agent {
 
                     results.push(format!(
                         "[SUBAGENT] {}{} is now working on '{}' on its own. Do not wait for it — \
-                         carry on, or answer the user. Its report reaches you on a later turn; \
-                         RequestData source 'agents' shows what it is doing meanwhile.{}",
+                         carry on, or answer the user. Its report reaches you at your next \
+                         step, or, if you are idle by then, in a turn of its own in which you \
+                         tell the user how it went; RequestData source 'agents' shows what it is doing meanwhile.{}",
                         shown_id,
                         if wanted.is_empty() {
                             String::new()

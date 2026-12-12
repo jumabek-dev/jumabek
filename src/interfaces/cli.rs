@@ -207,6 +207,14 @@ struct LinePrinter {
 }
 
 impl Notifier for LinePrinter {
+    fn reply(&self, text: String) {
+        if let Ok(mut printer) = self.inner.lock() {
+            for line in drawn_lines(&text) {
+                let _ = printer.print(format!("{}\n", line));
+            }
+        }
+    }
+
     fn notify(&self, text: String) {
         if let Ok(mut printer) = self.inner.lock() {
             let _ = printer.print(format!("{}\n", text));

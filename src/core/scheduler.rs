@@ -14,6 +14,16 @@ const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub trait Notifier: Send + Sync {
     fn notify(&self, text: String);
+
+    /// The main agent speaking for itself, outside any turn the user started:
+    /// a front-end that can show and voice a reply overrides this, so the text
+    /// looks and sounds like every other reply. By default it is a few
+    /// background lines.
+    fn reply(&self, text: String) {
+        for line in text.lines() {
+            self.notify(format!("  | agent · {}", line));
+        }
+    }
 }
 
 pub struct PlainNotifier;
@@ -92,6 +102,21 @@ impl SharedNotifier {
 }
 
 impl Notifier for SharedNotifier {
+    fn reply(&self, text: String) {
+        if !self.holding() {
+            let current = match self.inner.read() {
+                Ok(current) => Arc::clone(&current),
+                Err(_) => return,
+            };
+            current.reply(text);
+            return;
+        }
+
+        for line in text.lines() {
+            self.notify(format!("  | agent · {}", line));
+        }
+    }
+
     fn notify(&self, text: String) {
         if !self.holding() {
             self.say(text);
@@ -117,12 +142,14 @@ const HELD_BACK: &str = "  · some earlier background lines were dropped, too ma
 struct DetachedUi {
     notifier: Arc<dyn Notifier>,
     label: String,
+    as_reply: bool,
 }
 
 pub fn detached_ui() -> impl UserInterface {
     DetachedUi {
         notifier: Arc::new(SilentNotifier),
         label: "inbox".to_string(),
+        as_reply: false,
     }
 }
 
@@ -130,6 +157,7 @@ pub fn subagent_ui(notifier: Arc<dyn Notifier>, agent_id: &str) -> impl UserInte
     DetachedUi {
         notifier,
         label: format!("subagent {}", &agent_id[..agent_id.len().min(8)]),
+        as_reply: false,
     }
 }
 
@@ -137,6 +165,7 @@ pub fn root_ui(notifier: Arc<dyn Notifier>) -> impl UserInterface {
     DetachedUi {
         notifier,
         label: "agent".to_string(),
+        as_reply: true,
     }
 }
 
@@ -160,6 +189,10 @@ impl UserInterface for DetachedUi {
     }
 
     async fn show_response(&mut self, text: &str) -> JumabekResult<()> {
+        if self.as_reply {
+            self.notifier.reply(text.to_string());
+            return Ok(());
+        }
         for line in text.lines() {
             self.line("|", line);
         }
@@ -280,6 +313,7 @@ impl Scheduler {
         let mut ui = DetachedUi {
             notifier: Arc::clone(&self.notifier),
             label: format!("job {} · {}", job.id, job.name),
+            as_reply: false,
         };
 
         let outcome = self
@@ -312,6 +346,7 @@ mod tests {
         DetachedUi {
             notifier: collector,
             label: "job 7 · watcher".to_string(),
+            as_reply: false,
         }
     }
 

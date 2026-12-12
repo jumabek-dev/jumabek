@@ -4,6 +4,12 @@
 
 ### Added
 
+- The main agent now tells you when its sub-agents finish. If it is idle when a sub-agent reports
+  (done, gave up, failed or stopped), it takes a short turn of its own and replies through the
+  normal reply path of each front-end (a spoken reply in the cockpit, printed in the CLI); the turn is not logged as something you said. Sub-agents of inbox/Telegram threads and jobs are not covered. Reports close
+  together share one turn; the turn cannot spawn sub-agents, and at most three run in a row
+  until you write again. `[agent] report_subagents = false` (also `/set`) restores the old
+  behaviour, where the report waits for your next message.
 - `shell_executor` read-only methods `read_file`, `list_dir`, `stat`, `grep` and `pwd`: plain file
   reads with no shell, so plan and watch modes and the reader role can look at files.
   `execute_command` stays non-read-only.

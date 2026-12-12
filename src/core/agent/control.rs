@@ -20,6 +20,18 @@ const RESUMED: &str = "[RESUMED] the program was restarted while you were workin
 
 tokio::task_local! {
     pub(super) static UNATTENDED: bool;
+    static REPORTING: bool;
+    static SELF_STARTED: bool;
+}
+
+/// True inside a root turn the agent started by itself (a report, an urgent
+/// note), whose request is not something the user said.
+pub(super) fn self_started() -> bool {
+    SELF_STARTED.try_with(|v| *v).unwrap_or(false)
+}
+
+pub(super) fn reporting() -> bool {
+    REPORTING.try_with(|v| *v).unwrap_or(false)
 }
 
 pub(super) fn unattended() -> bool {
@@ -28,6 +40,27 @@ pub(super) fn unattended() -> bool {
 
 const URGENT_WHILE_IDLE: &str = "An urgent note reached you from one of your agents while you \
      were idle. Read it and act on it.";
+
+const REPORT_WHILE_IDLE: &str = "Agents you started have finished while you were idle. Their \
+     reports are in the system notes below, as [SUBAGENT] lines. Tell the user briefly what came \
+     of it: what was done or found. If one failed or was stopped, say so plainly. Do not start \
+     new agents in this turn; if more work is needed, say what and let the user decide.";
+
+/// Reports that arrive within this window of each other are told in one turn.
+const REPORT_DEBOUNCE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(250)
+} else {
+    std::time::Duration::from_secs(2)
+};
+
+/// Report turns in a row, with no word from the user, before the rest wait.
+pub(super) const MAX_REPORT_TURNS: u32 = 3;
+
+struct Waiting {
+    urgent: bool,
+    confined: bool,
+    reports: bool,
+}
 
 const STATUS_PROMPT: &str = "STATUS REPORT. Somebody wants to know how your work is going. Below \
      are the steps you took since you last reported. Write a short account of them: what you \
@@ -894,33 +927,99 @@ impl Agent {
         }
     }
 
+    async fn root_is_idle(&self) -> bool {
+        self.agents
+            .get(&self.session_id)
+            .await
+            .is_some_and(|entry| entry.state == AgentState::Waiting)
+    }
+
+    async fn waiting_for_root(&self) -> Waiting {
+        let mut waiting = Waiting {
+            urgent: false,
+            confined: false,
+            reports: false,
+        };
+        for mail in self.mailbox.pending(&self.session_id).await.unwrap_or_default() {
+            if mail.priority == Priority::Urgent && mail.may_wake {
+                waiting.urgent = true;
+            }
+            if mail.kind == MailKind::ChildReport {
+                waiting.reports = true;
+            }
+            if mail.confined {
+                waiting.confined = true;
+            }
+        }
+        waiting
+    }
+
+    /// Whether a turn of the root's own should tell the user what finished
+    /// agents reported.
+    async fn reports_are_due(&self) -> bool {
+        let waiting = self.waiting_for_root().await;
+        waiting.reports
+            && !waiting.confined
+            && self.config.read().await.agent.report_subagents
+            && self
+                .report_turns
+                .load(std::sync::atomic::Ordering::SeqCst)
+                < MAX_REPORT_TURNS
+            && self.root_is_idle().await
+    }
+
+    /// A turn that ended with reports still unread (they came in after its
+    /// last step) gets another look from the waker.
+    pub(super) async fn reports_left_unread(&self) {
+        let waiting = self.waiting_for_root().await;
+        if waiting.reports && !waiting.confined {
+            self.urgent.notify_one();
+        }
+    }
+
     pub fn answer_urgent_notes(self: &Arc<Self>, notifier: Arc<dyn Notifier>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 me.urgent.notified().await;
 
-                let idle = me
-                    .agents
-                    .get(&me.session_id)
-                    .await
-                    .is_some_and(|entry| entry.state == AgentState::Waiting);
-                let mut urgent = false;
-                let mut confined = false;
-                for mail in me.mailbox.pending(&me.session_id).await.unwrap_or_default() {
-                    if mail.priority == Priority::Urgent && mail.may_wake {
-                        urgent = true;
-                    }
-                    if mail.confined {
-                        confined = true;
-                    }
-                }
+                let waiting = me.waiting_for_root().await;
+                let idle = me.root_is_idle().await;
 
-                if idle && urgent && !confined {
+                if idle && waiting.urgent && !waiting.confined {
+                    // Look again once the turn lock is ours: a turn of the user's
+                    // may have read the note while we waited for it.
+                    let held = me.root_turn.lock().await;
+                    let now = me.waiting_for_root().await;
+                    if !(now.urgent && !now.confined && me.root_is_idle().await) {
+                        continue;
+                    }
+
                     let mut ui = crate::core::scheduler::root_ui(Arc::clone(&notifier));
-                    let turn = me.handle(&mut ui, URGENT_WHILE_IDLE.to_string());
+                    let turn = me.run_turn(&mut ui, URGENT_WHILE_IDLE.to_string(), held);
+                    let turn = SELF_STARTED.scope(true, turn);
                     if let Err(e) = UNATTENDED.scope(true, turn).await {
                         me.tell(format!("  x urgent note · {}", e));
+                    }
+                } else if idle && waiting.reports {
+                    tokio::time::sleep(REPORT_DEBOUNCE).await;
+
+                    // Only now, holding the turn lock, is it certain whether the
+                    // reports are still unread: a turn of the user's may have
+                    // taken them while we waited, and a turn told to report on
+                    // nothing would make something up.
+                    let held = me.root_turn.lock().await;
+                    if !me.reports_are_due().await {
+                        continue;
+                    }
+
+                    me.report_turns
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut ui = crate::core::scheduler::root_ui(Arc::clone(&notifier));
+                    let turn = me.run_turn(&mut ui, REPORT_WHILE_IDLE.to_string(), held);
+                    let turn = SELF_STARTED.scope(true, REPORTING.scope(true, turn));
+                    if let Err(e) = UNATTENDED.scope(true, turn).await {
+                        me.tell(format!("  x report · {}", e));
                     }
                 }
             }
@@ -977,11 +1076,13 @@ impl Agent {
                         .confined(confined),
                     )
                     .await;
-                if let Err(why) = sent {
-                    me.tell(format!(
+                match sent {
+                    Err(why) => me.tell(format!(
                         "  x subagent · its report had nowhere to go: {}",
                         first_line(&why)
-                    ));
+                    )),
+                    Ok(()) if parent == me.session_id && !confined => me.urgent.notify_one(),
+                    Ok(()) => {}
                 }
 
                 if let Some(parent_task) = parent_task

@@ -227,6 +227,10 @@ pub struct AgentSection {
     pub recent_sessions: u32,
     #[serde(default = "default_history_days")]
     pub history_days: u32,
+    /// When a sub-agent of the root finishes while the root is idle, the root
+    /// takes a short turn of its own to tell the user the outcome.
+    #[serde(default = "default_true")]
+    pub report_subagents: bool,
 }
 
 fn default_history_days() -> u32 {
@@ -618,6 +622,16 @@ mod session_config_tests {
 
         assert_eq!(old.llm.compress_at_percent, 70);
         assert_eq!(old.agent.recent_sessions, 5);
+    }
+
+    #[test]
+    fn sub_agent_reports_are_told_to_the_user_unless_switched_off() {
+        let on: Config = toml::from_str(&format!("{MINIMAL}[agent]\n")).unwrap();
+        assert!(on.agent.report_subagents);
+
+        let off: Config =
+            toml::from_str(&format!("{MINIMAL}[agent]\nreport_subagents = false\n")).unwrap();
+        assert!(!off.agent.report_subagents);
     }
 }
 
