@@ -279,9 +279,7 @@ struct CockpitNotifier {
 
 impl Notifier for CockpitNotifier {
     fn reply(&self, text: String) {
-        let _ = self
-            .screen
-            .send(Incoming::Event(Event::Say(text.clone())));
+        let _ = self.screen.send(Incoming::Event(Event::Say(text.clone())));
         if let Ok(guard) = self.speaker.lock()
             && let Some(speaker) = guard.as_ref()
         {

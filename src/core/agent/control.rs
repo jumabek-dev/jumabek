@@ -940,7 +940,12 @@ impl Agent {
             confined: false,
             reports: false,
         };
-        for mail in self.mailbox.pending(&self.session_id).await.unwrap_or_default() {
+        for mail in self
+            .mailbox
+            .pending(&self.session_id)
+            .await
+            .unwrap_or_default()
+        {
             if mail.priority == Priority::Urgent && mail.may_wake {
                 waiting.urgent = true;
             }
@@ -961,10 +966,7 @@ impl Agent {
         waiting.reports
             && !waiting.confined
             && self.config.read().await.agent.report_subagents
-            && self
-                .report_turns
-                .load(std::sync::atomic::Ordering::SeqCst)
-                < MAX_REPORT_TURNS
+            && self.report_turns.load(std::sync::atomic::Ordering::SeqCst) < MAX_REPORT_TURNS
             && self.root_is_idle().await
     }
 

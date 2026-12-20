@@ -2270,7 +2270,10 @@ async fn an_idle_root_tells_the_user_when_its_sub_agent_finishes() {
 
     spawn_doer(&rig, "tidy the desk").await;
 
-    until("the root to tell the user", || heard.all().contains("ALL-GOOD")).await;
+    until("the root to tell the user", || {
+        heard.all().contains("ALL-GOOD")
+    })
+    .await;
     let asked = rig.asked("high-m");
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(
@@ -2460,8 +2463,8 @@ async fn a_stopped_sub_agent_is_reported_to_the_user_too() {
 
 #[tokio::test]
 async fn a_sub_agent_that_gave_up_is_reported_to_the_user_too() {
-    let stuck = serde_json::json!({ "message": "I am stuck", "is_done": false, "actions": [] })
-        .to_string();
+    let stuck =
+        serde_json::json!({ "message": "I am stuck", "is_done": false, "actions": [] }).to_string();
     let rig = rig(vec![
         ("high-m", vec![only_says("The doer failed")]),
         ("medium-m", vec![stuck]),
@@ -2540,6 +2543,9 @@ async fn a_user_turn_that_reads_the_reports_first_leaves_nothing_for_a_report_tu
     drop(held);
     quiet_for_a_while(&rig).await;
 
-    assert!(rig.asked("high-m").is_empty(), "a report turn ran on nothing");
+    assert!(
+        rig.asked("high-m").is_empty(),
+        "a report turn ran on nothing"
+    );
     assert!(heard.all().is_empty(), "{}", heard.all());
 }
