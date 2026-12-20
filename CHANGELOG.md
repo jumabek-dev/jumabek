@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.2.0
 
 ### Added
 
@@ -32,6 +32,9 @@
   parameters.
 - `jumabek update` no longer needs `sha256sum`, `shasum` or `certutil`: the download is checked
   with a built-in sha256, which fixes "no tool to check the download was found" on macOS.
+- `shell_executor` read-only methods on Windows: forward-slash paths under verbatim (`\\?\`)
+  directories failed with os error 123, and secret files (e.g. `secrets.toml`) could be read
+  because the secret check did not split on `/`. `cd` with forward-slash paths failed there too.
 
 ### Security
 
