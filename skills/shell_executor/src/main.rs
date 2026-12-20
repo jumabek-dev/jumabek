@@ -83,7 +83,7 @@ impl ShellExecutor {
             };
 
         let unquoted = strip_quotes(raw_arg);
-        let expanded = expand_vars(unquoted);
+        let expanded = native_separators(&expand_vars(unquoted));
 
         let caller = caller_key();
         let here = self.cwd_of(&caller);
@@ -138,6 +138,7 @@ impl ShellExecutor {
         }
         let expanded = expand_vars(strip_quotes(arg.trim()));
         let here = self.cwd_of(&caller_key());
+        let expanded = native_separators(&expanded);
         let p = Path::new(&expanded);
         Ok(if expanded.is_empty() {
             here
@@ -194,10 +195,22 @@ fn is_secret_path(path: &Path) -> bool {
     if cfg!(windows) && has_stream_marker(&path.to_string_lossy()) {
         return true;
     }
+    // Split on both separators so a path written with the "wrong" one (or a
+    // verbatim `\\?\` path joined with '/') still yields real file names.
+    // Windows also ignores trailing dots and spaces in a name.
     let names: Vec<String> = path
         .components()
         .filter_map(|c| c.as_os_str().to_str())
-        .map(|s| s.to_lowercase())
+        .flat_map(|s| s.split(['/', '\\']))
+        .map(|s| {
+            let s = s.to_lowercase();
+            if cfg!(windows) {
+                s.trim_end_matches(['.', ' ']).to_string()
+            } else {
+                s
+            }
+        })
+        .filter(|s| !s.is_empty())
         .collect();
     if names
         .iter()
@@ -216,6 +229,16 @@ fn is_secret_path(path: &Path) -> bool {
         || name.ends_with(".pem")
         || name.ends_with(".key")
         || name.ends_with(".session")
+}
+
+/// On Windows a path argument may mix '/' and '\\'. Verbatim (`\\?\`) paths
+/// accept only '\\', so make every separator native before building a path.
+fn native_separators(s: &str) -> String {
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s.to_string()
+    }
 }
 
 /// A ':' past the drive prefix is an NTFS alternate data stream
@@ -1023,7 +1046,7 @@ mod tests {
             );
         }
         std::fs::create_dir_all(dir.join(".ssh")).unwrap();
-        std::fs::write(dir.join(".ssh/config"), "hunter2").unwrap();
+        std::fs::write(dir.join(".ssh").join("config"), "hunter2").unwrap();
         std::fs::write(dir.join("plain.txt"), "nothing here").unwrap();
 
         assert_eq!(
@@ -1076,6 +1099,9 @@ mod tests {
         assert!(run(&skill, "read_file", &f.display().to_string()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(is_secret_path(Path::new(r"\\?\C:\x/secrets.toml")));
+        assert!(is_secret_path(Path::new(r"C:\x\.ssh\config")));
+        assert!(!is_secret_path(Path::new(r"\\?\C:\x/plain.txt")));
         assert!(has_stream_marker(r"C:\x\secrets.toml::$DATA"));
         assert!(has_stream_marker(r"\\?\C:\x\a.txt:hidden"));
         assert!(!has_stream_marker(r"C:\x\a.txt"));
