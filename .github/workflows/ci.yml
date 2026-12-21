@@ -22,11 +22,21 @@ jobs:
           shared-key: ci
           cache-on-failure: true
 
+      # The optional skills (telegram, telegram_bot, searxng_search) are checked
+      # by ci-skills.yml; everything else, shell_executor included, is here.
       - name: formatting
-        run: cargo fmt --all --check
+        shell: bash
+        run: |
+          pkgs=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[].name | select(. != "telegram" and . != "telegram_bot" and . != "searxng_search")' \
+            | sed 's/^/-p /')
+          [ -n "$pkgs" ] || { echo "::error::no core packages found"; exit 1; }
+          cargo fmt --check $pkgs
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: >
+          cargo clippy --workspace --exclude telegram --exclude telegram_bot
+          --exclude searxng_search --all-targets -- -D warnings
 
   test:
     strategy:
@@ -50,7 +60,11 @@ jobs:
           node-version: "22"
 
       - name: build
-        run: cargo build --workspace --locked
+        run: >
+          cargo build --workspace --exclude telegram --exclude telegram_bot
+          --exclude searxng_search --locked
 
       - name: test
-        run: cargo test --workspace --locked
+        run: >
+          cargo test --workspace --exclude telegram --exclude telegram_bot
+          --exclude searxng_search --locked

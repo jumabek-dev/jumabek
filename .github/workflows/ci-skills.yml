@@ -1,0 +1,62 @@
+name: ci-skills
+
+# Checks the optional skills on their own; the core is checked by ci.yml.
+# No job here builds the jumabek package.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "skills/telegram/**"
+      - "skills/telegram_bot/**"
+      - "skills/searxng_search/**"
+      - "jumabek_sdk/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci-skills.yml"
+  pull_request:
+    paths:
+      - "skills/telegram/**"
+      - "skills/telegram_bot/**"
+      - "skills/searxng_search/**"
+      - "jumabek_sdk/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci-skills.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  skill:
+    strategy:
+      fail-fast: false
+      matrix:
+        skill: [telegram, telegram_bot, searxng_search]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-skill-${{ matrix.skill }}
+          cache-on-failure: true
+
+      - name: formatting
+        run: cargo fmt --check -p ${{ matrix.skill }}
+
+      - name: clippy
+        run: cargo clippy --locked -p ${{ matrix.skill }} --all-targets -- -D warnings
+
+      - name: build
+        run: cargo build --locked -p ${{ matrix.skill }}
+
+      - name: test
+        run: cargo test --locked -p ${{ matrix.skill }}

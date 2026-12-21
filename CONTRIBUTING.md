@@ -44,7 +44,9 @@ cargo test --workspace
 ```
 
 CI runs the same three on Linux, Windows and macOS, so running them locally is only about
-finding out sooner.
+finding out sooner. CI is split in two: `ci.yml` checks the core (everything except the
+`telegram`, `telegram_bot` and `searxng_search` skills) and `ci-skills.yml` checks each of those
+skills on its own, and only when a skill, `jumabek_sdk` or the workspace manifest changes.
 
 A few things the codebase cares about:
 
