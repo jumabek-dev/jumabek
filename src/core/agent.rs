@@ -551,6 +551,19 @@ impl Agent {
                 ));
             }
 
+            if current.agent.stt_provider != fresh.agent.stt_provider
+                || current.agent.stt_url != fresh.agent.stt_url
+            {
+                changed.push(
+                    "speech recognition changed — turn voice off and on to use it".to_string(),
+                );
+            }
+            if current.agent.tts_provider != fresh.agent.tts_provider
+                || current.agent.tts_url != fresh.agent.tts_url
+                || current.agent.tts_voices != fresh.agent.tts_voices
+            {
+                changed.push("speech output changed — turn voice off and on to use it".to_string());
+            }
             if current.memory.db_path != fresh.memory.db_path {
                 changed.push("db_path changed — restart to use it".to_string());
             }
@@ -997,7 +1010,8 @@ impl Agent {
                 last_message = reply.response.message.clone();
                 if task.depth == 0 {
                     if !drawn_live || reply.plain_text {
-                        ui.show_response(&reply.response.message).await?;
+                        ui.show_reply(&reply.response.message, reply.response.lang)
+                            .await?;
                     }
                 } else {
                     ui.show_status(&format!("subagent · {}", first_line(&last_message)))
@@ -1162,7 +1176,8 @@ impl Agent {
                 if !reply.response.message.trim().is_empty()
                     && !sent_no_actions(&reply.response) =>
             {
-                ui.stream_end(Some(&reply.response.message)).await?
+                ui.stream_end_reply(Some(&reply.response.message), reply.response.lang)
+                    .await?
             }
             _ => ui.stream_end(None).await?,
         }
@@ -5263,6 +5278,7 @@ mod expansion_tests {
             is_done: false,
             actions,
             topic_changed: None,
+            lang: None,
         }
     }
 
@@ -5272,6 +5288,7 @@ mod expansion_tests {
             is_done: false,
             actions,
             topic_changed: None,
+            lang: None,
         }
     }
 
@@ -5282,6 +5299,7 @@ mod expansion_tests {
             is_done: true,
             actions: vec![ActionType::RespondToUser],
             topic_changed: None,
+            lang: None,
         };
         assert!(execute_fingerprint(&answered).is_none());
     }
@@ -5365,6 +5383,7 @@ mod expansion_tests {
             is_done: true,
             actions: Vec::new(),
             topic_changed: None,
+            lang: None,
         };
         assert!(execute_fingerprint(&finished).is_none());
     }
@@ -5385,6 +5404,7 @@ mod expansion_tests {
             is_done: false,
             actions: Vec::new(),
             topic_changed: None,
+            lang: None,
         };
         assert!(
             is_stall(&stalled),
@@ -5396,12 +5416,14 @@ mod expansion_tests {
             is_done: true,
             actions: Vec::new(),
             topic_changed: None,
+            lang: None,
         };
         let working = AgentResponse {
             message: "Let me check that for you.".to_string(),
             is_done: false,
             actions: vec![execute("shell_executor", "execute_command", "ls")],
             topic_changed: None,
+            lang: None,
         };
         assert!(!is_stall(&answered), "a finished answer was withheld");
         assert!(

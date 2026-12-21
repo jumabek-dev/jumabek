@@ -137,7 +137,7 @@ async fn main() -> JumabekResult<()> {
         cockpit = Some(pending);
         (Box::new(cockpit_ui) as Box<dyn UserInterface>, notifier)
     } else {
-        build_ui(mode, &config)?
+        build_ui(mode)?
     };
     let notifier = Arc::new(SharedNotifier::new(notifier));
 
@@ -309,12 +309,11 @@ async fn main() -> JumabekResult<()> {
     }
 
     let mut running: Option<tui::Running> = cockpit.take().map(|pending| {
-        let factory_config = config.clone();
         pending.start(
             Arc::clone(&agent),
             tui::Options {
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                voice: Arc::new(move |echo| build_voice(&factory_config, echo)),
+                voice: Arc::new(build_voice),
                 voice_on_start: args.voice_in_the_cockpit(),
                 since: started_at.clone(),
             },
@@ -336,7 +335,7 @@ async fn main() -> JumabekResult<()> {
                     .await?;
             }
 
-            Command::Switch(next) => match build_ui(next, &config) {
+            Command::Switch(next) => match build_ui(next) {
                 Ok((replacement, printer)) => {
                     if let Some(screen) = running.take() {
                         let _ = screen.shutdown().await;
@@ -770,11 +769,14 @@ async fn main() -> JumabekResult<()> {
                     Some(Err(e)) => ui.show_error(&e.to_string()).await?,
                     None => {
                         agent.interrupt().await;
-                        ui.show_error(
-                            "Interrupted. The agents this turn started were told to stop, and \
-                             so were the commands they were running. Jobs carry on.",
-                        )
-                        .await?;
+                        let notice = "Interrupted. The agents this turn started were told to \
+                                      stop, and so were the commands they were running. Jobs \
+                                      carry on.";
+                        if mode == Mode::Voice {
+                            ui.show_status(notice).await?;
+                        } else {
+                            ui.show_error(notice).await?;
+                        }
                     }
                 }
             }
@@ -1500,10 +1502,7 @@ async fn interrupted(cockpit: Option<&tui::Shared>) {
     }
 }
 
-fn build_ui(
-    mode: Mode,
-    config: &Config,
-) -> JumabekResult<(Box<dyn UserInterface>, Arc<dyn Notifier>)> {
+fn build_ui(mode: Mode) -> JumabekResult<(Box<dyn UserInterface>, Arc<dyn Notifier>)> {
     match mode {
         Mode::Tui => Err(JumabekError::ConfigError(
             "the cockpit starts with the program: restart with --interface tui".to_string(),
@@ -1516,29 +1515,30 @@ fn build_ui(
             Ok((Box::new(cli), notifier))
         }
         Mode::Voice => Ok((
-            Box::new(build_voice(config, voice::Echo::Terminal)?),
+            Box::new(build_voice(voice::Echo::Terminal)?),
             Arc::new(PlainNotifier) as Arc<dyn Notifier>,
         )),
     }
 }
 
-fn build_voice(config: &Config, echo: voice::Echo) -> JumabekResult<Voice> {
-    let key = configs::secrets::groq_api_key()?.ok_or_else(|| {
-        JumabekError::ConfigError(
-            "voice mode needs a Groq key: run /secret set voice (or: jumabek secret set voice), \
-             or set JUMABEK_GROQ_API_KEY"
-                .to_string(),
-        )
-    })?;
-    let fresh = Config::load().map(|(fresh, _)| fresh).ok();
-    let config = fresh.as_ref().unwrap_or(config);
+fn build_voice(echo: voice::Echo) -> JumabekResult<Voice> {
+    let (config, _) = Config::load()?;
 
-    Voice::start(
-        key,
-        config.agent.voice_name.clone(),
-        Some(config.agent.language.clone()),
-        echo,
-    )
+    let provider = voice::stt::Provider::from_config(
+        &config.agent.stt_provider,
+        config.agent.stt_url.as_deref(),
+        configs::secrets::groq_api_key,
+    )?;
+
+    let speech = voice::tts::Provider::from_config(
+        &config.agent.tts_provider,
+        config.agent.tts_url.as_deref(),
+        &config.agent.tts_voices,
+        config.agent.voice_name.as_deref(),
+        &config.agent.language,
+    )?;
+
+    Voice::start(provider, speech, Some(config.agent.language.clone()), echo)
 }
 
 #[cfg(test)]

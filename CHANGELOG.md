@@ -1,5 +1,85 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Voice can recognise speech locally. `[agent] stt_provider = "groq" | "local"` (default `groq`,
+  nothing changes for existing configs) and `[agent] stt_url` (default
+  `http://127.0.0.1:8080/v1/audio/transcriptions`) point voice at a whisper.cpp `whisper-server`
+  (`whisper-server -m ggml-large-v3-turbo-q5_0.bin -l auto --host 127.0.0.1 --port 8080
+  --inference-path /v1/audio/transcriptions`). With `local` no Groq key is needed or sent, the
+  request timeout is 300 s, and an unreachable server is an error naming the URL, never a silent
+  fallback to Groq. Both keys are edited in `config.toml` only: `/set` and the model's
+  `SetSetting` refuse them, so the model cannot redirect microphone audio.
+- Voice can speak through a local server. `[agent] tts_provider = "system" | "local"` (default
+  `system`, nothing changes for existing configs), `tts_url` (default
+  `http://127.0.0.1:8090/v1/audio/speech`) and `tts_voices = { kk = "...", ru = "...", en = "..." }`.
+  Contract so any engine can be plugged in: `POST {tts_url}` with JSON `{"model":"local","input":
+  "<sentence>","voice":"<tts_voices entry, else the language code>","language":"kk|ru|en",
+  "response_format":"wav"}`; `200` returns a WAV (PCM16 mono, any rate), an error is a non-2xx with
+  `{"error":{"message":"..."}}`. Each reply is split into sentences, the language is chosen per
+  sentence from its words (Kazakh letters in an ordinary word make it Kazakh; in a name alone they
+  do not), and the first sentence plays while the next is synthesised (through
+  `ffplay`, no temp files). A server that is down or answers badly gives one error naming the URL;
+  the reply stays as text and nothing falls back to the system voice or a cloud. No proxies, no
+  redirects, no credentials, 120 s per sentence. The keys are config-file only, like `stt_*`.
+- The model can state the language of its reply: an optional `lang` (`"kk"`, `"ru"` or `"en"`) on
+  the answer, asked for in `prompt.md` for the orchestrator and doer. It is carried to the voice in
+  the cockpit and in terminal voice. With `kk` every Cyrillic sentence is spoken as Kazakh unless it is clearly Russian; with
+  `ru` a sentence with a clear lowercase Kazakh word still is; Latin-only sentences are English in
+  both. A missing, unknown or wrongly typed `lang` is ignored and never costs a retry, and a
+  stated language that contradicts the script (`kk` for Latin-only text) is not trusted. Replies
+  that do not come from the model (notices, permission questions, jobs) keep using the letters.
+  Without `lang`, Kazakh sentences that open with a capitalised Kazakh word ("Қазір жасаймын.",
+  "Рахмет!") or end in a question particle ("Сізге шай керек пе?") are now recognised.
+- The local voice speaks numbers in the sentence's language, so no minus or degree sign is lost:
+  negatives, temperatures (`-5°`, `−5 °C`, `+20°C`), percentages (`45%`, `2,5%`), clock times
+  (`7:30`, `07:05`, `0:00`), decimals and ranges (`18–22°`). Russian agrees with the number (1
+  градус, 2 градуса, 5 градусов, 21 градус; процент/процента/процентов), Kazakh is spelled in words
+  with singular nouns (минус бес градус, қырық бес пайыз; "Цельсий" is dropped, Fahrenheit is
+  named), English says degree/degrees and Celsius only when a C is written. A dash before a
+  number is a minus when a degree or percent follows (also after a time: "18:00 -5°"), a range
+  needs the same spacing on both sides of its dash and may have a sign on either end, with `-`, `–`,
+  `…`, `..` or `...` between ("-3...-5°" is "от минус 3 до минус 5 градусов"). Space-grouped
+  numbers ("12 000%", "1 250,5") are one number, `℃`/`℉`/`º` count as degrees, and a suffix after
+  a unit ("50%-ный", "5°С-ден") keeps the text readable. Kazakh clock times: 7:30 "жеті жарым"
+  (hours 1-12), otherwise a pair ("жеті қырық бес", "жеті нөл бес"), 7:00 "сағат жеті", and
+  "Қазір 7:05" "жетіден бес минут өтті" (only when "қазір" leads straight to the time, with at
+  most сағат, уақыт, тура, дәл, таңғы, түнгі, кешкі between, and the clause ends right after it;
+  "Қазір кездесу 7:05" is the pair); a case suffix is attached ("7:30-да" "жеті жарымда"). A range
+  does not repeat the preposition before it: after "от" or "с" it reads "от минус 5 до минус 10",
+  after до, около, в, на, к and the like it reads "около 5, 7 градусов" (values joined by a comma,
+  every minus and unit kept), in English "between … and …". "-10-15°" with a tight hyphen or en
+  dash is read as a forecast, "от минус 10 до минус 15"; "-5…5°C" and "-5–5°" are not.
+  Time ranges ("7:00-9:30") and scores ("счёт 2:10") are handled. Plain integers, dates, phone
+  numbers, `GPT-4`, versions, IP addresses, file names and URLs are left alone. The system voice
+  text is unchanged.
+- The local voice no longer sends a Russian sentence to the Kazakh voice. In a Kazakh reply, or
+  with `lang` `kk`, a sentence with no Kazakh evidence and clear Russian evidence (common Russian
+  function words, Russian-only endings and prefixes, verbs in -ть) is spoken as Russian
+  ("Приглушить свет, как обычно вечером?", "Включить свет?", "Хорошо."); words both languages use
+  (да, а, бар, свет, температура, градус) and loanwords and names (Пароль, Камила) are not evidence, so Kazakh written without special letters stays Kazakh, and
+  any Kazakh evidence in the sentence keeps it Kazakh.
+- The local voice speaks a path as its file name (Windows, UNC, Unix, `~/`, quoted with spaces,
+  inside code) and a link as its host only; the backslashes of Windows paths are no longer lost on
+  the way. E-mail addresses, "и/или", "км/ч", "1/2" and dates are left alone. A file name or host
+  stays one word that is not split, not renumbered and does not change the sentence language. The
+  system voice text is unchanged.
+- The local voice reads Latin words in Russian and Kazakh sentences. Piper's ru and kk voices could
+  not read Latin, so brands, tech words, file names, hosts, e-mail addresses, acronyms and units
+  are now spoken in Cyrillic just before the request: "Wi-Fi" "вай-фай", "WhatsApp-қа"
+  "уатсапқа", "report.txt" "репорт точка тэ-икс-тэ", "example.com" "экзампл точка ком", "USB"
+  "ю-эс-би", "5 GB" "5 гигабайт". The dot is "точка" in Russian and "нүкте" in Kazakh, JumaBek
+  is "Джумабек" / "Жумабек". English sentences, the screen and the history are unchanged, and so is
+  the system voice. `prompt.md` now asks the model to put file paths, file names and commands in
+  backticks.
+- Russian is also recognised in a Kazakh reply by predicates and participles ("Окно открыто.",
+  "Свет горит.", "Сделано.", "Поставила таймер."), while everyday nouns that spoken Kazakh uses
+  (окно, дверь, чайник) and nouns in -сть/сеть are not evidence. A code span holding a command or
+  two paths is no longer shortened as one path.
+- Recognised text has its line breaks and repeated spaces collapsed.
+
 ## 3.2.0
 
 ### Added

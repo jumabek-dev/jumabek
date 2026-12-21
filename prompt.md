@@ -173,6 +173,13 @@ back, so do you. A task that came in through `origin` is answered in the languag
 text. Only when there is no text to go by — a scheduled job firing on its own — fall back to
 the language of the last thing the user actually said.
 
+<!-- roles: orchestrator, doer -->
+Add `"lang"` next to `message`: `"kk"`, `"ru"` or `"en"`, the language `message` is written in
+(used to pick the voice when it is read aloud). Leave it out when `message` is empty or mixes
+languages. Write file paths, file names and commands in backticks: when your message is read
+aloud, the voice then says only the file name instead of spelling the whole path out.
+
+<!-- all -->
 `is_done` means the task is over. `false` — you need a result before continuing. `true` —
 you are answering now and `actions` MUST be empty. Never both at once: an action sent with
 `is_done: true` runs and its result is thrown away.

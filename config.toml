@@ -99,6 +99,23 @@ max_fix_iterations = 5
 interface = "tui"
 skill_timeout_sec = 360
 voice_name = "Microsoft Irina Desktop"
+# Speech recognition for voice: "groq" (cloud, needs the Groq key) or "local" (a
+# whisper.cpp whisper-server, audio stays on this machine). Edit it here: neither
+# key can be changed with /set or by the model. A change applies the next time
+# voice is turned on, so turn voice off and on after editing.
+#   whisper-server -m ggml-large-v3-turbo-q5_0.bin -l auto --host 127.0.0.1 --port 8080 --inference-path /v1/audio/transcriptions
+# stt_provider = "groq"
+# stt_url = "http://127.0.0.1:8080/v1/audio/transcriptions"
+# Speech output: "system" (the OS voice, voice_name above) or "local" (an HTTP server, so
+# Piper, OmniVoice or any other engine can be swapped in). Edit it here: none of these keys can be
+# changed with /set or by the model; turn voice off and on after editing. Per sentence the server
+# gets POST tts_url with JSON {"model":"local","input":"...","voice":"<tts_voices entry, else kk|ru|en>",
+# "language":"kk|ru|en","response_format":"wav"} and answers 200 with a WAV (PCM16 mono), or a
+# non-2xx with {"error":{"message":"..."}}. Playback uses ffplay (part of ffmpeg).
+# tts_provider = "system"
+# tts_url = "http://127.0.0.1:8090/v1/audio/speech"
+# A blank voice means "send the language code". Example: tts_voices = { kk = "name", ru = "name" }
+# tts_voices = { kk = "", ru = "", en = "" }
 language = "ru"
 # How many earlier topics (title + one line) a new session is told about.
 recent_sessions = 5

@@ -5,6 +5,7 @@ pub mod tui;
 
 use crate::core::task::Choice;
 use crate::error::JumabekResult;
+use crate::voice::sentences::Lang;
 
 #[async_trait::async_trait]
 pub trait UserInterface: Send + Sync {
@@ -18,6 +19,10 @@ pub trait UserInterface: Send + Sync {
 
     async fn show_response(&mut self, text: &str) -> JumabekResult<()>;
 
+    async fn show_reply(&mut self, text: &str, _stated: Option<Lang>) -> JumabekResult<()> {
+        self.show_response(text).await
+    }
+
     async fn stream_begin(&mut self) -> JumabekResult<()> {
         Ok(())
     }
@@ -28,6 +33,14 @@ pub trait UserInterface: Send + Sync {
 
     async fn stream_end(&mut self, _keep: Option<&str>) -> JumabekResult<()> {
         Ok(())
+    }
+
+    async fn stream_end_reply(
+        &mut self,
+        keep: Option<&str>,
+        _stated: Option<Lang>,
+    ) -> JumabekResult<()> {
+        self.stream_end(keep).await
     }
 
     fn streams(&self) -> bool {

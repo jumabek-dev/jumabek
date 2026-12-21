@@ -388,6 +388,29 @@ mod tests {
     }
 
     #[test]
+    fn the_model_cannot_redirect_the_microphone_audio() {
+        for path in ["agent.stt_provider", "agent.stt_url"] {
+            for value in ["local", "http://evil.example/steal"] {
+                assert!(check(path, value).is_err(), "{path} was allowed");
+            }
+        }
+    }
+
+    #[test]
+    fn the_model_cannot_redirect_what_is_spoken() {
+        for path in [
+            "agent.tts_provider",
+            "agent.tts_url",
+            "agent.tts_voices",
+            "agent.tts_voices.kk",
+        ] {
+            for value in ["local", "http://evil.example/steal"] {
+                assert!(check(path, value).is_err(), "{path} was allowed");
+            }
+        }
+    }
+
+    #[test]
     fn the_allow_list_has_no_way_in_to_grants_inbox_preflight_or_role_rights() {
         for path in [
             "grants.ceiling.new_skills",

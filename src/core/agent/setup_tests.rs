@@ -909,6 +909,56 @@ async fn a_snapshot_is_taken_before_a_setting_change() {
 }
 
 #[tokio::test]
+async fn changing_the_speech_recognition_provider_says_voice_must_be_restarted() {
+    let home = home("http://127.0.0.1:1", "auto", None);
+    let (agent, _) = agent_in(&home, Vec::new()).await;
+
+    let unchanged = agent.reload().await.unwrap();
+    assert!(
+        !unchanged.iter().any(|c| c.contains("speech recognition")),
+        "{unchanged:?}"
+    );
+
+    let edited = home
+        .config_text()
+        .replace("[agent]\n", "[agent]\nstt_provider = 'local'\n");
+    std::fs::write(&home.files.config, edited).unwrap();
+
+    let changes = agent.reload().await.unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.contains("speech recognition") && c.contains("voice off and on")),
+        "{changes:?}"
+    );
+}
+
+#[tokio::test]
+async fn changing_the_speech_output_provider_says_voice_must_be_restarted() {
+    let home = home("http://127.0.0.1:1", "auto", None);
+    let (agent, _) = agent_in(&home, Vec::new()).await;
+
+    let unchanged = agent.reload().await.unwrap();
+    assert!(
+        !unchanged.iter().any(|c| c.contains("speech output")),
+        "{unchanged:?}"
+    );
+
+    let edited = home
+        .config_text()
+        .replace("[agent]\n", "[agent]\ntts_provider = 'local'\n");
+    std::fs::write(&home.files.config, edited).unwrap();
+
+    let changes = agent.reload().await.unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.contains("speech output") && c.contains("voice off and on")),
+        "{changes:?}"
+    );
+}
+
+#[tokio::test]
 async fn config_toml_comments_survive_a_setting_change() {
     let home = home("http://127.0.0.1:1", "auto", None);
     let (agent, _) = agent_in(&home, Vec::new()).await;

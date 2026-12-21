@@ -221,6 +221,16 @@ pub struct AgentSection {
     pub skill_timeout_sec: u64,
     #[serde(default)]
     pub voice_name: Option<String>,
+    #[serde(default = "default_stt_provider")]
+    pub stt_provider: String,
+    #[serde(default)]
+    pub stt_url: Option<String>,
+    #[serde(default = "default_tts_provider")]
+    pub tts_provider: String,
+    #[serde(default)]
+    pub tts_url: Option<String>,
+    #[serde(default)]
+    pub tts_voices: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_recent_sessions")]
@@ -231,6 +241,14 @@ pub struct AgentSection {
     /// takes a short turn of its own to tell the user the outcome.
     #[serde(default = "default_true")]
     pub report_subagents: bool,
+}
+
+fn default_stt_provider() -> String {
+    "groq".to_string()
+}
+
+fn default_tts_provider() -> String {
+    "system".to_string()
 }
 
 fn default_history_days() -> u32 {

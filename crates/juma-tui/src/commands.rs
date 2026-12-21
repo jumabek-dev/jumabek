@@ -646,7 +646,7 @@ pub const COMMANDS: &[Command] = &[
         "<cli|voice>",
         "leave the cockpit for another interface",
         "Switches how Juma is shown: cli is plain text, voice speaks and listens (needs a Groq \
-         key; /secret set voice). Start with `jumabek` to get the cockpit back.",
+         key, /secret set voice, or a local whisper-server: [agent] stt_provider = \"local\"). Start with `jumabek` to get the cockpit back.",
         "cli or voice",
         Group::Interface,
         Scope::Both,
@@ -668,8 +668,10 @@ pub const COMMANDS: &[Command] = &[
         &[],
         "",
         "turn the microphone on or off",
-        "Turns voice on or off. It needs a Groq key (/secret set voice); /mic checks the \
-         microphone first.",
+        "Turns voice on or off. It needs a Groq key (/secret set voice) or, with \
+         [agent] stt_provider = \"local\", a running whisper-server; /mic checks the \
+         microphone first. Replies are spoken by the system voice, or with [agent] \
+         tts_provider = \"local\" by a speech server at tts_url (needs ffplay).",
         "",
         Group::Interface,
         Scope::Both,

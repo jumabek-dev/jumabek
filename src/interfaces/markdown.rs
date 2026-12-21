@@ -608,7 +608,64 @@ pub fn render(markdown: &str, width: usize) -> Vec<String> {
     out
 }
 
+fn mark_path_backslashes(text: &str) -> String {
+    let mark = crate::voice::speech::BACKSLASH_MARK;
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '`'
+            && let Some(end) = find(&chars, i + 1, &['`'])
+        {
+            let inner: String = chars[i + 1..end].iter().collect();
+            match crate::voice::speech::code_path_name(&inner) {
+                Some(name) => out.push_str(&name),
+                None => {
+                    out.push('`');
+                    out.push_str(&crate::voice::speech::shield_marks(&inner));
+                    out.push('`');
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+
+        if chars[i] == '\\'
+            && let Some(&next) = chars.get(i + 1)
+        {
+            let after = chars.get(i + 2).copied();
+            if next.is_alphanumeric() {
+                out.push(mark);
+                i += 1;
+            } else if next == '\\' && after.is_some_and(char::is_alphanumeric) {
+                out.push(mark);
+                out.push_str("\\\\");
+                i += 2;
+            } else {
+                out.push(chars[i]);
+                out.push(next);
+                i += 2;
+            }
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
 pub fn to_speech(markdown: &str) -> String {
+    speech_text(markdown, false)
+}
+
+pub fn to_speech_local(markdown: &str) -> String {
+    speech_text(markdown, true)
+}
+
+fn speech_text(markdown: &str, local: bool) -> String {
     let mut out: Vec<String> = Vec::new();
     let lines: Vec<&str> = markdown.lines().collect();
     let mut i = 0;
@@ -645,10 +702,15 @@ pub fn to_speech(markdown: &str) -> String {
             line.to_string()
         };
 
-        let spans = parse_inline(&stripped, Style::default());
+        let source = if local {
+            mark_path_backslashes(&stripped)
+        } else {
+            stripped
+        };
+        let spans = parse_inline(&source, Style::default());
         let mut text = String::new();
         for span in &spans {
-            if span.style.dim && span.text.starts_with(" (http") {
+            if span.style.dim && (local || span.text.starts_with(" (http")) {
                 continue;
             }
             text.push_str(&span.text);

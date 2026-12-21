@@ -1044,6 +1044,7 @@ pub fn plain_text_answer(content: &str) -> Option<AgentResponse> {
         is_done: true,
         actions: Vec::new(),
         topic_changed: None,
+        lang: None,
     })
 }
 
@@ -1940,6 +1941,53 @@ mod tests {
     fn a_numeric_message_does_not_kill_the_turn() {
         let parsed = parse_agent_response(r#"{"message":42,"is_done":true}"#).unwrap();
         assert_eq!(parsed.message, "42");
+    }
+
+    fn stated_language(raw: &str) -> Option<crate::voice::sentences::Lang> {
+        parse_agent_response(raw).expect("must parse").lang
+    }
+
+    #[test]
+    fn a_stated_language_is_read_from_the_answer() {
+        use crate::voice::sentences::Lang;
+        assert_eq!(
+            stated_language(r#"{"message":"ok","lang":"kk","is_done":true}"#),
+            Some(Lang::Kk)
+        );
+        assert_eq!(
+            stated_language(r#"{"message":"ok","lang":" RU-ru ","is_done":true}"#),
+            Some(Lang::Ru)
+        );
+    }
+
+    #[test]
+    fn an_answer_without_a_language_parses_with_none() {
+        assert_eq!(stated_language(r#"{"message":"ok","is_done":true}"#), None);
+    }
+
+    #[test]
+    fn an_unknown_language_code_is_ignored_without_failing_the_answer() {
+        for code in ["de", "", "klingon", "kk kk"] {
+            let raw = format!(r#"{{"message":"ok","lang":"{code}","is_done":true}}"#);
+            assert_eq!(stated_language(&raw), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_language_of_the_wrong_type_is_ignored_without_failing_the_answer() {
+        for value in ["5", "true", "null", "[\"kk\"]", "{\"code\":\"kk\"}"] {
+            let raw = format!(r#"{{"message":"ok","lang":{value},"is_done":true}}"#);
+            assert_eq!(stated_language(&raw), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_stated_language_does_not_change_the_rest_of_the_answer() {
+        let parsed =
+            parse_agent_response(r#"{"message":"привет","lang":"ru","is_done":true,"actions":[]}"#)
+                .unwrap();
+        assert_eq!(parsed.message, "привет");
+        assert!(parsed.is_done && parsed.actions.is_empty());
     }
 
     #[test]

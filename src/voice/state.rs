@@ -55,10 +55,19 @@ impl VoiceGate {
         inner.muted_until = None;
     }
 
+    #[cfg(test)]
     pub fn end_speaking(&self) {
         let mut inner = self.lock();
         inner.state = VoiceState::Listening;
         inner.muted_until = Some(Instant::now() + self.tail);
+    }
+
+    pub fn finish_speaking(&self) {
+        let mut inner = self.lock();
+        if inner.state == VoiceState::Speaking {
+            inner.state = VoiceState::Listening;
+            inner.muted_until = Some(Instant::now() + self.tail);
+        }
     }
 
     pub fn idle(&self) {
@@ -133,6 +142,16 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(160));
         assert!(gate.is_capturing(), "never resumed after the tail");
+    }
+
+    #[test]
+    fn finishing_speech_does_not_reopen_a_gate_that_was_hushed() {
+        let gate = VoiceGate::new();
+        gate.begin_speaking();
+        gate.idle();
+        gate.finish_speaking();
+        assert_eq!(gate.state(), VoiceState::Idle);
+        assert!(!gate.is_capturing());
     }
 
     #[test]

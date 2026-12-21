@@ -294,6 +294,7 @@ pub(super) fn response(actions: Vec<ActionType>) -> AgentResponse {
         is_done: false,
         actions,
         topic_changed: None,
+        lang: None,
     }
 }
 

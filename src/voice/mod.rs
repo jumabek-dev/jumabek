@@ -1,4 +1,8 @@
+pub mod latin;
+pub mod local_tts;
 pub mod mic;
+pub mod numbers;
+pub mod sentences;
 pub mod speech;
 pub mod state;
 pub mod stt;
@@ -15,8 +19,9 @@ use crate::core::task::Choice;
 use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
 use crate::voice::mic::Mic;
+use crate::voice::sentences::Lang;
 use crate::voice::state::VoiceGate;
-use crate::voice::stt::Stt;
+use crate::voice::stt::{Provider, Stt};
 use crate::voice::tts::Tts;
 
 #[derive(Clone)]
@@ -33,6 +38,27 @@ pub enum Note {
     Heard(String),
     Speaking(String),
     Spoken,
+    SpeechFailed(String),
+}
+
+fn prepare(text: &str, keep_lines: bool) -> String {
+    if keep_lines {
+        speech::to_speakable_lines(text)
+    } else {
+        speech::to_speakable(text)
+    }
+}
+
+async fn say_until<C: std::future::Future>(
+    tts: &Tts,
+    text: &str,
+    stated: Option<Lang>,
+    cancel: C,
+) -> Option<JumabekResult<Option<String>>> {
+    tokio::select! {
+        said = tts.speak_reporting(text, stated) => Some(said),
+        _ = cancel => None,
+    }
 }
 
 pub struct Voice {
@@ -46,17 +72,18 @@ pub struct Voice {
 
 impl Voice {
     pub fn start(
-        groq_api_key: impl Into<String>,
-        voice_name: Option<String>,
+        provider: Provider,
+        speech: tts::Provider,
         language: Option<String>,
         echo: Echo,
     ) -> JumabekResult<Self> {
         let gate = VoiceGate::new();
+        let tts = Tts::new(gate.clone(), speech)?;
         let (mic, utterances) = Mic::start(gate.clone())?;
 
         Ok(Voice {
-            tts: Tts::new(gate.clone(), voice_name),
-            stt: Stt::new(groq_api_key, language)?,
+            tts,
+            stt: Stt::new(provider, language)?,
             mic,
             utterances: Mutex::new(utterances),
             gate,
@@ -83,20 +110,42 @@ impl Voice {
                     println!("  juma  {}", text);
                 }
                 Note::Spoken => {}
+                Note::SpeechFailed(message) => println!("  ! {}", message),
             },
         }
     }
 
     pub async fn say(&self, text: &str) -> JumabekResult<()> {
-        let spoken = speech::to_speakable(text);
+        self.say_in(text, None).await
+    }
+
+    pub async fn say_markdown(&self, markdown: &str, stated: Option<Lang>) -> JumabekResult<()> {
+        let text = if self.tts.keeps_lines() {
+            crate::interfaces::markdown::to_speech_local(markdown)
+        } else {
+            crate::interfaces::markdown::to_speech(markdown)
+        };
+        self.say_in(&text, stated).await
+    }
+
+    pub async fn say_in(&self, text: &str, stated: Option<Lang>) -> JumabekResult<()> {
+        let spoken = prepare(text, self.tts.keeps_lines());
         if spoken.is_empty() {
             return Ok(());
         }
 
-        self.note(Note::Speaking(spoken.clone()));
-        let said = self.tts.speak(&spoken).await;
+        self.note(Note::Speaking(spoken.replace('\n', " ")));
+        let said = match self.echo {
+            Echo::Terminal => say_until(&self.tts, &spoken, stated, tokio::signal::ctrl_c()).await,
+            Echo::Notes(_) => {
+                say_until(&self.tts, &spoken, stated, std::future::pending::<()>()).await
+            }
+        };
+        if let Some(Ok(Some(failure))) = &said {
+            self.note(Note::SpeechFailed(failure.clone()));
+        }
         self.note(Note::Spoken);
-        said
+        said.unwrap_or(Ok(None)).map(|_| ())
     }
 
     pub async fn listen(&self) -> JumabekResult<Option<String>> {
@@ -294,8 +343,11 @@ impl UserInterface for Voice {
     }
 
     async fn show_response(&mut self, text: &str) -> JumabekResult<()> {
-        self.say(&crate::interfaces::markdown::to_speech(text))
-            .await
+        self.show_reply(text, None).await
+    }
+
+    async fn show_reply(&mut self, text: &str, stated: Option<Lang>) -> JumabekResult<()> {
+        self.say_markdown(text, stated).await
     }
 
     async fn show_status(&mut self, text: &str) -> JumabekResult<()> {
@@ -412,6 +464,292 @@ mod tests {
             Choice::new("в Документах", "C:/Users/sosa/Documents/doc.txt"),
             Choice::new("в Загрузках", "C:/Users/sosa/Downloads/doc.txt"),
         ]
+    }
+
+    const REPLY: &str =
+        "## Итоги\n- файл готов\n- папка пуста\n\nВарианты: 1. в Документах. 2. в Загрузках";
+
+    #[test]
+    fn the_system_voice_gets_the_reply_exactly_as_before() {
+        let spoken = prepare(&crate::interfaces::markdown::to_speech(REPLY), false);
+        assert_eq!(
+            spoken,
+            speech::to_speakable(&crate::interfaces::markdown::to_speech(REPLY))
+        );
+        assert!(!spoken.contains('\n'), "{spoken}");
+    }
+
+    #[test]
+    fn the_local_voice_keeps_headings_and_bullets_as_separate_sentences() {
+        let spoken = local_of(REPLY);
+        assert_eq!(
+            sentences::split(&spoken),
+            vec![
+                "Итоги",
+                "файл готов",
+                "папка пуста",
+                "Варианты: 1. в Документах.",
+                "2. в Загрузках"
+            ]
+        );
+    }
+
+    const LOCATIONS: &str = r"Файл лежит в C:\Users\docs\report.txt, ссылка https://example.com/a.";
+
+    fn local_of(markdown: &str) -> String {
+        prepare(
+            &crate::interfaces::markdown::to_speech_local(markdown),
+            true,
+        )
+    }
+
+    fn system_of(markdown: &str) -> String {
+        prepare(&crate::interfaces::markdown::to_speech(markdown), false)
+    }
+
+    fn planned(text: &str, stated: Option<Lang>) -> Vec<(String, Lang)> {
+        sentences::plan(text, Lang::Ru, stated)
+            .into_iter()
+            .map(|(sentence, lang)| (numbers::spoken(&sentence, lang), lang))
+            .collect()
+    }
+
+    #[test]
+    fn the_local_voice_speaks_only_the_file_name_and_the_host() {
+        assert_eq!(
+            local_of(LOCATIONS),
+            "Файл лежит в report.txt, ссылка example.com."
+        );
+    }
+
+    #[test]
+    fn the_system_voice_still_gets_the_location_text_it_always_got() {
+        assert_eq!(
+            system_of(LOCATIONS),
+            "Файл лежит в C:Usersdocsreport.txt, ссылка https://example.com/a."
+        );
+    }
+
+    #[test]
+    fn the_system_voice_text_of_links_and_escapes_is_exactly_what_it_was_before() {
+        for (markdown, before) in [
+            (
+                r"Файл [C:\Users\docs\report.txt](https://ex.com/a) готов",
+                "Файл report.txt готов",
+            ),
+            (
+                r"Файл [report.txt](C:\Users\docs\report.txt) готов",
+                "Файл report.txt report.txt) готов",
+            ),
+            (r"Файл [C:\docs\a.txt](C:\docs\a.txt)", "Файл a.txt a.txt)"),
+            (r"[`C:\docs\a.txt`](x)", "a.txt (x)"),
+            (r"_a `C:\docs\a.txt` b_", "a a.txt b"),
+            (r"цена \*5\* и C:\a\b.txt", "цена 5 и C:ab.txt"),
+            ("a\u{E000}b `a\u{E000}b`", "a\u{E000}b a\u{E000}b"),
+        ] {
+            assert_eq!(system_of(markdown), before, "{markdown}");
+        }
+    }
+
+    #[test]
+    fn the_local_voice_drops_a_link_target_and_keeps_the_label_as_a_file_name() {
+        assert_eq!(
+            local_of(r"Файл [report.txt](C:\Users\docs\report.txt) готов"),
+            "Файл report.txt готов"
+        );
+        assert_eq!(
+            local_of(r"Файл [C:\Users\docs\report.txt](https://ex.com/a) готов"),
+            "Файл report.txt готов"
+        );
+    }
+
+    #[test]
+    fn a_code_span_keeps_the_underscores_of_a_file_name_and_a_command_is_not_shortened_as_one_path()
+    {
+        assert_eq!(
+            local_of("Файл `my_file_name.txt` готов"),
+            "Файл my_file_name.txt готов"
+        );
+        assert_eq!(
+            local_of(r"Файл `C:\Users\Иван Петров\Мои документы\отчёт за май.txt` готов"),
+            "Файл отчёт за май.txt готов"
+        );
+        assert_eq!(
+            local_of("Запусти `cd C:\\a\\b && dir`"),
+            "Запусти cd b && dir"
+        );
+    }
+
+    #[test]
+    fn a_path_in_a_code_span_or_in_quotes_reaches_the_local_voice_as_a_file_name() {
+        for markdown in [
+            r"Файл лежит в `C:\Users\docs\report.txt`.",
+            r#"Файл лежит в "C:\Users\docs\report.txt"."#,
+            r"Файл лежит в \\server\docs\report.txt.",
+            "Файл лежит в /home/sosa/docs/report.txt.",
+            "Файл лежит в ~/docs/report.txt.",
+            r"Файл лежит в `C:\Program Files\docs\report.txt`.",
+            "Файл лежит в `/home/my docs/report.txt`.",
+        ] {
+            assert_eq!(local_of(markdown), "Файл лежит в report.txt.", "{markdown}");
+        }
+    }
+
+    #[test]
+    fn a_file_name_and_a_host_stay_in_one_sentence_one_language_and_unrewritten() {
+        let spoken = local_of(LOCATIONS);
+        assert_eq!(
+            planned(&spoken, None),
+            vec![(
+                "Файл лежит в report.txt, ссылка example.com.".to_string(),
+                Lang::Ru
+            )]
+        );
+
+        let numbered =
+            local_of(r#"Открой "C:\Users\2024\v1.2.3\отчёт 2024.txt" и https://v2.example.com/5."#);
+        assert_eq!(numbered, "Открой отчёт 2024.txt и v2.example.com.");
+        assert_eq!(planned(&numbered, None).len(), 1);
+        assert_eq!(planned(&numbered, None)[0].0, numbered);
+    }
+
+    #[test]
+    fn a_kazakh_reply_with_a_path_keeps_the_path_in_the_kazakh_sentence() {
+        let spoken = local_of(r"Қайырлы кеш! Файл C:\Users\docs\report.txt қалтасында тұр.");
+        let parts = planned(&spoken, None);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[1].0.contains("report.txt"), "{parts:?}");
+        assert!(parts.iter().all(|(_, lang)| *lang == Lang::Kk), "{parts:?}");
+    }
+
+    #[test]
+    fn the_russian_question_after_a_kazakh_greeting_reaches_the_russian_voice() {
+        let spoken = local_of("Қайырлы кеш, Айбар! Приглушить свет, как обычно вечером?");
+        let langs: Vec<Lang> = planned(&spoken, None).into_iter().map(|p| p.1).collect();
+        assert_eq!(langs, vec![Lang::Kk, Lang::Ru]);
+        let langs: Vec<Lang> = planned(&spoken, Some(Lang::Kk))
+            .into_iter()
+            .map(|p| p.1)
+            .collect();
+        assert_eq!(langs, vec![Lang::Kk, Lang::Ru]);
+    }
+
+    #[tokio::test]
+    async fn a_hung_speech_server_is_cut_short_by_the_interrupt() {
+        use crate::voice::local_tts::support::*;
+
+        let (url, _) = stub(|_| Reply {
+            delay_ms: 30_000,
+            ..ok_reply("x")
+        })
+        .await;
+        let provider = tts::Provider::from_config(
+            "local",
+            Some(&url),
+            &std::collections::BTreeMap::new(),
+            None,
+            "ru",
+        )
+        .unwrap();
+        let gate = VoiceGate::new();
+        let tts = Tts::with_player(
+            gate.clone(),
+            provider,
+            std::sync::Arc::new(Recorder::default()),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+
+        let said = say_until(
+            &tts,
+            "Привет.",
+            None,
+            tokio::time::sleep(std::time::Duration::from_millis(150)),
+        )
+        .await;
+
+        assert!(said.is_none(), "the speech was not interrupted");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(gate.state(), state::VoiceState::Listening);
+    }
+
+    #[tokio::test]
+    async fn the_language_a_reply_states_reaches_the_speech_request_through_the_voice_path() {
+        use crate::voice::local_tts::support::*;
+
+        let (url, seen) = stub(|b| ok_reply(b["input"].as_str().unwrap())).await;
+        let provider = tts::Provider::from_config(
+            "local",
+            Some(&url),
+            &std::collections::BTreeMap::new(),
+            None,
+            "ru",
+        )
+        .unwrap();
+        let tts = Tts::with_player(
+            VoiceGate::new(),
+            provider,
+            std::sync::Arc::new(Recorder::default()),
+        )
+        .unwrap();
+        let spoken = prepare(
+            &crate::interfaces::markdown::to_speech("Терезені жаптым."),
+            true,
+        );
+
+        let said = say_until(&tts, &spoken, Some(Lang::Kk), std::future::pending::<()>()).await;
+
+        assert!(matches!(said, Some(Ok(None))));
+        let seen = seen.lock().unwrap().clone();
+        let body: serde_json::Value =
+            serde_json::from_str(seen[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["language"], "kk");
+        assert_eq!(body["input"], "Терезені жаптым.");
+    }
+
+    #[tokio::test]
+    async fn the_requests_of_a_russian_and_a_kazakh_sentence_carry_no_latin_letters() {
+        use crate::voice::local_tts::support::*;
+
+        let (url, seen) = stub(|b| ok_reply(b["input"].as_str().unwrap())).await;
+        let provider = tts::Provider::from_config(
+            "local",
+            Some(&url),
+            &std::collections::BTreeMap::new(),
+            None,
+            "ru",
+        )
+        .unwrap();
+        let tts = Tts::with_player(
+            VoiceGate::new(),
+            provider,
+            std::sync::Arc::new(Recorder::default()),
+        )
+        .unwrap();
+        let spoken = local_of(
+            "Wi-Fi қосылды. WhatsApp-қа хабарлама жібердім, файл аты `C:\\docs\\report.pdf`. \
+             Подключил колонку к Wi-Fi и открыл YouTube. Open the file.",
+        );
+
+        let said = say_until(&tts, &spoken, None, std::future::pending::<()>()).await;
+
+        assert!(matches!(said, Some(Ok(None))));
+        let seen = seen.lock().unwrap().clone();
+        let bodies: Vec<serde_json::Value> = seen
+            .iter()
+            .map(|s| serde_json::from_str(s.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 4);
+        for body in &bodies {
+            let input = body["input"].as_str().unwrap();
+            let latin = input.chars().any(latin::is_latin);
+            assert_eq!(latin, body["language"] == "en", "{input}");
+        }
+        assert_eq!(bodies[0]["input"], "вай-фай қосылды.");
+        assert_eq!(
+            bodies[1]["input"],
+            "уатсапқа хабарлама жібердім, файл аты репорт нүкте пэ-дэ-эф."
+        );
     }
 
     #[test]

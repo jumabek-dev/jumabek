@@ -26,6 +26,7 @@ use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
 use crate::memory::Memory;
 use crate::memory::chat::Kind as ChatKind;
+use crate::voice::sentences::Lang;
 use crate::voice::{Echo, Note, Voice};
 
 const WAITING_POLL: Duration = Duration::from_millis(250);
@@ -75,7 +76,9 @@ enum Incoming {
     VoiceOff,
 }
 
-type Speaker = Arc<Mutex<Option<UnboundedSender<String>>>>;
+type Spoken = (String, Option<Lang>);
+
+type Speaker = Arc<Mutex<Option<UnboundedSender<Spoken>>>>;
 
 pub struct TuiUi {
     screen: UnboundedSender<Incoming>,
@@ -129,11 +132,11 @@ impl TuiUi {
         let _ = self.screen.send(Incoming::Event(event));
     }
 
-    fn speak(&self, text: &str) {
+    fn speak(&self, text: &str, stated: Option<Lang>) {
         if let Ok(guard) = self.speaker.lock()
             && let Some(speaker) = guard.as_ref()
         {
-            let _ = speaker.send(crate::interfaces::markdown::to_speech(text));
+            let _ = speaker.send((text.to_string(), stated));
         }
     }
 }
@@ -156,8 +159,12 @@ impl UserInterface for TuiUi {
     }
 
     async fn show_response(&mut self, text: &str) -> JumabekResult<()> {
+        self.show_reply(text, None).await
+    }
+
+    async fn show_reply(&mut self, text: &str, stated: Option<Lang>) -> JumabekResult<()> {
         self.show(Event::Say(text.to_string()));
-        self.speak(text);
+        self.speak(text, stated);
         Ok(())
     }
 
@@ -172,9 +179,17 @@ impl UserInterface for TuiUi {
     }
 
     async fn stream_end(&mut self, keep: Option<&str>) -> JumabekResult<()> {
+        self.stream_end_reply(keep, None).await
+    }
+
+    async fn stream_end_reply(
+        &mut self,
+        keep: Option<&str>,
+        stated: Option<Lang>,
+    ) -> JumabekResult<()> {
         self.show(Event::StreamEnd(keep.map(str::to_string)));
         if let Some(text) = keep {
-            self.speak(text);
+            self.speak(text, stated);
         }
         Ok(())
     }
@@ -283,7 +298,7 @@ impl Notifier for CockpitNotifier {
         if let Ok(guard) = self.speaker.lock()
             && let Some(speaker) = guard.as_ref()
         {
-            let _ = speaker.send(crate::interfaces::markdown::to_speech(&text));
+            let _ = speaker.send((text, None));
         }
     }
 
@@ -1044,6 +1059,10 @@ impl Screen {
         let to_screen = self.to_screen.clone();
         let echo = Echo::Notes(Arc::new(move |note| {
             let phase = match note {
+                Note::SpeechFailed(message) => {
+                    let _ = to_screen.send(Incoming::Event(Event::Error(message)));
+                    None
+                }
                 Note::Listening | Note::Spoken => Some(VoicePhase::Listening),
                 Note::Transcribing { .. } => Some(VoicePhase::Transcribing),
                 Note::Speaking(_) => Some(VoicePhase::Speaking),
@@ -1067,11 +1086,11 @@ impl Screen {
             }
         };
 
-        let (say, mut to_say) = unbounded_channel::<String>();
+        let (say, mut to_say) = unbounded_channel::<Spoken>();
         let talker = Arc::clone(&voice);
         let speaker = tokio::spawn(async move {
-            while let Some(text) = to_say.recv().await {
-                let _ = talker.say(&text).await;
+            while let Some((text, stated)) = to_say.recv().await {
+                let _ = talker.say_markdown(&text, stated).await;
             }
         });
         if let Ok(mut slot) = self.speaker.lock() {
@@ -1456,6 +1475,49 @@ mod tests {
             !asked.local,
             "the core's request was marked as the screen's own"
         );
+    }
+
+    fn ui_with_a_speaking_queue() -> (TuiUi, Pending, UnboundedReceiver<Spoken>) {
+        let (ui, pending) = channel();
+        let (queue, spoken) = unbounded_channel();
+        *pending.speaker.lock().unwrap() = Some(queue);
+        (ui, pending, spoken)
+    }
+
+    #[tokio::test]
+    async fn the_language_the_model_stated_travels_with_the_reply_into_the_speaking_queue() {
+        let (mut ui, _pending, mut spoken) = ui_with_a_speaking_queue();
+
+        ui.show_reply("Терезені жаптым.", Some(Lang::Kk))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            spoken.try_recv().unwrap(),
+            ("Терезені жаптым.".to_string(), Some(Lang::Kk))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_carries_the_stated_language_into_the_speaking_queue() {
+        let (mut ui, _pending, mut spoken) = ui_with_a_speaking_queue();
+
+        ui.stream_end_reply(Some("Терезені жаптым."), Some(Lang::Kk))
+            .await
+            .unwrap();
+
+        assert_eq!(spoken.try_recv().unwrap().1, Some(Lang::Kk));
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_stated_language_is_queued_for_the_heuristic() {
+        let (mut ui, _pending, mut spoken) = ui_with_a_speaking_queue();
+
+        ui.show_response("Привет.").await.unwrap();
+        ui.stream_end(Some("Пока.")).await.unwrap();
+
+        assert_eq!(spoken.try_recv().unwrap().1, None);
+        assert_eq!(spoken.try_recv().unwrap().1, None);
     }
 
     #[test]

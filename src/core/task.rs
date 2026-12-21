@@ -1,5 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::voice::sentences::Lang;
+
 fn flexible_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -88,6 +90,17 @@ where
     Ok(Some(TopicChange {
         title: title.trim().to_string(),
     }))
+}
+
+fn flexible_lang<'de, D>(deserializer: D) -> Result<Option<Lang>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(code) => Lang::from_model(&code),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -902,6 +915,12 @@ pub struct AgentResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub topic_changed: Option<TopicChange>,
+    #[serde(
+        default,
+        deserialize_with = "flexible_lang",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lang: Option<Lang>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -932,6 +951,7 @@ pub fn agent_response_schema() -> serde_json::Value {
         "type": "object",
         "properties": {
             "message": { "type": "string" },
+            "lang": { "type": "string" },
             "is_done": { "type": "boolean" },
             "actions": { "type": "array", "items": { "oneOf": action_type_schemas() } },
             "topic_changed": {
