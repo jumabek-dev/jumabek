@@ -1,0 +1,208 @@
+name: release-skill
+
+# Releases one skill on its own, without building or versioning JumaBek.
+# Tag format: skill-<package>-v<version>, e.g. skill-telegram_bot-v1.0.0
+
+on:
+  push:
+    tags: ["skill-*-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Skill tag to build, skill-<package>-v<version> (for a dry run)"
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+      version: ${{ steps.parse.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: parse and validate the tag
+        id: parse
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          case "$TAG" in
+            skill-*-v[0-9]*) ;;
+            *)
+              echo "::error::tag '$TAG' does not look like skill-<package>-v<version>, e.g. skill-telegram_bot-v1.0.0"
+              exit 1
+              ;;
+          esac
+
+          rest="${TAG#skill-}"
+          package="${rest%%-v[0-9]*}"
+          version="${rest#"$package"-v}"
+
+          case "$package" in
+            telegram | telegram_bot | searxng_search) ;;
+            *)
+              echo "::error::unknown skill '$package' in tag '$TAG'; expected one of: telegram, telegram_bot, searxng_search"
+              exit 1
+              ;;
+          esac
+
+          actual=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r --arg n "$package" '.packages[] | select(.name == $n) | .version' \
+            | tr -d '\r')
+          if [ -z "$actual" ]; then
+            echo "::error::cannot read the version of $package from cargo metadata"
+            exit 1
+          fi
+          if [ "$version" != "$actual" ]; then
+            echo "::error::tag '$TAG' says version $version, but $package is $actual in its Cargo.toml; bump the version or fix the tag"
+            exit 1
+          fi
+
+          echo "releasing $package $version"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: validate
+    runs-on: ubuntu-latest
+    env:
+      PACKAGE: ${{ needs.validate.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: skill-check
+          cache-on-failure: true
+
+      - name: clippy
+        run: cargo clippy --locked --all-targets -p "$PACKAGE" -- -D warnings
+
+      - name: test
+        run: cargo test --locked -p "$PACKAGE"
+
+  build:
+    needs: [validate, check]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    env:
+      PACKAGE: ${{ needs.validate.outputs.package }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-skill-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: build
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }} -p "$PACKAGE"
+
+      - name: archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          built="target/$TARGET/release"
+          bin="$PACKAGE"
+          if [ "$ARCHIVE" = "zip" ]; then
+            bin="$PACKAGE.exe"
+          fi
+          if [ ! -f "$built/$bin" ]; then
+            echo "::error::missing binary $built/$bin"
+            exit 1
+          fi
+
+          name="skill-$PACKAGE-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp "$built/$bin" "dist/$name/"
+          cp skills/LICENSE "dist/$name/"
+
+          cd dist
+          if [ "$ARCHIVE" = "zip" ]; then
+            7z a "$name.zip" "$name" > /dev/null
+            asset="$name.zip"
+          else
+            tar czf "$name.tar.gz" "$name"
+            asset="$name.tar.gz"
+          fi
+
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
+
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/${{ env.ASSET }}
+            dist/${{ env.ASSET }}.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PACKAGE: ${{ needs.validate.outputs.package }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          ls -la artifacts
+          gh release create "$TAG" \
+            --verify-tag \
+            --latest=false \
+            --title "Skill $PACKAGE $VERSION" \
+            --notes "Standalone release of the \`$PACKAGE\` skill, version $VERSION. It is released independently of JumaBek; see the JumaBek releases for the agent itself." \
+            artifacts/*

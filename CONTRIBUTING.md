@@ -56,3 +56,19 @@ A few things the codebase cares about:
   mean, it is testing too much.
 - **Skills speak the protocol, nothing else.** stdout belongs to the protocol; diagnostics go
   to stderr. A skill that prints to stdout corrupts the line the core is parsing.
+
+## Releasing a skill
+
+The skills `telegram`, `telegram_bot` and `searxng_search` are released on their own, without
+building JumaBek or changing its version. Bump `version` in the skill's `Cargo.toml`, commit,
+then push a tag named `skill-<package>-v<version>`:
+
+```bash
+git tag skill-telegram_bot-v1.0.1
+git push origin skill-telegram_bot-v1.0.1
+```
+
+The `release-skill` workflow checks that the tag matches the version in `Cargo.toml`, runs
+clippy and the tests for that skill only, builds it for every target and publishes a GitHub
+release with the archives and checksums. It is not marked as the latest release, so the
+installer and `/update` keep following JumaBek's own `v*` releases.
