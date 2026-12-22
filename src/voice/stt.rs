@@ -140,9 +140,13 @@ impl Stt {
             .mime_str("audio/wav")
             .map_err(|e| JumabekError::InternalError(format!("bad audio part: {}", e)))?;
 
+        let format = match self.provider {
+            Provider::Groq { .. } => "json",
+            Provider::Local { .. } => "verbose_json",
+        };
         let mut form = Form::new()
             .part("file", part)
-            .text("response_format", "json");
+            .text("response_format", format);
 
         if matches!(self.provider, Provider::Groq { .. }) {
             form = form.text("model", MODEL);
@@ -210,7 +214,8 @@ fn parse_transcription(provider: &Provider, status: u16, body: &str) -> JumabekR
     match value.get("text").and_then(|t| t.as_str()) {
         Some(text) => {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if is_hallucination(&text) {
+            let silent = matches!(provider, Provider::Local { .. }) && mostly_no_speech(&value);
+            if silent || is_hallucination(&text) {
                 return Ok(String::new());
             }
             Ok(text)
@@ -227,36 +232,144 @@ const HALLUCINATIONS_EXACT: &[&str] = &[
     "bye bye",
     "you",
     "thank you",
+    "thanks",
     "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+    "like and subscribe",
     "subscribe",
     "спасибо",
     "спасибо за просмотр",
     "спасибо за внимание",
     "продолжение следует",
+    "до новых встреч",
+    "субтитры",
+    "рахмет",
+    "көргеніңізге рахмет",
+    "назарларыңызға рақмет",
+    "көріп отырғаныңыз үшін рахмет",
 ];
 
 const HALLUCINATIONS_PREFIX: &[&str] = &[
     "субтитры сделал",
     "субтитры делал",
+    "субтитры создавал",
+    "субтитры подготовил",
+    "субтитры подогнал",
+    "субтитры добавил",
+    "субтитры предоставил",
+    "субтитры сделаны",
+    "субтитры созданы",
+    "субтитры подготовлены",
+    "субтитры от ",
+    "субтитры:",
     "редактор субтитров",
     "подписывайтесь на канал",
-    "продолжение следует",
+    "субтитрлер",
+    "subtitles by",
+    "subtitles made by",
+    "subtitled by",
+    "captions by",
+    "transcribed by",
+    "translated by",
 ];
 
+const HALLUCINATIONS_WORD: &[&str] = &["dimatorzok", "amara.org"];
+
+const TAG_PAIRS: &[(char, char)] = &[
+    ('[', ']'),
+    ('(', ')'),
+    ('{', '}'),
+    ('*', '*'),
+    ('♪', '♪'),
+    ('♫', '♫'),
+];
+
+const NO_SPEECH_ABOVE: f64 = 0.6;
+const UNSURE_BELOW: f64 = -1.0;
+
+fn without_tags(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let closing = TAG_PAIRS
+            .iter()
+            .find(|(open, _)| *open == chars[at])
+            .and_then(|(_, close)| {
+                chars[at + 1..]
+                    .iter()
+                    .position(|c| c == close)
+                    .map(|n| at + 1 + n)
+            });
+        match closing {
+            Some(end) => {
+                out.push(' ');
+                at = end + 1;
+            }
+            None => {
+                out.push(chars[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
 fn is_hallucination(text: &str) -> bool {
-    let cleaned: String = text
+    let untagged = without_tags(text);
+    let cleaned: String = untagged
         .to_lowercase()
         .chars()
-        .filter(|c| !matches!(c, '.' | ',' | '!' | '?' | '…' | '"' | '\'' | '-'))
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() || matches!(c, ':' | '.') {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned.trim_matches(['.', ':', ' ']).to_string();
+    let words: String = cleaned.replace('.', " ");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    if cleaned.is_empty() {
+    if !words.chars().any(|c| c.is_alphanumeric()) {
         return true;
     }
 
-    HALLUCINATIONS_EXACT.iter().any(|p| cleaned == *p)
-        || HALLUCINATIONS_PREFIX.iter().any(|p| cleaned.starts_with(p))
+    is_corrector_credit(&cleaned)
+        || HALLUCINATIONS_EXACT.iter().any(|p| words == *p)
+        || HALLUCINATIONS_PREFIX
+            .iter()
+            .any(|p| words.starts_with(p) || cleaned.starts_with(p))
+        || HALLUCINATIONS_WORD.iter().any(|p| {
+            cleaned
+                .split_whitespace()
+                .any(|w| w.trim_end_matches('.') == *p)
+        })
+}
+
+fn mostly_no_speech(value: &serde_json::Value) -> bool {
+    let Some(segments) = value.get("segments").and_then(|s| s.as_array()) else {
+        return false;
+    };
+    !segments.is_empty() && segments.iter().all(|s| {
+        let chance = s.get("no_speech_prob").and_then(|p| p.as_f64());
+        let logprob = s.get("avg_logprob").and_then(|p| p.as_f64());
+        matches!((chance, logprob), (Some(c), Some(l)) if c > NO_SPEECH_ABOVE && l < UNSURE_BELOW)
+    })
+}
+
+fn is_corrector_credit(cleaned: &str) -> bool {
+    let Some(rest) = cleaned.strip_prefix("корректор") else {
+        return false;
+    };
+    if rest.starts_with(':') {
+        return true;
+    }
+    let mut chars = rest.strip_prefix(' ').unwrap_or("").chars();
+    matches!((chars.next(), chars.next()), (Some(c), Some('.')) if c.is_alphabetic())
 }
 
 #[cfg(test)]
@@ -616,6 +729,138 @@ mod tests {
                 "did not filter: {text}"
             );
         }
+    }
+
+    fn dropped(text: &str) -> bool {
+        let body = serde_json::json!({ "text": text }).to_string();
+        parse_transcription(200, &body).unwrap().is_empty()
+    }
+
+    #[test]
+    fn a_transcript_of_only_a_bracketed_tag_is_dropped() {
+        for text in [
+            "[Скоро]",
+            "[Слышен звук от микрофона]",
+            "[BLANK_AUDIO]",
+            "(стук)",
+            "[музыка] (смех)",
+            "{noise}",
+            "♪ ♪",
+        ] {
+            assert!(dropped(text), "kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_transcript_of_only_an_asterisk_tag_is_dropped() {
+        for text in ["*смех*", "*звук отверстия*", "*шип*", "*взрыв*", "*кашель*"]
+        {
+            assert!(dropped(text), "kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_transcript_without_letters_is_dropped() {
+        for text in ["...", "?!", "- -", "♪", "—"] {
+            assert!(dropped(text), "kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_known_hallucination_on_silence_is_dropped() {
+        for text in [
+            "Thank you for watching!",
+            "Спасибо за просмотр.",
+            "you",
+            "Рахмет",
+        ] {
+            assert!(dropped(text), "kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_subtitle_credit_from_whisper_is_dropped() {
+        for text in [
+            "[Субтитры делал Семен Горбатов]",
+            "Субтитры делал Семен Горбатов",
+            "Субтитры сделал DimaTorzok",
+            "Субтитры создавал Иван Петров",
+            "Субтитры подготовил Иван",
+            "Субтитры сделаны сообществом Amara.org",
+            "Субтитры: Иван Петров",
+            "Редактор субтитров А.Семкин Корректор А.Егорова",
+            "Корректор А.Кулакова",
+            "Продолжение следует...",
+            "Спасибо за внимание!",
+            "Subtitles by the Amara.org community",
+            "Thanks for watching",
+            "Иван DimaTorzok",
+        ] {
+            assert!(dropped(text), "kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_real_request_containing_a_hallucination_phrase_is_kept() {
+        for text in [
+            "включи субтитры в видео",
+            "спасибо, теперь открой хром",
+            "thank you, now open the browser",
+            "открой *файл* и закрой",
+            "продолжение следует после рекламы, открой сайт",
+            "напомни сказать рахмет маме",
+        ] {
+            assert!(!dropped(text), "dropped: {text}");
+        }
+    }
+
+    #[test]
+    fn a_local_answer_that_is_all_no_speech_and_unsure_is_dropped() {
+        let body = r#"{"text":" Привет!","segments":[{"no_speech_prob":0.93,"avg_logprob":-1.5}]}"#;
+        let out = super::parse_transcription(&local(LOCAL_ENDPOINT), 200, body).unwrap();
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn a_confident_local_answer_is_kept_even_with_a_high_no_speech_figure() {
+        let body = r#"{"text":" Привет!","segments":[{"no_speech_prob":0.93,"avg_logprob":-0.2}]}"#;
+        let out = super::parse_transcription(&local(LOCAL_ENDPOINT), 200, body).unwrap();
+        assert_eq!(out, "Привет!");
+    }
+
+    #[test]
+    fn a_local_segment_without_a_logprob_is_kept() {
+        let body = r#"{"text":" Привет!","segments":[{"no_speech_prob":0.93}]}"#;
+        let out = super::parse_transcription(&local(LOCAL_ENDPOINT), 200, body).unwrap();
+        assert_eq!(out, "Привет!");
+    }
+
+    #[test]
+    fn a_proofreader_request_is_not_a_subtitle_credit() {
+        assert!(!dropped("корректор, проверь текст"));
+        assert!(!dropped("корректор проверь текст"));
+        assert!(dropped("Корректор: Иван Петров"));
+    }
+
+    #[test]
+    fn a_local_answer_with_speech_in_it_is_kept() {
+        let body = r#"{"text":" Привет!","segments":[{"text":"Привет!","no_speech_prob":0.07}]}"#;
+        let out = super::parse_transcription(&local(LOCAL_ENDPOINT), 200, body).unwrap();
+        assert_eq!(out, "Привет!");
+    }
+
+    #[test]
+    fn the_groq_answer_ignores_no_speech_figures() {
+        let body = r#"{"text":"Привет!","segments":[{"no_speech_prob":0.93}]}"#;
+        assert_eq!(parse_transcription(200, body).unwrap(), "Привет!");
+    }
+
+    #[tokio::test]
+    async fn the_local_provider_asks_for_the_verbose_answer() {
+        let (url, seen) = stub_server(r#"{"text":"да"}"#).await;
+        let stt = Stt::new(local(&url), None).unwrap();
+        stt.transcribe(&[0i16; 1600]).await.unwrap();
+        assert!(seen.await.unwrap().contains("verbose_json"));
     }
 
     #[test]

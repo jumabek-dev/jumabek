@@ -1943,6 +1943,16 @@ mod tests {
         assert_eq!(parsed.message, "42");
     }
 
+    #[test]
+    fn a_response_without_a_message_still_parses_with_its_actions() {
+        let parsed = parse_agent_response(
+            r#"{"is_done":false,"actions":[{"type":"ExecuteModule","module":"m","method":"x","args":""}]}"#,
+        )
+        .unwrap();
+        assert!(parsed.message.is_empty());
+        assert_eq!(parsed.actions.len(), 1);
+    }
+
     fn stated_language(raw: &str) -> Option<crate::voice::sentences::Lang> {
         parse_agent_response(raw).expect("must parse").lang
     }

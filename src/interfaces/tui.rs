@@ -1038,13 +1038,16 @@ impl Screen {
                     backups.unwrap_or_default(),
                     super::hints::settings(),
                     super::hints::secrets(),
+                    super::hints::speakers(),
                 ),
             )
         })
         .await
         .unwrap_or_default();
         let mut shown = panels(glance, usage, snapshots);
-        (shown.backups, shown.settings, shown.secrets) = choices;
+        let speakers;
+        (shown.backups, shown.settings, shown.secrets, speakers) = choices;
+        self.note(Event::Speakers(speakers));
         self.note(Event::Cockpit(shown));
     }
 
@@ -1061,6 +1064,10 @@ impl Screen {
             let phase = match note {
                 Note::SpeechFailed(message) => {
                     let _ = to_screen.send(Incoming::Event(Event::Error(message)));
+                    None
+                }
+                Note::Fingerprint(message) => {
+                    let _ = to_screen.send(Incoming::Event(Event::Info(message)));
                     None
                 }
                 Note::Listening | Note::Spoken => Some(VoicePhase::Listening),

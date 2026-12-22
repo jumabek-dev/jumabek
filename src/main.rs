@@ -70,6 +70,9 @@ enum Command {
     Project(String),
     Kb(String),
     Mic,
+    VoiceEnroll(String),
+    VoiceSpeakers,
+    VoiceForget(String),
     Update {
         check: bool,
     },
@@ -443,6 +446,32 @@ async fn main() -> JumabekResult<()> {
                 match level {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => ui.show_error(&e.to_string()).await?,
+                    Err(e) => ui.show_error(&e.to_string()).await?,
+                }
+            }
+
+            Command::VoiceEnroll(name) => {
+                if let Err(e) = run_speaker_enrolment(ui.as_mut(), &name).await {
+                    ui.show_error(&e.to_string()).await?;
+                }
+            }
+
+            Command::VoiceSpeakers => {
+                let listed = Config::load()
+                    .and_then(|(config, _)| voice::console::book_of(&config))
+                    .and_then(|book| voice::console::speakers_lines(&book));
+                match listed {
+                    Ok(lines) => ui.show_response(&fenced(&lines)).await?,
+                    Err(e) => ui.show_error(&e.to_string()).await?,
+                }
+            }
+
+            Command::VoiceForget(name) => {
+                let said = Config::load()
+                    .and_then(|(config, _)| voice::console::book_of(&config))
+                    .and_then(|book| voice::console::forget_line(&book, &name));
+                match said {
+                    Ok(line) => ui.show_status(&line).await?,
                     Err(e) => ui.show_error(&e.to_string()).await?,
                 }
             }
@@ -1161,6 +1190,32 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             voice::mic::level_check(*seconds)?;
         }
 
+        Manage::Voice { action } => {
+            let (config, _) = Config::load()?;
+            match action {
+                cli_args::VoiceAction::Enroll { name, file } => {
+                    let settings = voice::console::settings_of(&config)?;
+                    let book = voice::console::book_of(&config)?;
+                    let said = voice::console::enroll(&settings, &book, name, file, &|line| {
+                        println!("  {}", line)
+                    })
+                    .await?;
+                    watchdog.log_event(&format!("enrolled the voice of {}", name));
+                    println!("  {}", said);
+                }
+                cli_args::VoiceAction::Speakers => {
+                    let book = voice::console::book_of(&config)?;
+                    for line in voice::console::speakers_lines(&book)? {
+                        println!("  {}", line);
+                    }
+                }
+                cli_args::VoiceAction::Forget { name } => {
+                    let book = voice::console::book_of(&config)?;
+                    println!("  {}", voice::console::forget_line(&book, name)?);
+                }
+            }
+        }
+
         Manage::Doctor => {
             let checks = doctor::run().await?;
             doctor::print(&checks);
@@ -1443,6 +1498,19 @@ fn parse_command(input: &str) -> Command {
             Some(mode) => Command::Switch(mode),
             None => usage(),
         },
+        "voice" if !argument.is_empty() => {
+            let name = rest
+                .split_whitespace()
+                .skip(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            match argument {
+                "speakers" if name.is_empty() => Command::VoiceSpeakers,
+                "enroll" if !name.is_empty() => Command::VoiceEnroll(name),
+                "forget" if !name.is_empty() => Command::VoiceForget(name),
+                _ => usage(),
+            }
+        }
         "cli" | "voice" => match Mode::parse(cmd.name) {
             Some(mode) => Command::Switch(mode),
             None => usage(),
@@ -1538,7 +1606,47 @@ fn build_voice(echo: voice::Echo) -> JumabekResult<Voice> {
         &config.agent.language,
     )?;
 
-    Voice::start(provider, speech, Some(config.agent.language.clone()), echo)
+    let speaker = match voice::speaker::Settings::from_config(
+        &config.agent.speaker_provider,
+        config.agent.speaker_url.as_deref(),
+        config.agent.speaker_threshold,
+        config.agent.speaker_margin,
+    )? {
+        Some(settings) => {
+            let book = Arc::new(voice::speakers::Book::open(&config.db_path())?);
+            Some(voice::speaker::Identifier::new(&settings, book)?)
+        }
+        None => None,
+    };
+
+    Voice::start(
+        provider,
+        speech,
+        Some(config.agent.language.clone()),
+        echo,
+        speaker,
+    )
+}
+
+async fn run_speaker_enrolment(ui: &mut dyn UserInterface, name: &str) -> JumabekResult<()> {
+    let (config, _) = Config::load()?;
+    let settings = voice::console::settings_of(&config)?;
+    let book = voice::console::book_of(&config)?;
+    let (lines, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let say = move |line: String| {
+        let _ = lines.send(line);
+    };
+    let mut work = std::pin::pin!(voice::console::enroll(&settings, &book, name, &[], &say));
+    let done = loop {
+        tokio::select! {
+            Some(line) = heard.recv() => ui.show_status(&line).await?,
+            done = &mut work => break done,
+        }
+    };
+    while let Ok(line) = heard.try_recv() {
+        ui.show_status(&line).await?;
+    }
+    ui.show_status(&done?).await
 }
 
 #[cfg(test)]

@@ -45,6 +45,7 @@ pub(super) struct Ui {
     pub(super) permissions: Vec<String>,
     pub(super) described: Vec<String>,
     pub(super) statuses: Vec<String>,
+    replies: Vec<String>,
     choices: usize,
     while_asking: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -56,6 +57,7 @@ impl Ui {
             permissions: Vec::new(),
             described: Vec::new(),
             statuses: Vec::new(),
+            replies: Vec::new(),
             choices: 0,
             while_asking: None,
         }
@@ -74,7 +76,8 @@ impl UserInterface for Ui {
         Ok(None)
     }
 
-    async fn show_response(&mut self, _text: &str) -> JumabekResult<()> {
+    async fn show_response(&mut self, text: &str) -> JumabekResult<()> {
+        self.replies.push(text.to_string());
         Ok(())
     }
 
@@ -344,6 +347,41 @@ pub(super) async fn told(
         StepOutcome::Finished => "[finished]".to_string(),
         StepOutcome::Aborted(why) => why,
     }
+}
+
+#[tokio::test]
+async fn a_working_turn_without_a_message_runs_its_action_and_says_nothing() {
+    let silent = serde_json::json!({
+        "is_done": false,
+        "actions": [{ "type": "ExecuteModule", "module": "tool", "method": "look", "args": "x" }]
+    })
+    .to_string();
+    let model = model_that_says(vec![silent, finished()]).await;
+    let (agent, runs) = agent_in(WorkMode::Auto, &model).await;
+    let mut ui = Ui::saying(false);
+
+    let task = agent.new_task("t", "look".to_string()).await;
+    let ended = agent.run(&mut ui, task).await.expect("the run failed");
+
+    assert!(ended.finished, "it stopped early: {}", ended.text);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(ui.replies, vec!["all done".to_string()]);
+}
+
+#[tokio::test]
+async fn a_finished_turn_without_a_message_says_nothing() {
+    let quiet = serde_json::json!({ "message": "", "is_done": true, "actions": [] }).to_string();
+    let (model, seen) = model_that_says_noting(vec![quiet]).await;
+    let (agent, runs) = agent_in(WorkMode::Auto, &model).await;
+    let mut ui = Ui::saying(false);
+
+    let task = agent.new_task("t", "*knock*".to_string()).await;
+    let ended = agent.run(&mut ui, task).await.expect("the run failed");
+
+    assert!(ended.finished, "it did not finish: {}", ended.text);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(ui.replies.is_empty(), "it said: {:?}", ui.replies);
+    assert_eq!(seen.lock().unwrap().len(), 1, "it was asked again");
 }
 
 #[tokio::test]

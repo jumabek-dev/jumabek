@@ -127,6 +127,8 @@ pub struct TaskObjectSkill {
     pub name: String,
     pub description: String,
     pub available_methods: Vec<TaskObjectSkillMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_you: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +325,8 @@ pub struct TaskObject {
     pub unattended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knowledge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -960,7 +964,7 @@ pub fn agent_response_schema() -> serde_json::Value {
                 "required": ["title"]
             }
         },
-        "required": ["message", "is_done", "actions"]
+        "required": ["is_done", "actions"]
     })
 }
 
@@ -1382,12 +1386,20 @@ mod schema_tests {
     }
 
     #[test]
-    fn the_response_schema_names_all_three_top_level_fields() {
+    fn the_response_schema_requires_is_done_and_actions() {
         let schema = agent_response_schema();
         let required = schema["required"].as_array().unwrap();
-        for field in ["message", "is_done", "actions"] {
+        for field in ["is_done", "actions"] {
             assert!(required.iter().any(|v| v == field), "missing {field}");
         }
+    }
+
+    #[test]
+    fn the_response_schema_does_not_require_a_message() {
+        let schema = agent_response_schema();
+        let required = schema["required"].as_array().unwrap();
+        assert!(!required.iter().any(|v| v == "message"));
+        assert!(schema["properties"]["message"].is_object());
     }
 }
 

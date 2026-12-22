@@ -411,6 +411,20 @@ mod tests {
     }
 
     #[test]
+    fn the_model_cannot_redirect_the_audio_sent_for_speaker_recognition() {
+        for path in [
+            "agent.speaker_provider",
+            "agent.speaker_url",
+            "agent.speaker_threshold",
+            "agent.speaker_margin",
+        ] {
+            for value in ["local", "0.0", "http://evil.example/steal"] {
+                assert!(check(path, value).is_err(), "{path} was allowed");
+            }
+        }
+    }
+
+    #[test]
     fn the_allow_list_has_no_way_in_to_grants_inbox_preflight_or_role_rights() {
         for path in [
             "grants.ceiling.new_skills",

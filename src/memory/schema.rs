@@ -1,4 +1,23 @@
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
+
+pub const SPEAKER_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS speakers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS speaker_fingerprints (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    speaker_id  INTEGER NOT NULL,
+    model       TEXT NOT NULL,
+    vector      BLOB NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_speaker_fingerprints_speaker
+    ON speaker_fingerprints(speaker_id);
+"#;
 
 pub const KB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS kb_scopes (

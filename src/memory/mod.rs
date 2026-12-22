@@ -196,6 +196,7 @@ impl Memory {
         let conn = Connection::open(path)?;
         migrate(&conn)?;
         conn.execute_batch(schema::SCHEMA)?;
+        conn.execute_batch(schema::SPEAKER_SCHEMA)?;
 
         let started_at = Utc::now().to_rfc3339();
         conn.execute(
@@ -662,6 +663,7 @@ fn migrate(conn: &Connection) -> JumabekResult<()> {
         rebuild_facts(conn)?;
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(schema::KB_SCHEMA)?;
+        conn.execute_batch(schema::SPEAKER_SCHEMA)?;
         add_missing_columns(conn)?;
         reindex(conn)?;
         sessions::reindex(conn)?;

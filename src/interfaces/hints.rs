@@ -47,6 +47,24 @@ pub fn secrets() -> Vec<Candidate> {
     out
 }
 
+pub fn speakers() -> Vec<Candidate> {
+    let Ok((config, _)) = crate::configs::Config::load() else {
+        return Vec::new();
+    };
+    let path = config.db_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+    crate::voice::speakers::Book::open(&path)
+        .map(|book| {
+            book.names()
+                .into_iter()
+                .map(|name| Candidate::new(name, "enrolled voice"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub async fn gather(agent: &Agent) -> Hints {
     let agents = agent
         .agent_tree()
@@ -93,5 +111,6 @@ pub async fn gather(agent: &Agent) -> Hints {
             .collect(),
         settings: settings(),
         secrets: secrets(),
+        speakers: speakers(),
     }
 }

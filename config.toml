@@ -116,6 +116,17 @@ voice_name = "Microsoft Irina Desktop"
 # tts_url = "http://127.0.0.1:8090/v1/audio/speech"
 # A blank voice means "send the language code". Example: tts_voices = { kk = "name", ru = "name" }
 # tts_voices = { kk = "", ru = "", en = "" }
+# Who is speaking: "off" (default) or "local" (a fingerprint server, outside this repo:
+# POST multipart field file = WAV PCM16 mono -> 200 {"model":"<id>","embedding":[...]}).
+# Only labels the phrase for the model; nothing is permitted or denied by it. Edit it here:
+# none of these keys can be changed with /set or by the model; turn voice off and on after
+# editing. Defaults 0.45 / 0.15 were measured with CAM++ (model id campplus-zh_en-16k-192,
+# reference server outside this repo: voice-lab\speaker). Enrol with phrases in different
+# languages if you speak several. The licence of CAM++'s training data is unconfirmed.
+# speaker_provider = "off"
+# speaker_url = "http://127.0.0.1:8091/v1/audio/embeddings"
+# speaker_threshold = 0.45
+# speaker_margin = 0.15
 language = "ru"
 # How many earlier topics (title + one line) a new session is told about.
 recent_sessions = 5

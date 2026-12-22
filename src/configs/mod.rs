@@ -231,6 +231,14 @@ pub struct AgentSection {
     pub tts_url: Option<String>,
     #[serde(default)]
     pub tts_voices: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_speaker_provider")]
+    pub speaker_provider: String,
+    #[serde(default)]
+    pub speaker_url: Option<String>,
+    #[serde(default)]
+    pub speaker_threshold: Option<f32>,
+    #[serde(default)]
+    pub speaker_margin: Option<f32>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_recent_sessions")]
@@ -245,6 +253,10 @@ pub struct AgentSection {
 
 fn default_stt_provider() -> String {
     "groq".to_string()
+}
+
+fn default_speaker_provider() -> String {
+    "off".to_string()
 }
 
 fn default_tts_provider() -> String {

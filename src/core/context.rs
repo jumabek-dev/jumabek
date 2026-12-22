@@ -209,6 +209,11 @@ impl ContextBuilder {
                 .map(|text| token_counter::count_message("user", text))
                 .unwrap_or(0)
             + current
+                .speaker
+                .as_deref()
+                .map(|text| token_counter::count_message("user", text))
+                .unwrap_or(0)
+            + current
                 .system_response
                 .as_deref()
                 .map(|text| token_counter::count_message("user", text))
@@ -445,6 +450,7 @@ mod tests {
             mode: Default::default(),
             unattended: false,
             knowledge: None,
+            speaker: None,
         }
     }
 
@@ -561,6 +567,7 @@ mod tests {
             name: "shell_executor".to_string(),
             description: "runs commands".to_string(),
             available_methods: Vec::new(),
+            for_you: None,
         }];
         task.system_response = Some("a long result ".repeat(40));
         let history = vec![stored(1, "t-1", "user", "открой файл")];
@@ -611,6 +618,47 @@ mod tests {
                 .unwrap()
                 .content
                 .contains("scope learning.rust")
+        );
+    }
+
+    #[test]
+    fn the_speaker_hint_reaches_only_the_last_message_and_the_prefix_stays_the_same() {
+        let history = vec![stored(1, "t-1", "user", "открой файл")];
+        let builder = ContextBuilder::new("the system prompt", 20_000);
+        let plain = builder
+            .build_with_profile(&history, &task_object(), &stable("a pinned fact"))
+            .unwrap();
+
+        let mut heard = task_object();
+        heard.speaker = Some("speaker: Айбар (0.82) [unconfirmed hint]".to_string());
+        let with = builder
+            .build_with_profile(&history, &heard, &stable("a pinned fact"))
+            .unwrap();
+
+        let (last, before) = with.messages.split_last().unwrap();
+        let (_, plain_before) = plain.messages.split_last().unwrap();
+        assert_eq!(before, plain_before);
+        assert!(last.content.contains("speaker: Айбар (0.82)"), "{last:?}");
+        assert!(
+            before
+                .iter()
+                .all(|message| !message.content.contains("speaker: Айбар")),
+            "the hint leaked into the prefix"
+        );
+    }
+
+    #[test]
+    fn a_turn_nobody_spoke_carries_no_speaker_line() {
+        let built = ContextBuilder::new("the system prompt", 20_000)
+            .build_with_profile(&[], &task_object(), &stable("a pinned fact"))
+            .unwrap();
+
+        assert!(
+            built
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("speaker")),
+            "a speaker line appeared without a voice"
         );
     }
 

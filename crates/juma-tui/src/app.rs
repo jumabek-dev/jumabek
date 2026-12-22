@@ -451,6 +451,7 @@ pub enum Event {
     },
     Cockpit(Cockpit),
     Outstanding(Vec<Request>),
+    Speakers(Vec<Candidate>),
     Ask(Request),
     Withdraw(String),
     Refused {
@@ -551,6 +552,7 @@ pub struct App {
     pub seen_tree: u32,
     pub seen_log: usize,
     pub data: Cockpit,
+    speakers: Vec<Candidate>,
     seeded: bool,
     pub voice: VoiceView,
     auto: bool,
@@ -609,6 +611,7 @@ impl App {
             seen_tree: 0,
             seen_log: 0,
             data: Cockpit::default(),
+            speakers: vec![],
             seeded: false,
             voice: VoiceView::default(),
             auto: false,
@@ -772,6 +775,7 @@ impl App {
             }
             Event::Cockpit(data) => self.set_cockpit(data),
             Event::Outstanding(list) => self.set_outstanding(list),
+            Event::Speakers(list) => self.speakers = list,
             Event::Ask(mut request) => {
                 request.local = true;
                 request.blocking = true;
@@ -1924,7 +1928,16 @@ impl App {
                 return vec![Effect::Mic];
             }
             "mode" => return vec![Effect::SetMode(arg.first().map(|s| s.to_string()))],
-            "voice" => return vec![Effect::ToggleVoice],
+            "voice" if arg.is_empty() => return vec![Effect::ToggleVoice],
+            "voice" => {
+                let complete =
+                    matches!(arg.as_slice(), ["speakers"] | ["enroll" | "forget", _, ..]);
+                if !complete {
+                    return self.refuse(commands::usage_error(cmd));
+                }
+                self.msgs.push(Msg::User(line.to_string()));
+                return vec![Effect::Core(line.to_string())];
+            }
             "secret" if arg.first() == Some(&"set") && arg.len() > 2 => {
                 return self.refuse(
                     "never type a secret on the command line: /secret set <name> opens a hidden \
@@ -2197,6 +2210,7 @@ impl App {
                 .collect(),
             settings: self.data.settings.clone(),
             secrets: self.data.secrets.clone(),
+            speakers: self.speakers.clone(),
         }
     }
 

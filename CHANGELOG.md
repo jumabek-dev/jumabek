@@ -2,8 +2,50 @@
 
 ## Unreleased
 
+### Changed
+
+- `message` is optional: the model writes it only when it addresses the person (the final answer, a
+  question, something they need mid-task); working turns carry none and nothing is shown or spoken.
+  The response schema no longer requires it. `prompt.md` changed (the installer asks before replacing
+  an edited copy): it also tells the orchestrator to send anything that changes something (starting a
+  program, opening a URL or an app, any shell command) straight to a doer instead of trying it first.
+  The same prompt gives noise, sound tags and overheard speech a silent path (`is_done` with an
+  empty `message`), forbids emoji in replies, keeps the speaker hint and its score out of replies,
+  and forbids announcing steps or claiming a check that was never made.
+- Message rhythm in `prompt.md`: a task with actions opens with one short line, the middle turns are
+  silent, the last turn gives the result; an instant answer is just the answer. Results are
+  reported as observed: a launch that exited cleanly is "started", not "opened", unless the window
+  was checked.
+- A read-only role that can spawn helpers (the orchestrator) sees a skill with no read-only method
+  marked `"for_you": "delegate to a doer"`, and a skill with both kinds (the shell) marked
+  `"read-only methods only; anything that changes something: delegate to a doer"`, in its still
+  lazy skills list; a skill with only read-only methods and other roles' task objects are unchanged.
+
+### Fixed
+
+- Voice no longer reads emoji aloud ("smiling face with smiling eyes"): emoji, pictographs, flags, keycaps and their selectors are dropped from spoken text for both engines; the chat text is unchanged.
+- Voice: knocks, taps and claps no longer open an utterance (an utterance needs about 240 ms of sustained voice and is not a decaying impact), and whisper noise output (tags like [музыка] or *смех*, subtitle credits, «Спасибо за просмотр», no_speech_prob above 0.6 together with avg_logprob below -1.0 on the local server) is dropped silently.
+
 ### Added
 
+- Voice can tell who is speaking. `[agent] speaker_provider = "off" | "local"` (default `off`:
+  nothing changes, nothing is sent), `speaker_url` (default
+  `http://127.0.0.1:8091/v1/audio/embeddings`), `speaker_threshold` (default 0.45) and
+  `speaker_margin` (default 0.15; the best score must beat the second person by this much). The
+  fingerprint server is outside this repository: `POST` multipart, field `file` (WAV PCM16 mono),
+  answers `200 {"model":"<id>","embedding":[...]}` or a non-2xx with `{"error":{"message":"..."}}`.
+  `/voice enroll <name>` (three phrases of 4 to 6 s) and `jumabek voice enroll <name> --file
+  <wav>...` store the person's fingerprint (normalised mean), `/voice speakers` lists and `/voice
+  forget <name>` deletes. Each recognised phrase gets `speaker: <name> (<score>)` or `speaker:
+  unknown` as an unconfirmed hint in the last message of the turn (the request prefix is
+  unchanged) and a line in the activity log. It only labels: no permission depends on it. Only
+  vectors are stored (new tables `speakers`, `speaker_fingerprints`; never audio); a fingerprint
+  of another model is never compared and you are told to enrol again. A server that is down or
+  slower than 1 s after the text is ready gives an unknown speaker and one note naming the URL.
+  The keys are config-file only, like `stt_*`. Defaults threshold 0.45 and margin 0.15 come from a
+  benchmark of CAM++ (`campplus-zh_en-16k-192`, EER about 5.4%; ECAPA 7.8%, WeSpeaker ResNet34
+  11.8%); the reference server is outside the repository. Enrol with three phrases in different
+  languages if you speak several. The licence of CAM++'s training data is unconfirmed.
 - Voice can recognise speech locally. `[agent] stt_provider = "groq" | "local"` (default `groq`,
   nothing changes for existing configs) and `[agent] stt_url` (default
   `http://127.0.0.1:8080/v1/audio/transcriptions`) point voice at a whisper.cpp `whisper-server`

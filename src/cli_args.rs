@@ -86,6 +86,10 @@ pub enum Manage {
         seconds: u64,
     },
     Doctor,
+    Voice {
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
     Model {
         #[command(subcommand)]
         action: Option<ModelAction>,
@@ -114,6 +118,22 @@ pub enum SecretAction {
     Set { target: String },
     List,
     Remove { target: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VoiceAction {
+    #[command(
+        about = "Store the voice of a person (three phrases from the microphone, or --file WAVs)"
+    )]
+    Enroll {
+        name: String,
+        #[arg(long, num_args = 1.., value_name = "WAV")]
+        file: Vec<std::path::PathBuf>,
+    },
+    #[command(about = "List the enrolled voices")]
+    Speakers,
+    #[command(about = "Delete the stored fingerprint of a person")]
+    Forget { name: String },
 }
 
 #[derive(Subcommand, Debug)]

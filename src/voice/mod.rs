@@ -1,8 +1,12 @@
+pub mod console;
+pub mod enrolling;
 pub mod latin;
 pub mod local_tts;
 pub mod mic;
 pub mod numbers;
 pub mod sentences;
+pub mod speaker;
+pub mod speakers;
 pub mod speech;
 pub mod state;
 pub mod stt;
@@ -20,6 +24,7 @@ use crate::error::{JumabekError, JumabekResult};
 use crate::interfaces::UserInterface;
 use crate::voice::mic::Mic;
 use crate::voice::sentences::Lang;
+use crate::voice::speaker::Identifier;
 use crate::voice::state::VoiceGate;
 use crate::voice::stt::{Provider, Stt};
 use crate::voice::tts::Tts;
@@ -39,6 +44,7 @@ pub enum Note {
     Speaking(String),
     Spoken,
     SpeechFailed(String),
+    Fingerprint(String),
 }
 
 fn prepare(text: &str, keep_lines: bool) -> String {
@@ -46,6 +52,15 @@ fn prepare(text: &str, keep_lines: bool) -> String {
         speech::to_speakable_lines(text)
     } else {
         speech::to_speakable(text)
+    }
+}
+
+async fn next_unheld(utterances: &mut UnboundedReceiver<Vec<i16>>) -> Option<Vec<i16>> {
+    loop {
+        let samples = utterances.recv().await?;
+        if !enrolling::enrolling() {
+            return Some(samples);
+        }
     }
 }
 
@@ -68,6 +83,7 @@ pub struct Voice {
     mic: Mic,
     utterances: Mutex<UnboundedReceiver<Vec<i16>>>,
     echo: Echo,
+    speaker: Option<Arc<Identifier>>,
 }
 
 impl Voice {
@@ -76,6 +92,7 @@ impl Voice {
         speech: tts::Provider,
         language: Option<String>,
         echo: Echo,
+        speaker: Option<Arc<Identifier>>,
     ) -> JumabekResult<Self> {
         let gate = VoiceGate::new();
         let tts = Tts::new(gate.clone(), speech)?;
@@ -88,6 +105,7 @@ impl Voice {
             utterances: Mutex::new(utterances),
             gate,
             echo,
+            speaker,
         })
     }
 
@@ -111,6 +129,7 @@ impl Voice {
                 }
                 Note::Spoken => {}
                 Note::SpeechFailed(message) => println!("  ! {}", message),
+                Note::Fingerprint(message) => println!("  ! {}", message),
             },
         }
     }
@@ -130,10 +149,11 @@ impl Voice {
 
     pub async fn say_in(&self, text: &str, stated: Option<Lang>) -> JumabekResult<()> {
         let spoken = prepare(text, self.tts.keeps_lines());
-        if spoken.is_empty() {
+        if spoken.is_empty() || enrolling::enrolling() {
             return Ok(());
         }
 
+        let _speaking = enrolling::Speaking::begin();
         self.note(Note::Speaking(spoken.replace('\n', " ")));
         let said = match self.echo {
             Echo::Terminal => say_until(&self.tts, &spoken, stated, tokio::signal::ctrl_c()).await,
@@ -155,7 +175,7 @@ impl Voice {
         let mut utterances = self.utterances.lock().await;
 
         loop {
-            let Some(samples) = utterances.recv().await else {
+            let Some(samples) = next_unheld(&mut utterances).await else {
                 return Err(JumabekError::InternalError(
                     "the microphone capture thread stopped".to_string(),
                 ));
@@ -165,11 +185,22 @@ impl Voice {
                 seconds: samples.len() as f64 / vad::SAMPLE_RATE as f64,
             });
 
+            let pending = self
+                .speaker
+                .as_ref()
+                .map(|identifier| identifier.start(samples.clone()));
             let text = self.stt.transcribe(&samples).await?;
             if text.trim().is_empty() {
                 self.note(Note::Nothing);
                 self.note(Note::Listening);
                 continue;
+            }
+            if let Some(pending) = pending {
+                let outcome = pending.settle(speaker::WAIT_AFTER_TEXT).await;
+                for note in outcome.notes {
+                    self.note(Note::Fingerprint(note));
+                }
+                speaker::remember(&text, outcome.speaker);
             }
             self.note(Note::Heard(text.clone()));
             return Ok(Some(text));
@@ -407,6 +438,7 @@ impl UserInterface for Voice {
             let Some(answer) = self.listen().await? else {
                 return Ok(false);
             };
+            speaker::discard(&answer);
 
             if Self::is_affirmative(&answer) {
                 return Ok(true);
@@ -443,6 +475,7 @@ impl UserInterface for Voice {
             let Some(answer) = self.listen().await? else {
                 return Ok(options[0].value.clone());
             };
+            speaker::discard(&answer);
 
             if let Some(value) = Self::match_choice(&answer, options) {
                 return Ok(value);
@@ -750,6 +783,42 @@ mod tests {
             bodies[1]["input"],
             "уатсапқа хабарлама жібердім, файл аты репорт нүкте пэ-дэ-эф."
         );
+    }
+
+    #[tokio::test]
+    async fn a_phrase_recorded_for_enrolment_never_becomes_a_request() {
+        let _serial = enrolling::TEST_LOCK.lock().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+        let hold = enrolling::Enrolment::begin();
+        tx.send(vec![1; 10]).unwrap();
+        tx.send(vec![2; 10]).unwrap();
+        let waiting = tokio::spawn(async move {
+            let got = next_unheld(&mut rx).await;
+            (got, rx)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(hold);
+        tx.send(vec![3; 10]).unwrap();
+
+        let (got, _) = waiting.await.unwrap();
+
+        assert_eq!(got, Some(vec![3; 10]));
+    }
+
+    #[tokio::test]
+    async fn listening_resumes_after_an_enrolment_that_failed() {
+        let _serial = enrolling::TEST_LOCK.lock().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+        let failed: Result<(), ()> = {
+            let _hold = enrolling::Enrolment::begin();
+            Err(())
+        };
+        tx.send(vec![7; 10]).unwrap();
+
+        let got = next_unheld(&mut rx).await;
+
+        assert!(failed.is_err());
+        assert_eq!(got, Some(vec![7; 10]));
     }
 
     #[test]

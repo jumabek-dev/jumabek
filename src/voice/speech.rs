@@ -3,8 +3,75 @@ const CODE_PLACEHOLDER: &str = "фрагмент кода";
 pub const BACKSLASH_MARK: char = '\u{E000}';
 const SHIELD: char = '\u{E001}';
 
+fn is_pictograph(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1F000..=0x1FAFF
+            | 0xE0020..=0xE007F
+            | 0x2600..=0x27BF
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+    )
+}
+
+fn is_selector(c: char) -> bool {
+    matches!(c, '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}')
+}
+
+fn strip_emoji(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut removed = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        let mut keycap_end = i + 1;
+        while chars.get(keycap_end).is_some_and(|n| is_selector(*n))
+            && chars[keycap_end] != '\u{20E3}'
+        {
+            keycap_end += 1;
+        }
+        if matches!(c, '0'..='9' | '#' | '*') && chars.get(keycap_end) == Some(&'\u{20E3}') {
+            i = keycap_end + 1;
+            removed = true;
+        } else if is_pictograph(c) || is_selector(c) || (c == '\u{200D}' && removed) {
+            i += 1;
+            removed = true;
+        } else {
+            if removed && matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | ')' | ']' | '}') {
+                let trimmed = out.trim_end_matches([' ', '\t']).len();
+                out.truncate(trimmed);
+            }
+            removed = false;
+            out.push(c);
+            i += 1;
+        }
+    }
+
+    out
+}
+
 pub fn to_speakable(text: &str) -> String {
-    let without_code = strip_code_blocks(text);
+    let text = strip_emoji(text);
+    let without_code = strip_code_blocks(&text);
     let without_links = strip_links(&without_code);
     let without_marks = strip_inline_marks(&without_links);
     let shortened = shorten_paths(&without_marks);
@@ -12,7 +79,7 @@ pub fn to_speakable(text: &str) -> String {
 }
 
 pub fn to_speakable_lines(text: &str) -> String {
-    let restored = text.replace(BACKSLASH_MARK, "\\");
+    let restored = strip_emoji(text).replace(BACKSLASH_MARK, "\\");
     let without_code = strip_code_blocks(&restored);
     let without_links = strip_links(&without_code);
     let located = without_links
@@ -374,6 +441,72 @@ fn collapse_whitespace(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EMOJI: &[&str] = &[
+        "😊",
+        "🙂",
+        "👨\u{200D}👩\u{200D}👧\u{200D}👦",
+        "🇰🇿",
+        "👍🏽",
+        "1\u{FE0F}\u{20E3}",
+        "#\u{FE0F}\u{20E3}",
+        "✅",
+        "⚠\u{FE0F}",
+        "➡\u{FE0F}",
+        "❌",
+        "★",
+    ];
+
+    fn has_pictograph(text: &str) -> bool {
+        text.chars()
+            .any(|c| is_pictograph(c) || is_selector(c) || c == '\u{200D}')
+    }
+
+    #[test]
+    fn an_emoji_is_never_spoken() {
+        for emoji in EMOJI {
+            let text = format!("Готово {emoji} дұрыс {emoji}!");
+            for out in [to_speakable(&text), to_speakable_lines(&text)] {
+                assert!(!has_pictograph(&out), "got: {out:?}");
+                assert_eq!(out, "Готово дұрыс!", "got: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_keycap_loses_its_digit_but_a_plain_digit_stays() {
+        assert_eq!(to_speakable("1\u{FE0F}\u{20E3} и 1"), "и 1");
+    }
+
+    #[test]
+    fn a_reply_of_only_emoji_is_silent() {
+        let text = EMOJI.join(" ");
+        assert_eq!(to_speakable(&text), "");
+        assert_eq!(to_speakable_lines(&text), "");
+    }
+
+    #[test]
+    fn a_line_of_only_emoji_leaves_no_empty_line() {
+        assert_eq!(to_speakable_lines("Сәлем\n😊😊\nСау бол"), "Сәлем\nСау бол");
+    }
+
+    #[test]
+    fn a_degree_sign_survives_emoji_removal() {
+        assert_eq!(to_speakable("Сейчас 21° ☀️"), "Сейчас 21°");
+    }
+
+    #[test]
+    fn text_without_emoji_is_spoken_unchanged() {
+        let text = "Қазір 21° жылы, 45% ылғал, № 5, 10 € → дұрыс + 2 = 3";
+        assert_eq!(to_speakable(text), text);
+        assert_eq!(to_speakable_lines(text), text);
+    }
+
+    #[test]
+    fn the_backslash_mark_survives_emoji_removal() {
+        let text = format!("a{BACKSLASH_MARK}b 😊");
+        assert_eq!(strip_emoji(&text), format!("a{BACKSLASH_MARK}b "));
+    }
 
     #[test]
     fn drops_code_blocks() {

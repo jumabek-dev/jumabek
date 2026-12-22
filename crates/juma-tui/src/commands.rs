@@ -67,6 +67,7 @@ pub enum Source {
     Interfaces,
     Settings,
     Secrets,
+    Speakers,
     Commands,
     Words(&'static [&'static str]),
 }
@@ -666,16 +667,22 @@ pub const COMMANDS: &[Command] = &[
     command!(
         "voice",
         &[],
-        "",
-        "turn the microphone on or off",
-        "Turns voice on or off. It needs a Groq key (/secret set voice) or, with \
-         [agent] stt_provider = \"local\", a running whisper-server; /mic checks the \
+        "[enroll <name>|speakers|forget <name>]",
+        "turn the microphone on or off; who is speaking",
+        "Without an argument turns voice on or off. It needs a Groq key (/secret set voice) \
+         or, with [agent] stt_provider = \"local\", a running whisper-server; /mic checks the \
          microphone first. Replies are spoken by the system voice, or with [agent] \
-         tts_provider = \"local\" by a speech server at tts_url (needs ffplay).",
-        "",
+         tts_provider = \"local\" by a speech server at tts_url (needs ffplay). With [agent] \
+         speaker_provider = \"local\" and a fingerprint server at speaker_url, each phrase \
+         also gets a name label. `/voice enroll <name>` asks for three phrases of 4 to 6 \
+         seconds and stores a fingerprint of that voice; `/voice speakers` lists who is \
+         enrolled; `/voice forget <name>` deletes a person's fingerprint. The label is only \
+         a hint to the model: it never grants or denies anything, and recordings are never \
+         stored, only the fingerprint vectors.",
+        "enroll, speakers or forget; a name for enroll and forget",
         Group::Interface,
         Scope::Both,
-        NONE,
+        &[Source::Words(&["enroll", "speakers", "forget"])],
     ),
 ];
 
@@ -710,6 +717,7 @@ pub struct Hints {
     pub skills: Vec<Candidate>,
     pub settings: Vec<Candidate>,
     pub secrets: Vec<Candidate>,
+    pub speakers: Vec<Candidate>,
 }
 
 fn words_of(list: &[&str]) -> Vec<Candidate> {
@@ -726,6 +734,7 @@ impl Hints {
             Source::Skills => self.skills.clone(),
             Source::Settings => self.settings.clone(),
             Source::Secrets => self.secrets.clone(),
+            Source::Speakers => self.speakers.clone(),
             Source::Modes => MODES.iter().map(|(n, d)| Candidate::new(*n, *d)).collect(),
             Source::Interfaces => vec![
                 Candidate::new("cli", "plain text"),
@@ -747,6 +756,7 @@ fn sources_after(cmd: &Command, done: &[&str]) -> Vec<Source> {
         ("session", ["resume" | "edit"]) => vec![Source::Sessions],
         ("secret", ["set" | "remove"]) => vec![Source::Secrets],
         ("secret", ["answer"]) => vec![Source::Waiting],
+        ("voice", ["forget"]) => vec![Source::Speakers],
         _ => vec![],
     }
 }
@@ -1110,6 +1120,27 @@ mod tests {
         assert!(
             second.is_some_and(|c| c.options.is_empty()),
             "no names given"
+        );
+    }
+
+    #[test]
+    fn voice_completes_its_sub_commands_and_the_names_of_enrolled_voices() {
+        let hints = Hints {
+            speakers: vec![Candidate::new("Айбар", "enrolled voice")],
+            ..Hints::default()
+        };
+
+        let words = complete("/voice ", &hints, Surface::Console).unwrap();
+        let values: Vec<&str> = words.options.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, vec!["enroll", "speakers", "forget"]);
+
+        let names = complete("/voice forget ", &hints, Surface::Console).unwrap();
+        assert_eq!(names.options[0].value, "Айбар");
+
+        let enrolling = complete("/voice enroll ", &hints, Surface::Console).unwrap();
+        assert!(
+            enrolling.options.is_empty(),
+            "a new name is typed, not picked"
         );
     }
 

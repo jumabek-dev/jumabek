@@ -305,9 +305,42 @@ fn catalog(
                 } else {
                     Vec::new()
                 },
+                for_you: None,
             })
         })
         .collect()
+}
+
+const DELEGATE_MARK: &str = "delegate to a doer";
+const MIXED_MARK: &str =
+    "read-only methods only; anything that changes something: delegate to a doer";
+
+fn role_catalog(
+    registry: &SkillRegistry,
+    expanded: &std::collections::HashSet<String>,
+    role: &roles::Role,
+    grant: Option<&Grant>,
+) -> Vec<TaskObjectSkill> {
+    let mut skills = catalog(registry, expanded, role.powers.calls, grant);
+
+    if role.powers.calls != roles::Calls::ReadOnly || !role.actions().contains(&"SpawnAgent") {
+        return skills;
+    }
+
+    for skill in &mut skills {
+        let Some(module) = registry.get(&skill.name) else {
+            continue;
+        };
+        let methods = module.available_methods();
+        let callable = methods.iter().filter(|m| m.read_only).count();
+        if callable == 0 {
+            skill.for_you = Some(DELEGATE_MARK.to_string());
+        } else if callable < methods.len() {
+            skill.for_you = Some(MIXED_MARK.to_string());
+        }
+    }
+
+    skills
 }
 
 fn model_for(config: &Config, level: Level, role_model: Option<&str>) -> String {
@@ -564,6 +597,15 @@ impl Agent {
             {
                 changed.push("speech output changed — turn voice off and on to use it".to_string());
             }
+            if current.agent.speaker_provider != fresh.agent.speaker_provider
+                || current.agent.speaker_url != fresh.agent.speaker_url
+                || current.agent.speaker_threshold != fresh.agent.speaker_threshold
+                || current.agent.speaker_margin != fresh.agent.speaker_margin
+            {
+                changed.push(
+                    "speaker recognition changed — turn voice off and on to use it".to_string(),
+                );
+            }
             if current.memory.db_path != fresh.memory.db_path {
                 changed.push("db_path changed — restart to use it".to_string());
             }
@@ -745,7 +787,13 @@ impl Agent {
     ) -> JumabekResult<()> {
         let _gate = self.restoring.read().await;
         let task_id = uuid::Uuid::new_v4().to_string();
-        let task = self.new_task(&task_id, request).await;
+        let heard = crate::voice::speaker::claim(&request);
+        let mut task = self.new_task(&task_id, request).await;
+        if let Some(heard) = heard {
+            task.speaker = Some(heard.hint());
+            self.note(&task.agent_id, EventKind::Status, &heard.event_text())
+                .await;
+        }
         let ended = self.run(ui, task).await.map(|_| ());
         self.reports_left_unread().await;
         ended
@@ -1292,6 +1340,7 @@ impl Agent {
             mode: self.work_mode().await,
             unattended: false,
             knowledge: None,
+            speaker: None,
         }
     }
 
@@ -2174,7 +2223,7 @@ impl Agent {
         let registry = self.registry.read().await;
         let expanded = self.expanded.read().await;
 
-        catalog(&registry, &expanded, role.powers.calls, task.grant.as_ref())
+        role_catalog(&registry, &expanded, role, task.grant.as_ref())
     }
 
     async fn expand_skill(&self, name: &str) -> bool {
@@ -4460,6 +4509,7 @@ mod subagent_tests {
             mode: WorkMode::Manual,
             unattended: false,
             knowledge: None,
+            speaker: None,
         }
     }
 
@@ -4896,6 +4946,7 @@ mod expansion_tests {
                     } else {
                         Vec::new()
                     },
+                    for_you: None,
                 }
             })
             .collect()
@@ -4981,6 +5032,217 @@ mod expansion_tests {
             seen[0].available_methods.is_empty(),
             "a mutating method was shown to a role that may not call it"
         );
+    }
+
+    struct Shell {
+        metadata: ModuleMetadata,
+    }
+
+    #[async_trait::async_trait]
+    impl SkillModule for Shell {
+        fn get_metadata(&self) -> &ModuleMetadata {
+            &self.metadata
+        }
+        fn health_check(&self) -> bool {
+            true
+        }
+        fn available_methods(&self) -> Vec<MethodInfo> {
+            [("execute_command", false), ("list_dir", true)]
+                .into_iter()
+                .map(|(method, read_only)| MethodInfo {
+                    method: method.to_string(),
+                    description: method.to_string(),
+                    args_description: "a".to_string(),
+                    read_only,
+                })
+                .collect()
+        }
+        async fn execute(&self, _: &str, _: &str) -> Result<SkillOutput, SkillError> {
+            Ok(SkillOutput::Empty)
+        }
+    }
+
+    fn shell_registry() -> SkillRegistry {
+        let mut registry = SkillRegistry::new();
+        registry.register(Box::new(Shell {
+            metadata: ModuleMetadata {
+                name: "shell_executor".to_string(),
+                version: "1.0.0".to_string(),
+                description: "shell".to_string(),
+                settings: Vec::new(),
+            },
+        }) as Box<dyn SkillModule>);
+        registry
+    }
+
+    fn role_of(role: &str) -> roles::Role {
+        let config: Config = toml::from_str(
+            "[memory]\ndb_path = 'x.db'\n[llm]\nmodel = 'm'\nbase_uri = 'http://127.0.0.1:1'\n[agent]\n",
+        )
+        .expect("the test config did not parse");
+        roles::resolve(&config, role).expect("the role is not built in")
+    }
+
+    fn calls_of(role: &str) -> roles::Calls {
+        role_of(role).powers.calls
+    }
+
+    fn marks(role: &str) -> Vec<(String, Option<String>)> {
+        role_catalog(&mixed_registry(), &nothing_expanded(), &role_of(role), None)
+            .into_iter()
+            .map(|skill| (skill.name, skill.for_you))
+            .collect()
+    }
+
+    #[test]
+    fn an_orchestrator_sees_a_skill_with_only_mutating_methods_as_something_to_delegate() {
+        let marks = marks(roles::ORCHESTRATOR);
+
+        assert_eq!(
+            marks[1],
+            ("mutator".to_string(), Some(DELEGATE_MARK.to_string()))
+        );
+    }
+
+    #[test]
+    fn an_orchestrator_sees_shell_as_read_only_methods_plus_delegation() {
+        let seen = role_catalog(
+            &shell_registry(),
+            &nothing_expanded(),
+            &role_of(roles::ORCHESTRATOR),
+            None,
+        );
+
+        assert_eq!(seen[0].for_you.as_deref(), Some(MIXED_MARK));
+    }
+
+    struct Looker {
+        metadata: ModuleMetadata,
+    }
+
+    #[async_trait::async_trait]
+    impl SkillModule for Looker {
+        fn get_metadata(&self) -> &ModuleMetadata {
+            &self.metadata
+        }
+        fn health_check(&self) -> bool {
+            true
+        }
+        fn available_methods(&self) -> Vec<MethodInfo> {
+            vec![MethodInfo {
+                method: "look".to_string(),
+                description: "look".to_string(),
+                args_description: "a".to_string(),
+                read_only: true,
+            }]
+        }
+        async fn execute(&self, _: &str, _: &str) -> Result<SkillOutput, SkillError> {
+            Ok(SkillOutput::Empty)
+        }
+    }
+
+    #[test]
+    fn an_orchestrator_sees_a_skill_with_only_read_only_methods_unmarked() {
+        let mut registry = SkillRegistry::new();
+        registry.register(Box::new(Looker {
+            metadata: ModuleMetadata {
+                name: "looker".to_string(),
+                version: "1.0.0".to_string(),
+                description: "looks".to_string(),
+                settings: Vec::new(),
+            },
+        }) as Box<dyn SkillModule>);
+
+        let seen = role_catalog(
+            &registry,
+            &nothing_expanded(),
+            &role_of(roles::ORCHESTRATOR),
+            None,
+        );
+
+        assert_eq!(seen[0].for_you, None);
+    }
+
+    #[test]
+    fn a_reader_sees_no_delegate_mark_because_it_cannot_spawn_a_doer() {
+        assert!(marks(roles::READER).iter().all(|(_, mark)| mark.is_none()));
+    }
+
+    #[test]
+    fn a_doer_sees_no_delegate_mark() {
+        assert!(marks(roles::DOER).iter().all(|(_, mark)| mark.is_none()));
+    }
+
+    #[test]
+    fn a_doer_skill_list_serializes_as_it_did_before_the_mark_existed() {
+        let seen = role_catalog(
+            &mixed_registry(),
+            &nothing_expanded(),
+            &role_of(roles::DOER),
+            None,
+        );
+
+        let json = serde_json::to_string(&seen).unwrap();
+
+        assert!(!json.contains("for_you"));
+    }
+
+    #[test]
+    fn the_delegate_mark_adds_no_method_to_the_lazy_list() {
+        let seen = role_catalog(
+            &mixed_registry(),
+            &nothing_expanded(),
+            &role_of(roles::ORCHESTRATOR),
+            None,
+        );
+
+        let mutator = seen.iter().find(|s| s.name == "mutator").unwrap();
+        assert!(mutator.available_methods.is_empty());
+    }
+
+    #[test]
+    fn an_orchestrator_is_never_shown_a_mutating_method() {
+        let seen = catalog(
+            &shell_registry(),
+            &nothing_expanded(),
+            calls_of(roles::ORCHESTRATOR),
+            None,
+        );
+
+        let methods: Vec<&str> = seen
+            .iter()
+            .flat_map(|skill| skill.available_methods.iter())
+            .map(|m| m.method.as_str())
+            .collect();
+        assert_eq!(methods, vec!["list_dir"]);
+    }
+
+    #[test]
+    fn a_reader_is_never_shown_a_mutating_method() {
+        let seen = catalog(
+            &shell_registry(),
+            &nothing_expanded(),
+            calls_of(roles::READER),
+            None,
+        );
+
+        assert!(
+            seen.iter()
+                .flat_map(|skill| skill.available_methods.iter())
+                .all(|m| m.read_only)
+        );
+    }
+
+    #[test]
+    fn a_thinker_is_shown_no_skill_at_all() {
+        let seen = catalog(
+            &shell_registry(),
+            &nothing_expanded(),
+            calls_of(roles::THINKER),
+            None,
+        );
+
+        assert!(seen.is_empty());
     }
 
     #[tokio::test]
@@ -5090,6 +5352,7 @@ mod expansion_tests {
             mode: WorkMode::Manual,
             unattended: false,
             knowledge: None,
+            speaker: None,
         }
     }
 
