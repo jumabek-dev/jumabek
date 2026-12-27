@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "juma-tui"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "chrono",
  "ratatui",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "jumabek"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "jumabek_sdk"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "shell_executor"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "async-trait",
  "encoding_rs",

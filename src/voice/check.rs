@@ -128,8 +128,10 @@ pub fn samples_of(audio: &[u8]) -> Result<Vec<i16>, String> {
             rate = Some(u32::from_le_bytes(field.try_into().map_err(|_| bad())?));
         } else if &rest[..4] == b"data" {
             let samples: Vec<i16> = body
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect();
             return Ok(resample(&samples, rate.ok_or_else(bad)?, vad::SAMPLE_RATE));
         }

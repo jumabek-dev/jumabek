@@ -55,6 +55,26 @@ pub fn resolve(home: &Path, file: &str) -> Option<PathBuf> {
     path.canonicalize().ok()?.starts_with(root).then_some(path)
 }
 
+pub fn owns(home: &Path, component: &str, program: &Path) -> bool {
+    let canonical = program.canonicalize().ok();
+    load(home)
+        .components
+        .iter()
+        .filter(|entry| entry.component == component)
+        .flat_map(|entry| &entry.files)
+        .any(|file| {
+            let listed = home.join(file);
+            let inside = Path::new(file).starts_with("voice")
+                && Path::new(file)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)));
+            let same = listed == program
+                || canonical.is_some()
+                    && resolve(home, file).and_then(|found| found.canonicalize().ok()) == canonical;
+            inside && same
+        })
+}
+
 pub fn present(home: &Path, component: &str, version: &str) -> bool {
     load(home).entry(component, version).is_some_and(|entry| {
         !entry.files.is_empty() && entry.files.iter().all(|file| resolve(home, file).is_some())

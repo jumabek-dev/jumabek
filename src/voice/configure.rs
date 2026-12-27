@@ -5,6 +5,8 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::configs::{self, Config, VoiceServer};
 use crate::supervisor::Supervisor;
+use crate::voice::installed;
+use crate::voice::stt::shown_url;
 use crate::voice::{local_tts, stt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,17 +153,21 @@ impl HomeConfig {
             .is_some_and(|provider| provider.eq_ignore_ascii_case("local"));
         if part == Part::Speaker {
             return match url {
-                Some(url) => Existing::Theirs(format!("your own speaker server at {url}")),
+                Some(url) => {
+                    Existing::Theirs(format!("your own speaker server at {}", shown_url(&url)))
+                }
                 None => Existing::Nothing,
             };
         }
         match self.server(part) {
-            Some(server) if ours(&server, home) => Existing::Ours(server),
+            Some(server) if written_by_setup(part, &server, home) => Existing::Ours(server),
             Some(server) => {
                 Existing::Theirs(format!("[voice_servers.{key}] running {}", server.command))
             }
             None => match (url, local) {
-                (Some(url), _) => Existing::Theirs(format!("your own {key}_url {url}")),
+                (Some(url), _) => {
+                    Existing::Theirs(format!("your own {key}_url {}", shown_url(&url)))
+                }
                 (None, true) => Existing::Theirs(format!(
                     "your own server for {key}_provider = \"local\" at {}",
                     part.url(part.default_port())
@@ -214,8 +220,19 @@ pub fn secret_path() -> String {
     )
 }
 
-fn ours(server: &VoiceServer, home: &Path) -> bool {
-    configs::expand_tilde(&server.command).starts_with(home.join("voice"))
+pub fn written_by_setup(part: Part, server: &VoiceServer, home: &Path) -> bool {
+    let command = configs::expand_tilde(&server.command);
+    match part {
+        Part::Stt => installed::owns(home, "whisper-server", &command),
+        Part::Tts => {
+            installed::owns(home, "piper", &command)
+                && server
+                    .args
+                    .iter()
+                    .any(|arg| installed::owns(home, "piper-server", Path::new(arg)))
+        }
+        Part::Speaker => false,
+    }
 }
 
 fn table<'a>(parent: &'a mut Table, name: &str) -> Result<&'a mut Table, String> {
