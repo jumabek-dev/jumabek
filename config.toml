@@ -99,10 +99,15 @@ max_fix_iterations = 5
 interface = "tui"
 skill_timeout_sec = 360
 voice_name = "Microsoft Irina Desktop"
+# `jumabek voice setup` installs local recognition, speech output and speaker recognition and
+# writes the keys below and [voice_servers.*] into ~/.jumabek/config.toml for you (it asks before
+# downloading; see the README for sizes and licences).
 # Speech recognition for voice: "groq" (cloud, needs the Groq key) or "local" (a
 # whisper.cpp whisper-server, audio stays on this machine). Edit it here: neither
 # key can be changed with /set or by the model. A change applies the next time
 # voice is turned on, so turn voice off and on after editing.
+# Your own whisper-server answers any web page (CORS *) and its /load takes a file path: give it
+# --request-path /<long random string> and put the same string in stt_url before /v1.
 #   whisper-server -m ggml-large-v3-turbo-q5_0.bin -l auto --host 127.0.0.1 --port 8080 --inference-path /v1/audio/transcriptions
 # stt_provider = "groq"
 # stt_url = "http://127.0.0.1:8080/v1/audio/transcriptions"
@@ -116,12 +121,14 @@ voice_name = "Microsoft Irina Desktop"
 # tts_url = "http://127.0.0.1:8090/v1/audio/speech"
 # A blank voice means "send the language code". Example: tts_voices = { kk = "name", ru = "name" }
 # tts_voices = { kk = "", ru = "", en = "" }
-# Who is speaking: "off" (default) or "local" (a fingerprint server, outside this repo:
-# POST multipart field file = WAV PCM16 mono -> 200 {"model":"<id>","embedding":[...]}).
+# Who is speaking: "off" (default) or "local". "local" without speaker_url uses the built-in
+# engine (get its model once: jumabek voice setup speaker); with speaker_url it uses your own
+# fingerprint server: POST multipart field file = WAV PCM16 mono ->
+# 200 {"model":"<id>","embedding":[...]}.
 # Only labels the phrase for the model; nothing is permitted or denied by it. Edit it here:
 # none of these keys can be changed with /set or by the model; turn voice off and on after
-# editing. Defaults 0.45 / 0.15 were measured with CAM++ (model id campplus-zh_en-16k-192,
-# reference server outside this repo: voice-lab\speaker). Enrol with phrases in different
+# editing. Defaults 0.45 / 0.15 were measured with CAM++ (model id campplus-zh_en-16k-192).
+# Enrol with phrases in different
 # languages if you speak several. The licence of CAM++'s training data is unconfirmed.
 # speaker_provider = "off"
 # speaker_url = "http://127.0.0.1:8091/v1/audio/embeddings"
@@ -134,6 +141,24 @@ recent_sessions = 5
 # of its own to tell you the outcome (unattended: in manual mode a command needing
 # confirmation is refused there). false: the report waits until you next write.
 report_subagents = true
+
+# Local voice servers JumaBek starts with an interactive session and stops when it exits.
+# These sections belong in ~/.jumabek/config.toml and are read only from there: in any other
+# config.toml (this one included) they are ignored with a notice. Each is used only when its provider above is "local" and its URL points at this machine; a
+# server already listening there is used as is and never stopped. No shell: command is an
+# absolute path or a bare program name on PATH, dir is absolute. Without dir the server runs in
+# the command's folder (bare name: ~/.jumabek). Restart after editing. Logs: ~/.jumabek/logs/.
+# [voice_servers.stt]
+# command = "C:/whisper/whisper-server.exe"
+# args = ["-m", "C:/whisper/ggml-medium-q5_0.bin", "-l", "auto", "--host", "127.0.0.1", "--port", "8080", "--inference-path", "/v1/audio/transcriptions"]
+# dir = "C:/whisper"
+# [voice_servers.tts]
+# command = "powershell"
+# args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/voice-lab/piper/start.ps1"]
+# Only needed with your own fingerprint server (speaker_url set):
+# [voice_servers.speaker]
+# command = "powershell"
+# args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/voice-lab/speaker/start.ps1"]
 
 [preflight]
 enabled = true

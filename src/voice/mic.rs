@@ -236,7 +236,7 @@ fn bar(level: f64) -> String {
 fn spawn_ffmpeg() -> JumabekResult<Child> {
     let (format, input) = capture_source()?;
 
-    Command::new("ffmpeg")
+    Command::new(crate::voice::installed::program("ffmpeg"))
         .args([
             "-hide_banner",
             "-loglevel",
@@ -283,7 +283,7 @@ fn capture_source() -> JumabekResult<(String, String)> {
 
 #[cfg(target_os = "windows")]
 fn first_audio_device() -> JumabekResult<String> {
-    let output = Command::new("ffmpeg")
+    let output = Command::new(crate::voice::installed::program("ffmpeg"))
         .args([
             "-hide_banner",
             "-list_devices",

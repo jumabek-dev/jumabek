@@ -72,7 +72,6 @@ impl Supervisor {
         Ok(Supervisor { root })
     }
 
-    #[cfg(test)]
     pub fn at(root: impl Into<PathBuf>) -> JumabekResult<Self> {
         let root = root.into();
         std::fs::create_dir_all(root.join("backups"))?;

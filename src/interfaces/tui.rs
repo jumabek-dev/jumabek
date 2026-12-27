@@ -1062,7 +1062,7 @@ impl Screen {
         let to_screen = self.to_screen.clone();
         let echo = Echo::Notes(Arc::new(move |note| {
             let phase = match note {
-                Note::SpeechFailed(message) => {
+                Note::SpeechFailed(message) | Note::RecognitionFailed(message) => {
                     let _ = to_screen.send(Incoming::Event(Event::Error(message)));
                     None
                 }

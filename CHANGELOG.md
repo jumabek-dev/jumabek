@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- `jumabek voice setup [stt|tts|speaker] [--yes] [--model small|medium|turbo]` sets up local voice
+  from nothing: the whisper.cpp server and a model, Piper in a private Python with Russian, English
+  and Kazakh voices, the speaker model, and on Windows ffmpeg if it is missing. It shows source,
+  size and licence of every download, checks disk space, asks once, verifies pinned SHA-256, tries
+  the servers with a real sentence and only then writes `~/.jumabek/config.toml` (comments kept,
+  snapshot first). Your own server can be named instead; your settings are not replaced without a
+  question. Every provider it will change (`stt_provider: groq -> local`, also with `--yes`) is
+  printed before the download question. The configured whisper-server answers only under a random
+  `--request-path` that is part of `stt_url`, because it allows any web origin and `/load` takes a
+  file path; if you run your own, start it with `--request-path` too. Files are kept under `~/.jumabek/voice/` with a record of what was installed, and
+  `doctor` reports each part. No macOS recognition download; macOS speech output on Apple silicon
+  only. The speech server's `Origin` and `Host` checks and 64 KB body limit apply; it listens on
+  127.0.0.1 only. Downloaded: piper-tts is GPL-3.0-or-later, voices CC0 and CC BY 4.0 (`issai`:
+  ISSAI Kazakh_TTS dataset), ffmpeg GPL-3.0; see the README.
+- Optional `[voice_servers.stt|tts|speaker]` sections (`command`, `args`, `dir`): an interactive
+  session starts the local voice servers in the background and stops those it started, and only
+  those, when it ends. The sections are read only from `~/.jumabek/config.toml`, never from a
+  `config.toml` in the current folder. `jumabek doctor` shows whether each local server answers.
+- Voice survives a speech recognition error, in the cockpit and in plain voice mode: one notice,
+  then it keeps listening.
+
 ### Changed
 
 - `message` is optional: the model writes it only when it addresses the person (the final answer, a
@@ -29,22 +52,31 @@
 ### Added
 
 - Voice can tell who is speaking. `[agent] speaker_provider = "off" | "local"` (default `off`:
-  nothing changes, nothing is sent), `speaker_url` (default
-  `http://127.0.0.1:8091/v1/audio/embeddings`), `speaker_threshold` (default 0.45) and
-  `speaker_margin` (default 0.15; the best score must beat the second person by this much). The
-  fingerprint server is outside this repository: `POST` multipart, field `file` (WAV PCM16 mono),
-  answers `200 {"model":"<id>","embedding":[...]}` or a non-2xx with `{"error":{"message":"..."}}`.
+  nothing changes, nothing is loaded or sent), `speaker_url` (optional), `speaker_threshold`
+  (default 0.45) and `speaker_margin` (default 0.15; the best score must beat the second person by
+  this much). Without `speaker_url` the fingerprint is computed by a built-in engine (CAM++ run in
+  Rust, loaded in the background when voice is turned on; the audio never leaves the process or
+  touches the disk). If you used `speaker_provider = "local"` without `speaker_url` before, note that
+  this no longer means `http://127.0.0.1:8091/v1/audio/embeddings`: run `jumabek voice setup
+  speaker`, or set `speaker_url` to that address to keep your server; enrolled fingerprints stay
+  valid. `jumabek voice setup speaker [--yes]` shows the source, size and licence note
+  (Apache-2.0 weights, training data undisclosed, commercial use unconfirmed), asks, downloads the
+  one pinned model and checks its size and SHA-256. A missing model gives one notice naming that
+  command and speech goes on as unknown. With `speaker_url`, your own fingerprint server is used
+  instead: `POST` multipart, field `file` (WAV PCM16 mono), answers `200 {"model":"<id>","embedding":[...]}` or a non-2xx with `{"error":{"message":"..."}}`.
   `/voice enroll <name>` (three phrases of 4 to 6 s) and `jumabek voice enroll <name> --file
   <wav>...` store the person's fingerprint (normalised mean), `/voice speakers` lists and `/voice
   forget <name>` deletes. Each recognised phrase gets `speaker: <name> (<score>)` or `speaker:
   unknown` as an unconfirmed hint in the last message of the turn (the request prefix is
   unchanged) and a line in the activity log. It only labels: no permission depends on it. Only
   vectors are stored (new tables `speakers`, `speaker_fingerprints`; never audio); a fingerprint
-  of another model is never compared and you are told to enrol again. A server that is down or
-  slower than 1 s after the text is ready gives an unknown speaker and one note naming the URL.
+  of another model is never compared and you are told to enrol again. An engine or server that
+  fails or is slower than 1 s after the text is ready gives an unknown speaker and one note.
+  `[voice_servers.speaker]` is started only when `speaker_url` is set (one notice otherwise), and
+  `doctor` reports the built-in engine or the server.
   The keys are config-file only, like `stt_*`. Defaults threshold 0.45 and margin 0.15 come from a
   benchmark of CAM++ (`campplus-zh_en-16k-192`, EER about 5.4%; ECAPA 7.8%, WeSpeaker ResNet34
-  11.8%); the reference server is outside the repository. Enrol with three phrases in different
+  11.8%). Enrol with three phrases in different
   languages if you speak several. The licence of CAM++'s training data is unconfirmed.
 - Voice can recognise speech locally. `[agent] stt_provider = "groq" | "local"` (default `groq`,
   nothing changes for existing configs) and `[agent] stt_url` (default

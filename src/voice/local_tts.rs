@@ -201,7 +201,7 @@ pub struct Ffplay;
 #[async_trait::async_trait]
 impl Player for Ffplay {
     async fn play(&self, wav: Vec<u8>) -> JumabekResult<()> {
-        let mut child = Command::new("ffplay")
+        let mut child = Command::new(crate::voice::installed::program("ffplay"))
             .args(["-nodisp", "-autoexit", "-loglevel", "error", "-i", "pipe:0"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

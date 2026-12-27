@@ -606,6 +606,9 @@ impl Agent {
                     "speaker recognition changed — turn voice off and on to use it".to_string(),
                 );
             }
+            if current.voice_servers != fresh.voice_servers {
+                changed.push("voice_servers changed — restart to use it".to_string());
+            }
             if current.memory.db_path != fresh.memory.db_path {
                 changed.push("db_path changed — restart to use it".to_string());
             }

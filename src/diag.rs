@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -60,7 +60,11 @@ struct SkillLog {
 
 impl SkillLog {
     fn open(name: &str) -> SkillLog {
-        let path = log_dir().map(|dir| dir.join(format!("{}.log", clean(name))));
+        SkillLog::open_in(log_dir(), name)
+    }
+
+    fn open_in(dir: Option<PathBuf>, name: &str) -> SkillLog {
+        let path = dir.map(|dir| dir.join(format!("{}.log", clean(name))));
         let mut log = SkillLog {
             path,
             file: None,
@@ -100,6 +104,39 @@ impl SkillLog {
         {
             self.written += line.len() as u64 + 1;
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct ServerLog(Arc<Mutex<SkillLog>>);
+
+impl ServerLog {
+    pub fn open_in(dir: Option<PathBuf>, name: &str) -> ServerLog {
+        ServerLog(Arc::new(Mutex::new(SkillLog::open_in(dir, name))))
+    }
+
+    pub fn shown(&self) -> String {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|log| log.path.clone())
+            .map_or_else(|| "unavailable".to_string(), |p| p.display().to_string())
+    }
+
+    pub fn note(&self, line: &str) {
+        if let Ok(mut log) = self.0.lock() {
+            log.write(line);
+        }
+    }
+
+    pub fn drain<R>(&self, reader: R)
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        let log = self.clone();
+        tokio::spawn(async move {
+            drain_lines(reader, |line| log.note(&line)).await;
+        });
     }
 }
 

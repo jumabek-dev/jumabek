@@ -5,7 +5,7 @@ use crate::configs::Config;
 use crate::error::{JumabekError, JumabekResult};
 use crate::voice::enrolling;
 use crate::voice::mic::Mic;
-use crate::voice::speaker::{self, Client, Embedding, Settings};
+use crate::voice::speaker::{self, Backend, Embedding, Settings};
 use crate::voice::speakers::{Book, clean_name};
 use crate::voice::state::VoiceGate;
 use crate::voice::vad::SAMPLE_RATE;
@@ -24,8 +24,7 @@ pub fn settings_of(config: &Config) -> JumabekResult<Settings> {
     )?
     .ok_or_else(|| {
         JumabekError::ConfigError(
-            "speaker recognition is off: set [agent] speaker_provider = \"local\" and point \
-             speaker_url at a fingerprint server first"
+            "speaker recognition is off: set [agent] speaker_provider = \"local\" first"
                 .to_string(),
         )
     })
@@ -43,15 +42,16 @@ pub async fn enroll(
     say: &dyn Fn(String),
 ) -> JumabekResult<String> {
     let name = clean_name(name)?;
-    let client = Client::new(&settings.url)?;
+    let backend = Backend::open(&settings.source)?;
+    backend.ready().await?;
 
     let mut phrases = Vec::new();
     if files.is_empty() {
-        phrases = record_phrases(&client, say).await?;
+        phrases = record_phrases(&backend, say).await?;
     } else {
         for path in files {
             let audio = speaker::read_wav(path)?;
-            phrases.push(client.embed_wav(audio).await?);
+            phrases.push(backend.embed_wav(audio).await?);
         }
     }
 
@@ -65,7 +65,7 @@ pub async fn enroll(
     ))
 }
 
-async fn record_phrases(client: &Client, say: &dyn Fn(String)) -> JumabekResult<Vec<Embedding>> {
+async fn record_phrases(backend: &Backend, say: &dyn Fn(String)) -> JumabekResult<Vec<Embedding>> {
     let _hold = enrolling::Enrolment::begin();
     let gate = VoiceGate::new();
     let (_mic, mut utterances) = Mic::start(gate.clone())?;
@@ -113,7 +113,7 @@ async fn record_phrases(client: &Client, say: &dyn Fn(String)) -> JumabekResult<
             continue;
         }
 
-        phrases.push(client.embed(&samples).await?);
+        phrases.push(backend.embed(&samples).await?);
     }
 
     gate.idle();
@@ -163,6 +163,7 @@ mod tests {
     use super::*;
 
     use crate::voice::local_tts::support::{Reply, stub};
+    use crate::voice::speaker::Source;
     use crate::voice::speakers::scratch::Dir;
     use crate::voice::wav::pcm_to_wav;
 
@@ -187,10 +188,28 @@ mod tests {
 
     fn settings(url: &str) -> Settings {
         Settings {
-            url: url.to_string(),
+            source: Source::Server(url.to_string()),
             threshold: 0.5,
             margin: 0.05,
         }
+    }
+
+    #[tokio::test]
+    async fn enrolling_without_the_model_names_the_command_that_downloads_it() {
+        let dir = Dir::new();
+        let book = Book::open(&dir.path().join("jumabek.db")).unwrap();
+        let built_in = Settings {
+            source: Source::BuiltIn(dir.path().to_path_buf()),
+            ..settings("")
+        };
+        let files = vec![wav_file(&dir, "a.wav")];
+
+        let err = enroll(&built_in, &book, "Айбар", &files, &quiet)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("jumabek voice setup speaker"), "{err}");
     }
 
     #[tokio::test]

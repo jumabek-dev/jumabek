@@ -1,15 +1,18 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::multipart::{Form, Part};
+use tokio::sync::watch;
 
 use crate::error::{JumabekError, JumabekResult};
+use crate::voice::builtin::{self, Model};
 use crate::voice::local_tts::check_wav;
 use crate::voice::speakers::{Book, Print};
+use crate::voice::vad::SAMPLE_RATE;
 use crate::voice::wav;
 
-pub const LOCAL_ENDPOINT: &str = "http://127.0.0.1:8091/v1/audio/embeddings";
 pub const DEFAULT_THRESHOLD: f32 = 0.45;
 pub const DEFAULT_MARGIN: f32 = 0.15;
 pub const WAIT_AFTER_TEXT: Duration = Duration::from_secs(1);
@@ -48,8 +51,39 @@ impl Speaker {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    BuiltIn(PathBuf),
+    Server(String),
+}
+
+impl Source {
+    fn from_url(url: Option<&str>) -> JumabekResult<Source> {
+        let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+            return crate::configs::jumabek_dir()
+                .map(Source::BuiltIn)
+                .ok_or_else(|| {
+                    JumabekError::ConfigError("cannot resolve the home directory".to_string())
+                });
+        };
+        let parsed = reqwest::Url::parse(url).map_err(|e| {
+            JumabekError::ConfigError(format!(
+                "[agent] speaker_url '{}' is not a valid address: {}",
+                url, e
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(JumabekError::ConfigError(format!(
+                "[agent] speaker_url '{}' must be an http:// or https:// address",
+                url
+            )));
+        }
+        Ok(Source::Server(url.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    pub url: String,
+    pub source: Source,
     pub threshold: f32,
     pub margin: f32,
 }
@@ -64,20 +98,7 @@ impl Settings {
         match provider.trim().to_lowercase().as_str() {
             "" | "off" => Ok(None),
             "local" => {
-                let url = url.map(str::trim).filter(|u| !u.is_empty());
-                let url = url.unwrap_or(LOCAL_ENDPOINT);
-                let parsed = reqwest::Url::parse(url).map_err(|e| {
-                    JumabekError::ConfigError(format!(
-                        "[agent] speaker_url '{}' is not a valid address: {}",
-                        url, e
-                    ))
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                    return Err(JumabekError::ConfigError(format!(
-                        "[agent] speaker_url '{}' must be an http:// or https:// address",
-                        url
-                    )));
-                }
+                let source = Source::from_url(url)?;
                 let threshold = threshold.unwrap_or(DEFAULT_THRESHOLD);
                 let margin = margin.unwrap_or(DEFAULT_MARGIN);
                 for (key, value) in [("speaker_threshold", threshold), ("speaker_margin", margin)] {
@@ -89,7 +110,7 @@ impl Settings {
                     }
                 }
                 Ok(Some(Settings {
-                    url: url.to_string(),
+                    source,
                     threshold,
                     margin,
                 }))
@@ -135,10 +156,6 @@ impl Client {
         })
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
     pub async fn embed(&self, samples: &[i16]) -> JumabekResult<Embedding> {
         self.embed_wav(wav::pcm_to_wav(samples)).await
     }
@@ -158,7 +175,8 @@ impl Client {
             .map_err(|e| {
                 JumabekError::InternalError(format!(
                     "speaker recognition at {} did not answer ({}). Start the fingerprint \
-                     server, or change [agent] speaker_url, or set speaker_provider = \"off\". \
+                     server, or change or remove [agent] speaker_url (removed, the built-in \
+                     engine is used), or set speaker_provider = \"off\". \
                      The phrase counts as an unknown speaker and no audio went anywhere else",
                     self.url, e
                 ))
@@ -424,8 +442,118 @@ struct Judged {
     notes: Vec<String>,
 }
 
+type Loaded = Result<Arc<dyn Model>, String>;
+
+pub enum Backend {
+    Server(Client),
+    BuiltIn(watch::Receiver<Option<Loaded>>),
+}
+
+impl Backend {
+    pub fn open(source: &Source) -> JumabekResult<Backend> {
+        match source {
+            Source::Server(url) => Ok(Backend::Server(Client::new(url)?)),
+            Source::BuiltIn(home) => {
+                let home = home.clone();
+                Ok(Backend::loading(move || builtin::load(&home)))
+            }
+        }
+    }
+
+    pub fn loading(
+        load: impl FnOnce() -> JumabekResult<Arc<dyn Model>> + Send + 'static,
+    ) -> Backend {
+        let (done, loaded) = watch::channel(None);
+        std::thread::spawn(move || {
+            let outcome = load().map_err(|e| e.to_string());
+            let _ = done.send(Some(outcome));
+        });
+        Backend::BuiltIn(loaded)
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Backend::Server(client) => format!("speaker recognition at {}", client.url),
+            Backend::BuiltIn(_) => "built-in speaker recognition".to_string(),
+        }
+    }
+
+    fn failed_to_load(&self) -> Option<String> {
+        match self {
+            Backend::Server(_) => None,
+            Backend::BuiltIn(loaded) => match loaded.borrow().as_ref() {
+                Some(Err(why)) => Some(why.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    async fn model(loaded: &watch::Receiver<Option<Loaded>>) -> JumabekResult<Arc<dyn Model>> {
+        let mut loaded = loaded.clone();
+        let outcome = loaded
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| {
+                JumabekError::InternalError(
+                    "the built-in speaker model stopped while loading".to_string(),
+                )
+            })?
+            .clone();
+        match outcome {
+            Some(Ok(model)) => Ok(model),
+            Some(Err(why)) => Err(JumabekError::ConfigError(why)),
+            None => Err(JumabekError::InternalError(
+                "the built-in speaker model is not loaded".to_string(),
+            )),
+        }
+    }
+
+    pub async fn ready(&self) -> JumabekResult<()> {
+        match self {
+            Backend::Server(_) => Ok(()),
+            Backend::BuiltIn(loaded) => Self::model(loaded).await.map(|_| ()),
+        }
+    }
+
+    async fn run(
+        loaded: &watch::Receiver<Option<Loaded>>,
+        wave: Vec<f32>,
+        rate: u32,
+    ) -> JumabekResult<Embedding> {
+        let model = Self::model(loaded).await?;
+        tokio::task::spawn_blocking(move || model.embed(&wave, rate))
+            .await
+            .map_err(|_| {
+                JumabekError::InternalError(
+                    "built-in speaker recognition stopped unexpectedly".to_string(),
+                )
+            })?
+    }
+
+    pub async fn embed(&self, samples: &[i16]) -> JumabekResult<Embedding> {
+        match self {
+            Backend::Server(client) => client.embed(samples).await,
+            Backend::BuiltIn(loaded) => {
+                let wave = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                Self::run(loaded, wave, SAMPLE_RATE).await
+            }
+        }
+    }
+
+    pub async fn embed_wav(&self, audio: Vec<u8>) -> JumabekResult<Embedding> {
+        match self {
+            Backend::Server(client) => client.embed_wav(audio).await,
+            Backend::BuiltIn(loaded) => {
+                let audio = builtin::audio::parse(&audio)
+                    .map_err(|why| JumabekError::ConfigError(why.to_string()))?;
+                Self::run(loaded, audio.samples, audio.rate).await
+            }
+        }
+    }
+}
+
 pub struct Identifier {
-    client: Client,
+    backend: Backend,
     book: Arc<Book>,
     threshold: f32,
     margin: f32,
@@ -435,14 +563,18 @@ pub struct Identifier {
 
 impl Identifier {
     pub fn new(settings: &Settings, book: Arc<Book>) -> JumabekResult<Arc<Self>> {
-        Ok(Arc::new(Identifier {
-            client: Client::new(&settings.url)?,
+        Ok(Self::with(Backend::open(&settings.source)?, settings, book))
+    }
+
+    fn with(backend: Backend, settings: &Settings, book: Arc<Book>) -> Arc<Self> {
+        Arc::new(Identifier {
+            backend,
             book,
             threshold: settings.threshold,
             margin: settings.margin,
             failure: Mutex::new(None),
             told: Mutex::new(BTreeSet::new()),
-        }))
+        })
     }
 
     pub fn start(self: &Arc<Self>, samples: Vec<i16>) -> Pending {
@@ -454,6 +586,9 @@ impl Identifier {
     }
 
     async fn judge(&self, samples: Vec<i16>) -> JumabekResult<Judged> {
+        if let Some(why) = self.backend.failed_to_load() {
+            return Err(JumabekError::ConfigError(why));
+        }
         let prints = self.book.prints()?;
         if prints.is_empty() {
             return Ok(Judged {
@@ -461,13 +596,13 @@ impl Identifier {
                 notes: Vec::new(),
             });
         }
-        let probe = self.client.embed(&samples).await?;
+        let probe = self.backend.embed(&samples).await?;
         let notes = outdated(&prints, &probe.model)
             .into_iter()
             .map(|(name, old)| {
                 format!(
-                    "the fingerprint of {} was made by model {} and the server now answers \
-                     with {}, so {} is not recognised until you enrol again: /voice enroll {}",
+                    "the fingerprint of {} was made by model {} and the model in use is now \
+                     {}, so {} is not recognised until you enrol again: /voice enroll {}",
                     name, old, probe.model, name, name
                 )
             })
@@ -527,14 +662,11 @@ impl Pending {
                 }
             }
             Ok(Ok(Err(e))) => owner.failed(e.to_string()),
-            Ok(Err(_)) => owner.failed(format!(
-                "speaker recognition at {} stopped unexpectedly",
-                owner.client.url()
-            )),
+            Ok(Err(_)) => owner.failed(format!("{} stopped unexpectedly", owner.backend.label())),
             Err(_) => owner.failed(format!(
-                "speaker recognition at {} was still working {} s after the text was ready; \
-                 the phrase counts as an unknown speaker",
-                owner.client.url(),
+                "{} was still working {} s after the text was ready; the phrase counts as an \
+                 unknown speaker",
+                owner.backend.label(),
                 wait.as_secs_f32()
             )),
         }
@@ -601,10 +733,112 @@ mod tests {
 
     fn settings(url: &str) -> Settings {
         Settings {
-            url: url.to_string(),
+            source: Source::Server(url.to_string()),
             threshold: 0.5,
             margin: 0.05,
         }
+    }
+
+    struct Fixed(Vec<f32>);
+
+    impl Model for Fixed {
+        fn embed(&self, _: &[f32], _: u32) -> JumabekResult<Embedding> {
+            Ok(probe("m1", &self.0))
+        }
+    }
+
+    fn built_in_home() -> Source {
+        Source::BuiltIn(crate::configs::jumabek_dir().unwrap())
+    }
+
+    #[tokio::test]
+    async fn without_a_speaker_url_the_voice_is_judged_inside_jumabek_with_no_request() {
+        let dir = Dir::new();
+        let (_url, seen) = stub(|_| answer("m1", &[0.0, 1.0, 0.0])).await;
+        let found = Settings::from_config("local", None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.source, built_in_home());
+        let backend = Backend::loading(|| Ok(Arc::new(Fixed(own_voice())) as Arc<dyn Model>));
+        backend.ready().await.unwrap();
+        let identifier = Identifier::with(backend, &found, book_with_aibar(&dir));
+
+        let outcome = identifier
+            .start(vec![100; 1600])
+            .settle(WAIT_AFTER_TEXT)
+            .await;
+
+        assert_eq!(outcome.speaker.name.as_deref(), Some("Айбар"));
+        assert_eq!(requests(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn with_a_speaker_url_the_server_is_asked() {
+        let dir = Dir::new();
+        let (url, seen) = stub(|_| answer("m1", &[1.0, 0.0, 0.0])).await;
+        let found = Settings::from_config("local", Some(&url), None, None)
+            .unwrap()
+            .unwrap();
+        let identifier = Identifier::new(&found, book_with_aibar(&dir)).unwrap();
+
+        identifier
+            .start(vec![100; 1600])
+            .settle(WAIT_AFTER_TEXT)
+            .await;
+
+        assert_eq!(requests(&seen), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_model_gives_one_note_naming_the_command_and_an_unknown_speaker() {
+        let dir = Dir::new();
+        let home = Dir::new();
+        let found = Settings {
+            source: Source::BuiltIn(home.path().to_path_buf()),
+            ..settings("")
+        };
+        let identifier = Identifier::new(&found, book_with_aibar(&dir)).unwrap();
+
+        let first = identifier
+            .start(vec![100; 1600])
+            .settle(WAIT_AFTER_TEXT)
+            .await;
+        let second = identifier
+            .start(vec![100; 1600])
+            .settle(WAIT_AFTER_TEXT)
+            .await;
+
+        assert_eq!(first.speaker.name, None);
+        assert_eq!(second.speaker.name, None);
+        assert_eq!(first.notes.len(), 1);
+        assert!(
+            first.notes[0].contains("jumabek voice setup speaker"),
+            "{:?}",
+            first.notes
+        );
+        assert!(second.notes.is_empty(), "{:?}", second.notes);
+    }
+
+    #[tokio::test]
+    async fn a_model_still_loading_holds_the_text_no_longer_than_a_second() {
+        let dir = Dir::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let backend = Backend::loading(move || {
+            let _ = held.recv_timeout(Duration::from_secs(10));
+            Ok(Arc::new(Fixed(own_voice())) as Arc<dyn Model>)
+        });
+        let identifier = Identifier::with(backend, &settings(""), book_with_aibar(&dir));
+
+        let outcome = identifier
+            .start(vec![100; 1600])
+            .settle(WAIT_AFTER_TEXT)
+            .await;
+        let took = started.elapsed();
+        drop(release);
+
+        assert_eq!(outcome.speaker.name, None);
+        assert!(took < Duration::from_secs(3), "{took:?}");
     }
 
     fn dead_url() -> String {
@@ -790,7 +1024,7 @@ mod tests {
         assert_eq!(
             found,
             Settings {
-                url: LOCAL_ENDPOINT.to_string(),
+                source: built_in_home(),
                 threshold: DEFAULT_THRESHOLD,
                 margin: DEFAULT_MARGIN
             }
@@ -806,7 +1040,7 @@ mod tests {
         assert_eq!(
             found,
             Settings {
-                url: "http://10.0.0.5:9/x".to_string(),
+                source: Source::Server("http://10.0.0.5:9/x".to_string()),
                 threshold: 0.7,
                 margin: 0.1
             }
@@ -1156,11 +1390,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "needs a fingerprint server, JUMABEK_LIVE_DB and JUMABEK_LIVE_WAVS (';' separated)"]
+    #[ignore = "needs a fingerprint server, JUMABEK_LIVE_URL, JUMABEK_LIVE_DB and JUMABEK_LIVE_WAVS (';' separated)"]
     async fn live_server_identifies_the_given_wavs() {
         let db = std::env::var("JUMABEK_LIVE_DB").expect("JUMABEK_LIVE_DB");
         let wavs = std::env::var("JUMABEK_LIVE_WAVS").expect("JUMABEK_LIVE_WAVS");
-        let url = std::env::var("JUMABEK_LIVE_URL").unwrap_or(LOCAL_ENDPOINT.to_string());
+        let url = std::env::var("JUMABEK_LIVE_URL").expect("JUMABEK_LIVE_URL");
         let book = Book::open(std::path::Path::new(&db)).unwrap();
         let prints = book.prints().unwrap();
         let client = Client::new(&url).unwrap();

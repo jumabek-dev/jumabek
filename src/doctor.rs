@@ -6,8 +6,11 @@ use crate::configs::{self, Config};
 use crate::core::languages::Language;
 use crate::core::preflight;
 use crate::core::prompt_version;
+use crate::embedding::model::Status;
 use crate::error::JumabekResult;
 use crate::skill_layer::loader;
+use crate::voice::configure::Part;
+use crate::voice::{components, installed, servers};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -201,8 +204,85 @@ pub async fn run() -> JumabekResult<Vec<Check>> {
     checks.push(check_docker().await);
     checks.push(check_ffmpeg().await);
     checks.push(check_skills());
+    if let Some(config) = config.as_ref() {
+        checks.extend(check_voice_servers(config).await);
+        if let Some(home) = home.as_deref() {
+            checks.extend(check_voice_setup(config, home));
+        }
+        if let Some(home) = home.as_deref()
+            && servers::built_in_speaker(config)
+        {
+            checks.push(check_built_in_speaker(home));
+        }
+    }
 
     Ok(checks)
+}
+
+fn check_built_in_speaker(home: &std::path::Path) -> Check {
+    let component = components::SPEAKER;
+    match component.status(home) {
+        Status::Installed => Check::new(
+            Level::Ok,
+            "speaker engine",
+            format!(
+                "built in · model present ({})",
+                component.file(home).display()
+            ),
+        ),
+        other => Check::new(
+            Level::Warn,
+            "speaker engine",
+            format!("built in · {}", other.describe(&component.spec())),
+        )
+        .with_hint("`jumabek voice setup speaker` downloads it"),
+    }
+}
+
+async fn check_voice_servers(config: &Config) -> Vec<Check> {
+    let mut checks: Vec<Check> = config
+        .voice_servers_notice
+        .iter()
+        .map(|notice| Check::new(Level::Warn, "voice config", notice.clone()))
+        .collect();
+    for endpoint in servers::local_endpoints(config) {
+        let name = format!("{} server", endpoint.kind);
+        let rejected = endpoint
+            .server
+            .as_ref()
+            .and_then(|server| servers::runnable_here(server).err());
+        let autostart = match (&endpoint.server, &rejected) {
+            (None, _) => "autostart not configured".to_string(),
+            (Some(_), None) => "autostart configured".to_string(),
+            (Some(_), Some(why)) => format!("autostart rejected: {why}"),
+        };
+        let answers = match servers::Address::of(&endpoint.url) {
+            Some(address) => address.answers().await,
+            None => false,
+        };
+        checks.push(if answers {
+            Check::new(
+                if rejected.is_some() {
+                    Level::Warn
+                } else {
+                    Level::Ok
+                },
+                &name,
+                format!("answers at {} · {}", endpoint.url, autostart),
+            )
+        } else {
+            Check::new(
+                Level::Warn,
+                &name,
+                format!("no answer at {} · {}", endpoint.url, autostart),
+            )
+            .with_hint(format!(
+                "an interactive session starts it when [voice_servers.{}] is set; doctor starts nothing",
+                endpoint.kind
+            ))
+        });
+    }
+    checks
 }
 
 fn check_api_key(config: &Config) -> Check {
@@ -537,8 +617,95 @@ async fn check_docker() -> Check {
     }
 }
 
+fn check_voice_setup(config: &Config, home: &std::path::Path) -> Vec<Check> {
+    let agent = &config.agent;
+    let record = installed::load(home);
+    let version_of = |component: &str| {
+        record
+            .components
+            .iter()
+            .rev()
+            .find(|entry| entry.component == component)
+            .map(|entry| format!("{} {}", entry.component, entry.version))
+    };
+    let set = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let local = |provider: &str| provider.trim().eq_ignore_ascii_case("local");
+
+    let server_part = |part: Part,
+                       provider: &str,
+                       url: &Option<String>,
+                       section: &Option<configs::VoiceServer>,
+                       engine: &str| {
+        let name = format!("voice: {}", part.title());
+        let managed = section.as_ref().is_some_and(|server| {
+            configs::expand_tilde(&server.command).starts_with(home.join("voice"))
+        });
+        if local(provider)
+            && managed
+            && let Some(version) = version_of(engine)
+        {
+            return Check::new(
+                Level::Ok,
+                &name,
+                format!("installed by JumaBek ({version})"),
+            );
+        }
+        if local(provider) && !managed {
+            let at = set(url).unwrap_or_else(|| part.url(part.default_port()));
+            return Check::new(Level::Ok, &name, format!("your own server at {at}"));
+        }
+        Check::new(Level::Ok, &name, "not set up for this machine").with_hint(format!(
+            "`jumabek voice setup {}` sets up local voice",
+            part.key()
+        ))
+    };
+
+    let speaker = {
+        let name = format!("voice: {}", Part::Speaker.title());
+        if let Some(url) = set(&agent.speaker_url).filter(|_| local(&agent.speaker_provider)) {
+            Check::new(Level::Ok, &name, format!("your own server at {url}"))
+        } else if local(&agent.speaker_provider)
+            && let Some(version) = version_of(components::SPEAKER.name)
+        {
+            Check::new(
+                Level::Ok,
+                &name,
+                format!("installed by JumaBek ({version})"),
+            )
+        } else {
+            Check::new(Level::Ok, &name, "not set up for this machine")
+                .with_hint("`jumabek voice setup speaker` sets up local voice")
+        }
+    };
+
+    vec![
+        server_part(
+            Part::Stt,
+            &agent.stt_provider,
+            &agent.stt_url,
+            &config.voice_servers.stt,
+            "whisper-server",
+        ),
+        server_part(
+            Part::Tts,
+            &agent.tts_provider,
+            &agent.tts_url,
+            &config.voice_servers.tts,
+            "piper",
+        ),
+        speaker,
+    ]
+}
+
 async fn check_ffmpeg() -> Check {
-    match probe("ffmpeg", &["-version"]).await {
+    let program = installed::program("ffmpeg");
+    match probe(&program.to_string_lossy(), &["-version"]).await {
         Some(version) => Check::new(Level::Ok, "ffmpeg", version),
         None => Check::new(Level::Warn, "ffmpeg", "not found")
             .with_hint("voice mode needs it for microphone capture; cli mode is unaffected"),
@@ -600,6 +767,110 @@ async fn probe(program: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn every_local_voice_server_is_reported_with_its_state() {
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = listening.local_addr().unwrap().port();
+        let down = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let piper = std::env::current_exe().unwrap().display().to_string();
+        let config: Config = toml::from_str(&format!(
+            "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://127.0.0.1:1'\n[agent]\n\
+             stt_provider = 'local'\nstt_url = 'http://127.0.0.1:{up}/'\n\
+             tts_provider = 'local'\ntts_url = 'http://127.0.0.1:{down}/'\n\
+             [voice_servers.tts]\ncommand = '{piper}'"
+        ))
+        .unwrap();
+
+        let seen: Vec<(Level, String, bool)> = check_voice_servers(&config)
+            .await
+            .into_iter()
+            .map(|check| {
+                let configured = !check.detail.contains("not configured");
+                (check.level, check.name, configured)
+            })
+            .collect();
+
+        assert_eq!(
+            seen,
+            vec![
+                (Level::Ok, "stt server".to_string(), false),
+                (Level::Warn, "tts server".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_speaker_model_is_a_warning_that_says_how_to_get_it() {
+        let home = crate::voice::speakers::scratch::Dir::new();
+
+        let check = check_built_in_speaker(home.path());
+
+        assert!(
+            check.level == Level::Warn
+                && check
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains("jumabek voice setup speaker")),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_speaker_model_of_the_right_size_is_reported_as_present() {
+        let home = crate::voice::speakers::scratch::Dir::new();
+        let component = components::SPEAKER;
+        std::fs::create_dir_all(component.dir(home.path())).unwrap();
+        std::fs::File::create(component.file(home.path()))
+            .unwrap()
+            .set_len(component.size)
+            .unwrap();
+        std::fs::write(
+            component.dir(home.path()).join("REVISION"),
+            component.version,
+        )
+        .unwrap();
+
+        let check = check_built_in_speaker(home.path());
+
+        assert!(check.level == Level::Ok, "{}", check.detail);
+    }
+
+    #[tokio::test]
+    async fn a_built_in_speaker_engine_is_not_reported_as_a_server() {
+        let config: Config = toml::from_str(
+            "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://127.0.0.1:1'\n[agent]\n\
+             speaker_provider = 'local'",
+        )
+        .unwrap();
+
+        assert!(check_voice_servers(&config).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_voice_server_section_is_a_warning_that_says_why() {
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listening.local_addr().unwrap().port();
+        let config: Config = toml::from_str(&format!(
+            "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://127.0.0.1:1'\n[agent]\n\
+             stt_provider = 'local'\nstt_url = 'http://127.0.0.1:{port}/'\n\
+             [voice_servers.stt]\ncommand = 'bin/whisper'"
+        ))
+        .unwrap();
+
+        let check = check_voice_servers(&config).await.remove(0);
+
+        assert!(
+            check.level == Level::Warn && check.detail.contains("rejected: command 'bin/whisper'"),
+            "{}",
+            check.detail
+        );
+    }
 
     #[test]
     fn a_clean_report_has_no_warnings_or_failures() {

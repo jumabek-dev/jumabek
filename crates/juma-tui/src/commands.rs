@@ -671,10 +671,12 @@ pub const COMMANDS: &[Command] = &[
         "turn the microphone on or off; who is speaking",
         "Without an argument turns voice on or off. It needs a Groq key (/secret set voice) \
          or, with [agent] stt_provider = \"local\", a running whisper-server; /mic checks the \
-         microphone first. Replies are spoken by the system voice, or with [agent] \
+         microphone first. `jumabek voice setup` installs local recognition and speech output \
+         (it asks before downloading). Replies are spoken by the system voice, or with [agent] \
          tts_provider = \"local\" by a speech server at tts_url (needs ffplay). With [agent] \
-         speaker_provider = \"local\" and a fingerprint server at speaker_url, each phrase \
-         also gets a name label. `/voice enroll <name>` asks for three phrases of 4 to 6 \
+         speaker_provider = \"local\" each phrase also gets a name label, computed inside \
+         JumaBek (get the model once with `jumabek voice setup speaker`) or, if speaker_url \
+         is set, by your own fingerprint server. `/voice enroll <name>` asks for three phrases of 4 to 6 \
          seconds and stores a fingerprint of that voice; `/voice speakers` lists who is \
          enrolled; `/voice forget <name>` deletes a person's fingerprint. The label is only \
          a hint to the model: it never grants or denies anything, and recordings are never \

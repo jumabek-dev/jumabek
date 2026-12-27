@@ -1,16 +1,26 @@
+pub mod builtin;
+pub mod bundle;
+pub mod check;
+pub mod components;
+pub mod configure;
 pub mod console;
 pub mod enrolling;
+pub mod installed;
 pub mod latin;
 pub mod local_tts;
+pub mod manifest;
 pub mod mic;
 pub mod numbers;
 pub mod sentences;
+pub mod servers;
+pub mod setup;
 pub mod speaker;
 pub mod speakers;
 pub mod speech;
 pub mod state;
 pub mod stt;
 pub mod tts;
+pub mod unpack;
 pub mod vad;
 pub mod wav;
 
@@ -44,7 +54,60 @@ pub enum Note {
     Speaking(String),
     Spoken,
     SpeechFailed(String),
+    RecognitionFailed(String),
     Fingerprint(String),
+}
+
+const STILL_STARTING: &str = "speech recognition is still starting, say that again in a moment";
+
+async fn next_phrase<T, F, P>(
+    utterances: &mut UnboundedReceiver<Vec<i16>>,
+    failed: &std::sync::Mutex<Option<String>>,
+    starting: impl Fn() -> bool,
+    mut transcribe: T,
+    note: impl Fn(Note),
+) -> JumabekResult<(String, P)>
+where
+    T: FnMut(Vec<i16>) -> F,
+    F: std::future::Future<Output = JumabekResult<(String, P)>>,
+{
+    loop {
+        let Some(samples) = next_unheld(utterances).await else {
+            return Err(JumabekError::InternalError(
+                "the microphone capture thread stopped".to_string(),
+            ));
+        };
+
+        note(Note::Transcribing {
+            seconds: samples.len() as f64 / vad::SAMPLE_RATE as f64,
+        });
+
+        match transcribe(samples).await {
+            Ok((text, rest)) => {
+                if let Ok(mut last) = failed.lock() {
+                    *last = None;
+                }
+                if !text.trim().is_empty() {
+                    return Ok((text, rest));
+                }
+                note(Note::Nothing);
+            }
+            Err(e) => {
+                let said = if starting() {
+                    STILL_STARTING.to_string()
+                } else {
+                    e.to_string()
+                };
+                let new = failed
+                    .lock()
+                    .is_ok_and(|mut last| last.replace(said.clone()) != Some(said.clone()));
+                if new {
+                    note(Note::RecognitionFailed(said));
+                }
+            }
+        }
+        note(Note::Listening);
+    }
 }
 
 fn prepare(text: &str, keep_lines: bool) -> String {
@@ -84,6 +147,7 @@ pub struct Voice {
     utterances: Mutex<UnboundedReceiver<Vec<i16>>>,
     echo: Echo,
     speaker: Option<Arc<Identifier>>,
+    failed: std::sync::Mutex<Option<String>>,
 }
 
 impl Voice {
@@ -106,6 +170,7 @@ impl Voice {
             gate,
             echo,
             speaker,
+            failed: std::sync::Mutex::new(None),
         })
     }
 
@@ -129,6 +194,7 @@ impl Voice {
                 }
                 Note::Spoken => {}
                 Note::SpeechFailed(message) => println!("  ! {}", message),
+                Note::RecognitionFailed(message) => println!("  ! {}", message),
                 Note::Fingerprint(message) => println!("  ! {}", message),
             },
         }
@@ -156,7 +222,9 @@ impl Voice {
         let _speaking = enrolling::Speaking::begin();
         self.note(Note::Speaking(spoken.replace('\n', " ")));
         let said = match self.echo {
-            Echo::Terminal => say_until(&self.tts, &spoken, stated, tokio::signal::ctrl_c()).await,
+            Echo::Terminal => {
+                say_until(&self.tts, &spoken, stated, servers::claimed_ctrl_c()).await
+            }
             Echo::Notes(_) => {
                 say_until(&self.tts, &spoken, stated, std::future::pending::<()>()).await
             }
@@ -174,37 +242,33 @@ impl Voice {
 
         let mut utterances = self.utterances.lock().await;
 
-        loop {
-            let Some(samples) = next_unheld(&mut utterances).await else {
-                return Err(JumabekError::InternalError(
-                    "the microphone capture thread stopped".to_string(),
-                ));
-            };
-
-            self.note(Note::Transcribing {
-                seconds: samples.len() as f64 / vad::SAMPLE_RATE as f64,
-            });
-
-            let pending = self
-                .speaker
-                .as_ref()
-                .map(|identifier| identifier.start(samples.clone()));
-            let text = self.stt.transcribe(&samples).await?;
-            if text.trim().is_empty() {
-                self.note(Note::Nothing);
-                self.note(Note::Listening);
-                continue;
-            }
-            if let Some(pending) = pending {
-                let outcome = pending.settle(speaker::WAIT_AFTER_TEXT).await;
-                for note in outcome.notes {
-                    self.note(Note::Fingerprint(note));
+        let (text, pending) = next_phrase(
+            &mut utterances,
+            &self.failed,
+            servers::stt_starting,
+            |samples| {
+                let pending = self
+                    .speaker
+                    .as_ref()
+                    .map(|identifier| identifier.start(samples.clone()));
+                async move {
+                    let text = self.stt.transcribe(&samples).await?;
+                    Ok((text, pending))
                 }
-                speaker::remember(&text, outcome.speaker);
+            },
+            |note| self.note(note),
+        )
+        .await?;
+
+        if let Some(pending) = pending {
+            let outcome = pending.settle(speaker::WAIT_AFTER_TEXT).await;
+            for note in outcome.notes {
+                self.note(Note::Fingerprint(note));
             }
-            self.note(Note::Heard(text.clone()));
-            return Ok(Some(text));
+            speaker::remember(&text, outcome.speaker);
         }
+        self.note(Note::Heard(text.clone()));
+        Ok(Some(text))
     }
 
     pub fn is_exit_word(text: &str) -> bool {
@@ -803,6 +867,62 @@ mod tests {
         let (got, _) = waiting.await.unwrap();
 
         assert_eq!(got, Some(vec![3; 10]));
+    }
+
+    async fn heard_after(
+        results: Vec<Result<&str, &str>>,
+        starting: bool,
+    ) -> (String, Vec<String>) {
+        let _serial = enrolling::TEST_LOCK.lock().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+        for _ in &results {
+            tx.send(vec![1; 10]).unwrap();
+        }
+        drop(tx);
+        let failed = std::sync::Mutex::new(None);
+        let notices = std::sync::Mutex::new(Vec::new());
+        let mut results = results.into_iter();
+
+        let (text, ()) = next_phrase(
+            &mut rx,
+            &failed,
+            || starting,
+            |_| {
+                let next = results.next().unwrap();
+                async move {
+                    next.map(|text| (text.to_string(), ()))
+                        .map_err(|why| JumabekError::InternalError(why.to_string()))
+                }
+            },
+            |note| {
+                if let Note::RecognitionFailed(message) = note {
+                    notices.lock().unwrap().push(message);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        (text, notices.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_recognition_error_keeps_voice_on_in_the_cockpit_and_in_plain_voice_mode() {
+        let (text, _) = heard_after(vec![Err("refused"), Ok("привет")], false).await;
+        assert_eq!(text, "привет");
+    }
+
+    #[tokio::test]
+    async fn the_still_starting_text_is_chosen_while_the_stt_server_is_loading() {
+        let (_, notices) = heard_after(vec![Err("refused"), Ok("да")], true).await;
+        assert_eq!(notices, vec![STILL_STARTING.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_recognition_error_gives_one_notice() {
+        let refused = Err("refused");
+        let (_, notices) = heard_after(vec![refused, refused, refused, Ok("да")], false).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
     }
 
     #[tokio::test]

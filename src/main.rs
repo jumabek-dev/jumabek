@@ -144,6 +144,12 @@ async fn main() -> JumabekResult<()> {
     };
     let notifier = Arc::new(SharedNotifier::new(notifier));
 
+    let mut servers = voice::servers::for_session(
+        &config,
+        one_shot.is_some(),
+        Arc::clone(&notifier) as Arc<dyn Notifier>,
+    );
+
     if !config.llm.intelligence.enabled() {
         ui.show_status(
             "warning · roles share one model: [llm.intelligence] does not name low, medium and \
@@ -327,7 +333,11 @@ async fn main() -> JumabekResult<()> {
         if mode == Mode::Cli {
             ui.offer_hints(interfaces::hints::gather(&agent).await);
         }
-        let Some(input) = ui.read_request().await? else {
+        let request = tokio::select! {
+            request = ui.read_request() => request?,
+            _ = leaving_voice(mode == Mode::Voice && servers.supervising()) => None,
+        };
+        let Some(input) = request else {
             break;
         };
         match parse_command(&input) {
@@ -837,9 +847,16 @@ async fn main() -> JumabekResult<()> {
         }
     }
 
+    servers.stop();
     agent.memory().close().await?;
     watchdog.log_event("shutdown");
     Ok(())
+}
+
+async fn leaving_voice(listening_for_it: bool) {
+    if !listening_for_it || voice::servers::claimed_ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn manage(command: &Manage) -> JumabekResult<()> {
@@ -1190,31 +1207,52 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
             voice::mic::level_check(*seconds)?;
         }
 
-        Manage::Voice { action } => {
-            let (config, _) = Config::load()?;
-            match action {
-                cli_args::VoiceAction::Enroll { name, file } => {
-                    let settings = voice::console::settings_of(&config)?;
-                    let book = voice::console::book_of(&config)?;
-                    let said = voice::console::enroll(&settings, &book, name, file, &|line| {
-                        println!("  {}", line)
-                    })
-                    .await?;
-                    watchdog.log_event(&format!("enrolled the voice of {}", name));
-                    println!("  {}", said);
-                }
-                cli_args::VoiceAction::Speakers => {
-                    let book = voice::console::book_of(&config)?;
-                    for line in voice::console::speakers_lines(&book)? {
-                        println!("  {}", line);
-                    }
-                }
-                cli_args::VoiceAction::Forget { name } => {
-                    let book = voice::console::book_of(&config)?;
-                    println!("  {}", voice::console::forget_line(&book, name)?);
+        Manage::Voice { action } => match action {
+            cli_args::VoiceAction::Setup { part, yes, model } => {
+                use voice::components::Model;
+                use voice::configure::Part;
+
+                let options = voice::setup::Options {
+                    part: part.map(|part| match part {
+                        cli_args::VoicePart::Stt => Part::Stt,
+                        cli_args::VoicePart::Tts => Part::Tts,
+                        cli_args::VoicePart::Speaker => Part::Speaker,
+                    }),
+                    yes: *yes,
+                    model: model.map(|model| match model {
+                        cli_args::VoiceModel::Small => Model::Small,
+                        cli_args::VoiceModel::Medium => Model::Medium,
+                        cli_args::VoiceModel::Turbo => Model::Turbo,
+                    }),
+                };
+                voice::setup::console(options)
+                    .await
+                    .map_err(JumabekError::ConfigError)?;
+            }
+            cli_args::VoiceAction::Enroll { name, file } => {
+                let (config, _) = Config::load()?;
+                let settings = voice::console::settings_of(&config)?;
+                let book = voice::console::book_of(&config)?;
+                let said = voice::console::enroll(&settings, &book, name, file, &|line| {
+                    println!("  {}", line)
+                })
+                .await?;
+                watchdog.log_event(&format!("enrolled the voice of {}", name));
+                println!("  {}", said);
+            }
+            cli_args::VoiceAction::Speakers => {
+                let (config, _) = Config::load()?;
+                let book = voice::console::book_of(&config)?;
+                for line in voice::console::speakers_lines(&book)? {
+                    println!("  {}", line);
                 }
             }
-        }
+            cli_args::VoiceAction::Forget { name } => {
+                let (config, _) = Config::load()?;
+                let book = voice::console::book_of(&config)?;
+                println!("  {}", voice::console::forget_line(&book, name)?);
+            }
+        },
 
         Manage::Doctor => {
             let checks = doctor::run().await?;
@@ -1565,7 +1603,7 @@ async fn interrupted(cockpit: Option<&tui::Shared>) {
     match cockpit {
         Some(shared) => shared.interrupt.notified().await,
         None => {
-            let _ = tokio::signal::ctrl_c().await;
+            let _ = voice::servers::claimed_ctrl_c().await;
         }
     }
 }

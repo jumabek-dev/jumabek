@@ -55,6 +55,18 @@ impl ProcessGroup {
         }
     }
 
+    pub fn holds(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.is_some()
+        }
+
+        #[cfg(not(windows))]
+        {
+            self.leader.is_some()
+        }
+    }
+
     pub fn kill_all(&mut self) {
         #[cfg(windows)]
         {

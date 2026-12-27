@@ -134,6 +134,29 @@ pub enum VoiceAction {
     Speakers,
     #[command(about = "Delete the stored fingerprint of a person")]
     Forget { name: String },
+    #[command(about = "Set up local voice: recognition, speech output, speaker (asks first)")]
+    Setup {
+        #[arg(help = "Only this part (all three without it)")]
+        part: Option<VoicePart>,
+        #[arg(long, help = "Take the recommended choice and download without asking")]
+        yes: bool,
+        #[arg(long, value_name = "MODEL", help = "Recognition model (default small)")]
+        model: Option<VoiceModel>,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub enum VoicePart {
+    Stt,
+    Tts,
+    Speaker,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub enum VoiceModel {
+    Small,
+    Medium,
+    Turbo,
 }
 
 #[derive(Subcommand, Debug)]

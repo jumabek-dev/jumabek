@@ -26,6 +26,8 @@ pub struct Config {
     pub roles: std::collections::BTreeMap<String, RoleSection>,
     #[serde(default)]
     pub grants: GrantsSection,
+    #[serde(default)]
+    pub voice_servers: VoiceServersSection,
 
     #[serde(skip)]
     pub system_prompt: String,
@@ -37,6 +39,53 @@ pub struct Config {
     pub level_api_keys: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     pub files: Option<ConfigFiles>,
+    #[serde(skip)]
+    pub voice_servers_notice: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct HomeOnly {
+    #[serde(default)]
+    voice_servers: VoiceServersSection,
+}
+
+fn home_voice_servers(
+    active: &Path,
+    own: VoiceServersSection,
+    home: Option<&Path>,
+) -> (VoiceServersSection, Option<String>) {
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if home.is_some_and(|home| same(active, home)) {
+        return (own, None);
+    }
+
+    let shown = home.map_or_else(
+        || "the JumaBek home directory".to_string(),
+        |path| path.display().to_string(),
+    );
+    let mut notice = (own != VoiceServersSection::default()).then(|| {
+        format!(
+            "[voice_servers] in {} is ignored: it is read only from {}",
+            active.display(),
+            shown
+        )
+    });
+
+    let text = home.and_then(|path| std::fs::read_to_string(path).ok());
+    let section = match text.as_deref().map(toml::from_str::<HomeOnly>) {
+        Some(Ok(read)) => read.voice_servers,
+        Some(Err(e)) => {
+            notice
+                .get_or_insert_with(|| format!("[voice_servers] cannot be read from {shown}: {e}"));
+            VoiceServersSection::default()
+        }
+        None => VoiceServersSection::default(),
+    };
+
+    (section, notice)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +101,25 @@ impl ConfigFiles {
             find_file("secrets.toml").unwrap_or_else(|_| config.with_file_name("secrets.toml"));
         Ok(ConfigFiles { config, secrets })
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceServersSection {
+    #[serde(default)]
+    pub stt: Option<VoiceServer>,
+    #[serde(default)]
+    pub tts: Option<VoiceServer>,
+    #[serde(default)]
+    pub speaker: Option<VoiceServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceServer {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -491,6 +559,14 @@ impl Config {
     }
 
     pub fn load_from(files: &ConfigFiles) -> JumabekResult<(Self, PathBuf)> {
+        let home = jumabek_dir().map(|home| home.join("config.toml"));
+        Self::load_with_home(files, home.as_deref())
+    }
+
+    pub fn load_with_home(
+        files: &ConfigFiles,
+        home: Option<&Path>,
+    ) -> JumabekResult<(Self, PathBuf)> {
         let path = files.config.clone();
 
         let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -515,6 +591,8 @@ impl Config {
         }
 
         config.files = Some(files.clone());
+        let own = std::mem::take(&mut config.voice_servers);
+        (config.voice_servers, config.voice_servers_notice) = home_voice_servers(&path, own, home);
         Ok((config, path))
     }
 
