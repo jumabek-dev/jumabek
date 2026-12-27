@@ -9,6 +9,13 @@ on:
         description: "Tag to build (for a dry run)"
         required: true
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,24 +23,35 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 100
+    outputs:
+      sha: ${{ steps.ci.outputs.sha }}
     permissions:
       actions: read
       contents: read
     steps:
       - name: require a green CI run for the tagged commit
+        id: ci
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          sha=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::'$TAG' is not a release tag (v<version>)"; exit 1 ;;
+          esac
+
+          # "refs/tags/" keeps a branch or pull request ref from being released.
+          sha=$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha)
           echo "tag $TAG is commit $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
           deadline=$((SECONDS + 90 * 60))
           grace=$((SECONDS + 10 * 60))
           while true; do
             runs=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$sha" \
+              --branch main --event push \
               --json status,conclusion,databaseId --limit 50)
 
             if [ "$(echo "$runs" | jq '[.[] | select(.conclusion == "success")] | length')" -gt 0 ]; then
@@ -64,27 +82,36 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            home: home-win
             target: x86_64-pc-windows-msvc
             archive: zip
           - os: ubuntu-latest
+            home: home-linux
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
           - os: macos-latest
+            home: home-mac
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-latest
+          # Cross-compiled on the arm64 home Mac; native on the GitHub fallback.
+          - os: macos-15-intel
+            home: home-mac
             target: x86_64-apple-darwin
             archive: tar.gz
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED == 'true' && matrix.home && format('["self-hosted","{0}"]', matrix.home) || format('"{0}"', matrix.os)) }}
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      # Home runners keep target/ and ~/.cargo on disk between runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: release-${{ matrix.target }}
           cache-on-failure: true
@@ -135,7 +162,7 @@ jobs:
 
           echo "ASSET=$asset" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: |
@@ -145,13 +172,16 @@ jobs:
 
   publish:
     needs: build
+    # Holds a write token, so it stays on a GitHub runner.
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
@@ -163,6 +193,7 @@ jobs:
         run: |
           ls -la artifacts
           gh release create "$TAG" \
+            --verify-tag \
             --title "JumaBek $TAG" \
             --generate-notes \
             artifacts/*

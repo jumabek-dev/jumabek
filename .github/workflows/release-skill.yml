@@ -12,6 +12,10 @@ on:
         description: "Skill tag to build, skill-<package>-v<version> (for a dry run)"
         required: true
 
+concurrency:
+  group: release-skill-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -24,10 +28,27 @@ jobs:
     outputs:
       package: ${{ steps.parse.outputs.package }}
       version: ${{ steps.parse.outputs.version }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: require the tagged commit to be on main
+        id: commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          status=$(gh api "repos/$REPO/compare/main...$sha" --jq .status)
+          case "$status" in
+            behind | identical) ;;
+            *) echo "::error::$sha is not on main (compare status: $status)"; exit 1 ;;
+          esac
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: parse and validate the tag
         id: parse
@@ -73,17 +94,21 @@ jobs:
 
   check:
     needs: validate
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED == 'true' && '["self-hosted","home-linux"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 60
     env:
       PACKAGE: ${{ needs.validate.outputs.package }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      # Home runners keep target/ and ~/.cargo on disk between runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: skill-check
           cache-on-failure: true
@@ -101,30 +126,39 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            home: home-win
             target: x86_64-pc-windows-msvc
             archive: zip
           - os: ubuntu-latest
+            home: home-linux
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
           - os: macos-latest
+            home: home-mac
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-latest
+          # Cross-compiled on the arm64 home Mac; native on the GitHub fallback.
+          - os: macos-15-intel
+            home: home-mac
             target: x86_64-apple-darwin
             archive: tar.gz
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED == 'true' && matrix.home && format('["self-hosted","{0}"]', matrix.home) || format('"{0}"', matrix.os)) }}
+    timeout-minutes: 90
     env:
       PACKAGE: ${{ needs.validate.outputs.package }}
       VERSION: ${{ needs.validate.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      # Home runners keep target/ and ~/.cargo on disk between runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: release-skill-${{ matrix.target }}
           cache-on-failure: true
@@ -171,7 +205,7 @@ jobs:
 
           echo "ASSET=$asset" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: |
@@ -181,6 +215,7 @@ jobs:
 
   publish:
     needs: [validate, build]
+    # Holds a write token, so it stays on a GitHub runner.
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -188,7 +223,7 @@ jobs:
       PACKAGE: ${{ needs.validate.outputs.package }}
       VERSION: ${{ needs.validate.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
