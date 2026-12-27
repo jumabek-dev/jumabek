@@ -6,9 +6,19 @@ on:
   pull_request_target:
     types: [opened, synchronize, closed]
 
+# pull_request_target is needed to comment on fork pull requests. This workflow
+# must never check out or run code from the pull request, and never use a
+# self-hosted runner.
+permissions: {}
+
+concurrency:
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   cla:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: write
@@ -19,7 +29,7 @@ jobs:
         if: >
           (github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')
           || github.event_name == 'pull_request_target'
-        uses: contributor-assistant/github-action@v2.6.1
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
