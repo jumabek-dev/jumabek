@@ -92,7 +92,7 @@ fn asked_url(talk: &mut dyn Talk, part: Part) -> Option<String> {
 }
 
 fn model_of(env: &Env, server: &VoiceServer) -> Option<Model> {
-    let file = argument(server, "-m")?;
+    let file = argument(server, "-m").or_else(|| argument(server, "--model"))?;
     env.catalog
         .models
         .iter()
@@ -102,6 +102,29 @@ fn model_of(env: &Env, server: &VoiceServer) -> Option<Model> {
 
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn with_model(old: &VoiceServer, desired: &VoiceServer) -> VoiceServer {
+    let mut server = old.clone();
+    server.dir = desired.dir.clone();
+    let file = argument(desired, "-m").unwrap_or_default().to_string();
+    match server
+        .args
+        .iter()
+        .position(|arg| arg == "-m" || arg == "--model")
+        .filter(|at| at + 1 < server.args.len())
+    {
+        Some(at) => server.args[at + 1] = file,
+        None => server.args.extend(["-m".to_string(), file]),
+    }
+    if argument(&server, "--request-path").is_none()
+        && let Some(secret) = argument(desired, "--request-path")
+    {
+        server
+            .args
+            .extend(["--request-path".to_string(), secret.to_string()]);
+    }
+    server
 }
 
 fn recognition_server(env: &Env, model: Model, port: u16, secret: &str) -> Option<VoiceServer> {
@@ -288,10 +311,12 @@ fn fetch(
         Existing::Ours(server) => Some(server),
         _ => None,
     };
-    let port = old
-        .as_ref()
-        .and_then(|server| argument(server, "--port")?.parse().ok())
-        .unwrap_or_else(|| configure::free_port(part.default_port(), &plan.ports));
+    let port = match &old {
+        Some(server) => argument(server, "--port")
+            .and_then(|port| port.parse().ok())
+            .unwrap_or_else(|| part.default_port()),
+        None => configure::free_port(part.default_port(), &plan.ports),
+    };
     let current = old.as_ref().and_then(|server| model_of(env, server));
     let mut model = options.model.or(current);
     if part == Part::Stt && asking && options.model.is_none() {
@@ -311,6 +336,10 @@ fn fetch(
     let Some(desired) = desired else {
         return;
     };
+    let desired = match &old {
+        Some(old) if part == Part::Stt && current != Some(model) => with_model(old, &desired),
+        _ => desired,
+    };
 
     let key = part.key();
     let switching = part == Part::Stt && options.model.is_some() && options.model != current;
@@ -328,6 +357,13 @@ fn fetch(
     let (server, model, url) = match kept {
         Some(kept) => {
             talk.say(format!("kept [voice_servers.{key}] as it is"));
+            if part == Part::Stt && argument(kept, "--request-path").is_none() {
+                talk.say(format!(
+                    "warning: this recognition server is unprotected, any web page can reach it. \
+                     To renew it, run `jumabek voice setup {key}` in a terminal and answer y when \
+                     asked to replace [voice_servers.{key}]"
+                ));
+            }
             let url = config.agent(&format!("{key}_url"));
             (kept.clone(), current, url)
         }
@@ -856,6 +892,25 @@ language = "ru" # trailing
             self.asked.load(Ordering::SeqCst)
         }
 
+        fn lay_down_programs(&self) {
+            let home = self.home.path();
+            let catalog = &self.env.catalog;
+            let programs = [
+                (catalog.whisper.as_ref(), ["Release", "whisper-server.exe"]),
+                (catalog.speech.as_ref(), ["python", "python.exe"]),
+            ];
+            for (unit, [folder, name]) in programs {
+                let Some(unit) = unit.filter(|unit| bundle::present(unit, home)) else {
+                    continue;
+                };
+                let dir = unit.dir(home).join(folder);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(name), "program").unwrap();
+                let files = bundle::files_under(&unit.dir(home));
+                installed::add(home, &unit.name, &unit.version, &files).unwrap();
+            }
+        }
+
         async fn setup(
             &self,
             options: Options,
@@ -867,6 +922,7 @@ language = "ru" # trailing
                 said: String::new(),
             };
             let done = super::run(&options, &self.env, &mut talk, &Verdict(verdict)).await;
+            self.lay_down_programs();
             (done, talk.said)
         }
     }
@@ -1160,6 +1216,78 @@ language = "ru" # trailing
                 argument(&server, "--port").unwrap()
             )
         );
+    }
+
+    async fn installed_scene() -> Scene {
+        let scene = scene(CONFIG).await;
+        scene.setup(yes(), &[], Ok(())).await.0.unwrap();
+        scene
+    }
+
+    fn rewrite_config(scene: &Scene, change: impl Fn(String) -> String) -> String {
+        let changed = change(scene.config());
+        std::fs::write(scene.home.path().join("config.toml"), &changed).unwrap();
+        changed
+    }
+
+    fn switch_to_turbo() -> Options {
+        Options {
+            part: Some(Part::Stt),
+            model: Some(Model::Turbo),
+            ..yes()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_program_under_the_voice_folder_is_not_replaced() {
+        let scene = scene(CONFIG).await;
+        let mine = scene.home.path().join("voice").join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("my-server.exe"), "mine").unwrap();
+        let command = mine.join("my-server.exe");
+        let theirs = rewrite_config(&scene, |text| {
+            format!(
+                "{text}\n[voice_servers.stt]\ncommand = '{}'\nargs = [\"--port\", \"9123\"]\n",
+                command.display()
+            )
+        });
+
+        let options = Options {
+            model: Some(Model::Small),
+            ..switch_to_turbo()
+        };
+        let (_, said) = scene.setup(options, &[], Ok(())).await;
+
+        assert!(said.contains("kept"), "{said}");
+        assert_eq!(scene.config(), theirs);
+    }
+
+    #[tokio::test]
+    async fn switching_the_model_keeps_the_arguments_the_user_added() {
+        let scene = installed_scene().await;
+        rewrite_config(&scene, |text| {
+            text.replace("\"-l\", \"auto\"", "\"-l\", \"auto\", \"--my-flag\"")
+        });
+
+        scene.setup(switch_to_turbo(), &[], Ok(())).await.0.unwrap();
+
+        let written = scene.config();
+        assert!(
+            written.contains("--my-flag") && written.contains("ggml-turbo.bin"),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_section_without_a_secret_path_is_said_to_be_unprotected() {
+        let scene = installed_scene().await;
+        rewrite_config(&scene, |text| {
+            text.replace("\"--request-path\"", "\"--other\"")
+        });
+
+        let (_, said) = scene.setup(yes(), &[], Ok(())).await;
+
+        assert!(said.contains("unprotected"), "{said}");
     }
 
     #[tokio::test]

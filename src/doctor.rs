@@ -9,7 +9,8 @@ use crate::core::prompt_version;
 use crate::embedding::model::Status;
 use crate::error::JumabekResult;
 use crate::skill_layer::loader;
-use crate::voice::configure::Part;
+use crate::voice::configure::{Part, written_by_setup};
+use crate::voice::stt::shown_url;
 use crate::voice::{components, installed, servers};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -268,13 +269,13 @@ async fn check_voice_servers(config: &Config) -> Vec<Check> {
                     Level::Ok
                 },
                 &name,
-                format!("answers at {} · {}", endpoint.url, autostart),
+                format!("answers at {} · {}", shown_url(&endpoint.url), autostart),
             )
         } else {
             Check::new(
                 Level::Warn,
                 &name,
-                format!("no answer at {} · {}", endpoint.url, autostart),
+                format!("no answer at {} · {}", shown_url(&endpoint.url), autostart),
             )
             .with_hint(format!(
                 "an interactive session starts it when [voice_servers.{}] is set; doctor starts nothing",
@@ -643,9 +644,9 @@ fn check_voice_setup(config: &Config, home: &std::path::Path) -> Vec<Check> {
                        section: &Option<configs::VoiceServer>,
                        engine: &str| {
         let name = format!("voice: {}", part.title());
-        let managed = section.as_ref().is_some_and(|server| {
-            configs::expand_tilde(&server.command).starts_with(home.join("voice"))
-        });
+        let managed = section
+            .as_ref()
+            .is_some_and(|server| written_by_setup(part, server, home));
         if local(provider)
             && managed
             && let Some(version) = version_of(engine)
@@ -658,7 +659,11 @@ fn check_voice_setup(config: &Config, home: &std::path::Path) -> Vec<Check> {
         }
         if local(provider) && !managed {
             let at = set(url).unwrap_or_else(|| part.url(part.default_port()));
-            return Check::new(Level::Ok, &name, format!("your own server at {at}"));
+            return Check::new(
+                Level::Ok,
+                &name,
+                format!("your own server at {}", shown_url(&at)),
+            );
         }
         Check::new(Level::Ok, &name, "not set up for this machine").with_hint(format!(
             "`jumabek voice setup {}` sets up local voice",
@@ -669,7 +674,11 @@ fn check_voice_setup(config: &Config, home: &std::path::Path) -> Vec<Check> {
     let speaker = {
         let name = format!("voice: {}", Part::Speaker.title());
         if let Some(url) = set(&agent.speaker_url).filter(|_| local(&agent.speaker_provider)) {
-            Check::new(Level::Ok, &name, format!("your own server at {url}"))
+            Check::new(
+                Level::Ok,
+                &name,
+                format!("your own server at {}", shown_url(&url)),
+            )
         } else if local(&agent.speaker_provider)
             && let Some(version) = version_of(components::SPEAKER.name)
         {
@@ -867,6 +876,23 @@ mod tests {
 
         assert!(
             check.level == Level::Warn && check.detail.contains("rejected: command 'bin/whisper'"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_names_a_voice_server_without_its_secret_path() {
+        let config: Config = toml::from_str(
+            "[memory]\n[llm]\nmodel = 'm'\nbase_uri = 'http://127.0.0.1:1'\n[agent]\n\
+             stt_provider = 'local'\nstt_url = 'http://127.0.0.1:1/s3cr3t/v1'",
+        )
+        .unwrap();
+
+        let check = check_voice_servers(&config).await.remove(0);
+
+        assert!(
+            check.detail.contains("127.0.0.1:1/…") && !check.detail.contains("s3cr3t"),
             "{}",
             check.detail
         );

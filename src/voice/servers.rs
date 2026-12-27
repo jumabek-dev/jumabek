@@ -282,7 +282,8 @@ fn plan(config: &Config) -> (Vec<Planned>, Vec<String>) {
             },
             _ => notices.push(format!(
                 "{} server not started: '{}' is not an address on this machine",
-                endpoint.kind, endpoint.url
+                endpoint.kind,
+                stt::shown_url(&endpoint.url)
             )),
         }
     }

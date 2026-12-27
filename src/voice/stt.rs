@@ -77,7 +77,8 @@ impl Provider {
         }
     }
 
-    fn unreachable(&self, cause: &reqwest::Error) -> JumabekError {
+    fn unreachable(&self, cause: reqwest::Error) -> JumabekError {
+        let cause = cause.without_url();
         match self {
             Provider::Groq { .. } => {
                 JumabekError::InternalError(format!("speech recognition request failed: {}", cause))
@@ -86,7 +87,9 @@ impl Provider {
                 "local speech recognition at {} did not answer ({}). Start whisper-server: {} \
                  — or change [agent] stt_url, or set stt_provider = \"groq\". Nothing was sent \
                  to any other provider",
-                url, cause, LOCAL_LAUNCH
+                shown_url(url),
+                cause,
+                LOCAL_LAUNCH
             )),
         }
     }
@@ -100,10 +103,25 @@ impl Provider {
             ),
             Provider::Local { url } => JumabekError::ConfigError(format!(
                 "local speech recognition at {} refused the request",
-                url
+                shown_url(url)
             )),
         }
     }
+}
+
+pub fn shown_url(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "an unreadable address".to_string();
+    };
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!(
+        "{}://{}{port}/…",
+        parsed.scheme(),
+        parsed.host_str().unwrap_or_default()
+    )
 }
 
 pub struct Stt {
@@ -165,7 +183,7 @@ impl Stt {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| self.provider.unreachable(&e))?;
+            .map_err(|e| self.provider.unreachable(e))?;
 
         let status = response.status();
         if let Provider::Local { url } = &self.provider
@@ -175,11 +193,15 @@ impl Stt {
                 "local speech recognition at {} answered with a redirect ({}); redirects are \
                  not followed so audio cannot be sent elsewhere. Set [agent] stt_url to the \
                  final address",
-                url, status
+                shown_url(url),
+                status
             )));
         }
         let body = response.text().await.map_err(|e| {
-            JumabekError::InternalError(format!("cannot read recognition response: {}", e))
+            JumabekError::InternalError(format!(
+                "cannot read recognition response: {}",
+                e.without_url()
+            ))
         })?;
 
         parse_transcription(&self.provider, status.as_u16(), &body)
@@ -545,8 +567,23 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_local_server_names_its_address_and_does_not_fall_back() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/v1/audio/transcriptions");
+        drop(listener);
+        let stt = Stt::new(local(&url), None).unwrap();
+
+        let err = stt.transcribe(&[0i16; 1600]).await.unwrap_err().to_string();
+
+        assert!(err.contains(&format!("http://{address}/…")), "{err}");
+        assert!(err.contains("whisper-server"), "{err}");
+        assert!(!err.contains("api.groq.com"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_local_server_is_named_without_its_secret_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
-            "http://{}/v1/audio/transcriptions",
+            "http://{}/s3cr3t/v1/audio/transcriptions",
             listener.local_addr().unwrap()
         );
         drop(listener);
@@ -554,9 +591,7 @@ mod tests {
 
         let err = stt.transcribe(&[0i16; 1600]).await.unwrap_err().to_string();
 
-        assert!(err.contains(&url), "{err}");
-        assert!(err.contains("whisper-server"), "{err}");
-        assert!(!err.contains("api.groq.com"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
     }
 
     #[tokio::test]
@@ -572,7 +607,10 @@ mod tests {
         let err = stt.transcribe(&[0i16; 1600]).await.unwrap_err().to_string();
         seen.await.unwrap();
 
-        assert!(err.contains("redirect") && err.contains(&url), "{err}");
+        assert!(
+            err.contains("redirect") && err.contains(&super::shown_url(&url)),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -626,7 +664,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("groq_api_key"), "{err}");
-        assert!(err.contains(LOCAL_ENDPOINT), "{err}");
+        assert!(err.contains("http://127.0.0.1:8080/…"), "{err}");
     }
 
     #[test]
@@ -644,8 +682,10 @@ mod tests {
             if &bytes[at..at + 4] == b"data" {
                 let end = (at + 8 + size).min(bytes.len());
                 return bytes[at + 8..end]
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b))
                     .collect();
             }
             at += 8 + size;

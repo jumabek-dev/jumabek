@@ -232,14 +232,13 @@ pub fn script_dir(home: &Path) -> PathBuf {
 pub fn write_server_script(home: &Path) -> Result<PathBuf, String> {
     let dir = script_dir(home);
     let script = dir.join("server.py");
-    if std::fs::read_to_string(&script).is_ok_and(|found| found == SERVER_SCRIPT) {
-        return Ok(script);
+    if !std::fs::read_to_string(&script).is_ok_and(|found| found == SERVER_SCRIPT) {
+        let staging = dir.join("server.py.partial");
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&staging, SERVER_SCRIPT))
+            .and_then(|()| std::fs::rename(&staging, &script))
+            .map_err(|e| format!("cannot write the speech server: {e}"))?;
     }
-    let staging = dir.join("server.py.partial");
-    std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(&staging, SERVER_SCRIPT))
-        .and_then(|()| std::fs::rename(&staging, &script))
-        .map_err(|e| format!("cannot write the speech server: {e}"))?;
     let version = dir
         .file_name()
         .unwrap_or_default()

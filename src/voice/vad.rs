@@ -352,7 +352,7 @@ mod tests {
         let mut too_short = 0;
         let mut padded = clip.to_vec();
         padded.extend(vec![0; SAMPLE_RATE as usize * 2]);
-        for frame in padded.chunks_exact(FRAME_SAMPLES) {
+        for frame in padded.as_chunks::<FRAME_SAMPLES>().0 {
             match vad.push_frame(frame) {
                 VadEvent::Utterance(_) => utterances += 1,
                 VadEvent::TooShort => too_short += 1,
@@ -370,8 +370,10 @@ mod tests {
             if &bytes[at..at + 4] == b"data" {
                 let end = (at + 8 + size).min(bytes.len());
                 return bytes[at + 8..end]
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b))
                     .collect();
             }
             at += 8 + size;

@@ -39,8 +39,10 @@ pub fn parse(data: &[u8]) -> Result<Audio, &'static str> {
                 .chunks_exact(2 * channels)
                 .map(|frame| {
                     let sum: f32 = frame
-                        .chunks_exact(2)
-                        .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.0)
                         .sum();
                     sum / channels as f32
                 })

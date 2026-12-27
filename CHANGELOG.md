@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 3.3.0
+
+Local voice setup on Linux and macOS has not yet been tried on real machines. The installers and
+`jumabek update` do not handle voice components yet: set them up with `jumabek voice setup`.
 
 ### Added
 

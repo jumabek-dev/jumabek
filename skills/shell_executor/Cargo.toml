@@ -10,6 +10,8 @@ repository.workspace = true
 jumabek_sdk = { path = "../../jumabek_sdk" }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+
+[target.'cfg(windows)'.dependencies]
 encoding_rs = "0.8.35"
 
 [target.'cfg(unix)'.dependencies]
