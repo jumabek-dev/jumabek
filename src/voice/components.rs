@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::embedding::model::{self, FileSpec, ModelSpec, Status};
+use crate::voice::installed;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Component {
@@ -177,8 +178,43 @@ impl Unit {
     }
 
     pub fn dir(&self, home: &Path) -> PathBuf {
-        let short: String = self.version.chars().take(12).collect();
-        home.join("voice").join(&self.name).join(short)
+        home.join("voice")
+            .join(&self.name)
+            .join(installed::folder_for(home, &self.name, &self.version))
+    }
+
+    fn revised_version(&self, home: &Path) -> String {
+        if self.kind != Kind::Python {
+            return self.version.clone();
+        }
+        let pins: String = self.parts.iter().map(|part| part.sha256).collect();
+        let digest: String = model::hex(&Sha256::digest(pins.as_bytes()))
+            .chars()
+            .take(8)
+            .collect();
+        let revised = format!("{}+{digest}", self.version);
+        let record = installed::load(home);
+        if record.entry(&self.name, &revised).is_some() {
+            return revised;
+        }
+        let lacks_a_wheel = record
+            .entry(&self.name, &self.version)
+            .is_some_and(|entry| {
+                self.parts.iter().skip(1).any(|part| {
+                    let mut fields = part.file_name().split('-');
+                    let marker = format!(
+                        "/{}-{}.dist-info/",
+                        fields.next().unwrap_or_default(),
+                        fields.next().unwrap_or_default()
+                    );
+                    !entry.files.iter().any(|file| file.contains(&marker))
+                })
+            });
+        if lacks_a_wheel {
+            revised
+        } else {
+            self.version.clone()
+        }
     }
 }
 
@@ -193,6 +229,13 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub fn revised_for(mut self, home: &Path) -> Catalog {
+        if let Some(speech) = &mut self.speech {
+            speech.version = speech.revised_version(home);
+        }
+        self
+    }
+
     pub fn model(&self, wanted: Model) -> Option<&Unit> {
         self.models
             .iter()

@@ -4,6 +4,7 @@ set -euo pipefail
 REPO="${JUMABEK_REPO:-jumabek-dev/jumabek}"
 VERSION="latest"
 ASSUME_YES=0
+VOICE="${JUMABEK_VOICE:-}"
 
 JB_HOME="$HOME/.jumabek"
 BIN_DIR="$JB_HOME/bin"
@@ -33,10 +34,13 @@ while [ $# -gt 0 ]; do
         --version) VERSION="$2"; shift 2 ;;
         --repo)    REPO="$2"; shift 2 ;;
         --yes|-y)  ASSUME_YES=1; shift ;;
+        --voice)    VOICE="yes"; shift ;;
+        --no-voice) VOICE="no"; shift ;;
         -h|--help)
             printf 'Installs JumaBek on Linux and macOS.\n\n'
             printf '  curl -fsSL https://raw.githubusercontent.com/jumabek-dev/jumabek/main/install.sh | bash\n'
             printf '  ./install.sh --version v1.0.0 --yes\n'
+            printf '  --voice | --no-voice answers "Set up local voice now?" (or JUMABEK_VOICE=yes|no)\n'
             exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -180,6 +184,51 @@ fi
 printf '\n'
 step "checking the setup"
 "$BIN_DIR/jumabek" doctor || true
+
+voice_step() {
+    local jumabek="$BIN_DIR/jumabek" answer="" asking=0
+    case "$VOICE" in
+        [yY]|[yY][eE][sS]|1) VOICE="yes" ;;
+        [nN]|[nN][oO]|0)     VOICE="no" ;;
+        *)                   VOICE="" ;;
+    esac
+    if [ "$ASSUME_YES" != "1" ] && [ -t 1 ] && { true < /dev/tty; } 2>/dev/null; then
+        asking=1
+    fi
+
+    if grep -q '"component"' "$JB_HOME/voice/installed.json" 2>/dev/null; then
+        if [ "$VOICE" = "no" ]; then
+            say "Voice parts were not updated. To do it:  jumabek voice update"
+        elif ! "$jumabek" voice update --help > /dev/null 2>&1; then
+            say "This version cannot update the voice parts."
+        elif [ "$asking" = "1" ]; then
+            "$jumabek" voice update < /dev/tty || warn "voice was not updated, run:  jumabek voice update"
+        elif [ "$ASSUME_YES" = "1" ] || [ "$VOICE" = "yes" ]; then
+            "$jumabek" voice update --yes < /dev/null || warn "voice was not updated, run:  jumabek voice update"
+        else
+            say "To update the voice parts:  jumabek voice update"
+        fi
+        return 0
+    fi
+
+    if [ -z "$VOICE" ] && [ "$asking" = "1" ]; then
+        say "Sizes and licences are shown before anything is downloaded."
+        printf '  Set up local voice now? [y/N] '
+        read -r answer < /dev/tty || answer=""
+        case "$answer" in [yY]|[yY][eE][sS]|д|да|Д|Да) VOICE="yes" ;; esac
+    fi
+
+    if [ "$VOICE" != "yes" ]; then
+        say "Local voice can be set up any time:  jumabek voice setup"
+    elif [ "$asking" = "1" ]; then
+        "$jumabek" voice setup < /dev/tty || warn "voice was not set up, run:  jumabek voice setup"
+    else
+        "$jumabek" voice setup --yes < /dev/null || warn "voice was not set up, run:  jumabek voice setup"
+    fi
+}
+
+printf '\n'
+voice_step
 
 printf '\n  \033[36mRun:  jumabek\033[0m\n'
 printf '    \033[90mAn API key can be entered any time (hidden):  jumabek secret set llm\033[0m\n'

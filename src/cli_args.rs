@@ -134,6 +134,17 @@ pub enum VoiceAction {
     Speakers,
     #[command(about = "Delete the stored fingerprint of a person")]
     Forget { name: String },
+    #[command(about = "Update the voice parts JumaBek installed to the versions it pins")]
+    Update {
+        #[arg(long, conflicts_with = "yes", help = "Only say what is outdated")]
+        check: bool,
+        #[arg(
+            short,
+            long,
+            help = "Do not ask (a new speaker model is still never taken)"
+        )]
+        yes: bool,
+    },
     #[command(about = "Set up local voice: recognition, speech output, speaker (asks first)")]
     Setup {
         #[arg(help = "Only this part (all three without it)")]

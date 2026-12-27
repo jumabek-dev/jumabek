@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Record {
@@ -40,6 +41,97 @@ impl Record {
             .rev()
             .find(|entry| entry.component.starts_with(prefix))
     }
+}
+
+pub fn short(version: &str) -> String {
+    version.chars().take(12).collect()
+}
+
+fn plain(path: &Path) -> bool {
+    path.components()
+        .all(|part| matches!(part, Component::Normal(_)))
+}
+
+pub fn belongs(folder: &str, version: &str) -> bool {
+    let short = short(version);
+    folder == short || folder.starts_with(&format!("{short}-"))
+}
+
+fn single_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    !name.contains(['/', '\\'])
+        && matches!(parts.next(), Some(Component::Normal(part)) if part == OsStr::new(name))
+        && parts.next().is_none()
+}
+
+impl Entry {
+    pub fn folder(&self) -> Option<&str> {
+        if self.version.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        for file in &self.files {
+            let mut parts = file.split('/');
+            if !plain(Path::new(file))
+                || parts.next() != Some("voice")
+                || parts.next() != Some(self.component.as_str())
+            {
+                return None;
+            }
+            let folder = parts.next().filter(|folder| single_name(folder))?;
+            parts.next()?;
+            if found.is_some_and(|found| found != folder) {
+                return None;
+            }
+            found = Some(folder);
+        }
+        found
+    }
+}
+
+pub fn folder_for(home: &Path, component: &str, version: &str) -> String {
+    let record = load(home);
+    if let Some(folder) = record
+        .entry(component, version)
+        .and_then(Entry::folder)
+        .filter(|folder| belongs(folder, version))
+    {
+        return folder.to_string();
+    }
+    let short = short(version);
+    let taken = record.components.iter().any(|entry| {
+        entry.component == component
+            && entry.version != version
+            && entry.folder() == Some(short.as_str())
+    });
+    if !taken {
+        return short;
+    }
+    let digest: String = crate::embedding::model::hex(&Sha256::digest(version.as_bytes()))
+        .chars()
+        .take(8)
+        .collect();
+    format!("{short}-{digest}")
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+pub fn holding(home: &Path, path: &Path) -> Option<Entry> {
+    load(home).components.into_iter().rev().find(|entry| {
+        let folder = entry
+            .folder()
+            .map(|folder| home.join("voice").join(&entry.component).join(folder));
+        folder.is_some_and(|folder| same_path(&folder, path))
+            || entry
+                .files
+                .iter()
+                .any(|file| resolve(home, file).is_some_and(|found| same_path(&found, path)))
+    })
 }
 
 pub fn resolve(home: &Path, file: &str) -> Option<PathBuf> {
@@ -95,9 +187,35 @@ pub fn add(home: &Path, component: &str, version: &str, files: &[PathBuf]) -> Re
             .map(|file| file.to_string_lossy().replace('\\', "/"))
             .collect(),
     });
+    store(home, &record)
+}
+
+pub fn promote(home: &Path, component: &str, version: &str) -> Result<(), String> {
+    let mut record = load(home);
+    let Some(at) = record
+        .components
+        .iter()
+        .position(|entry| entry.component == component && entry.version == version)
+    else {
+        return Ok(());
+    };
+    let entry = record.components.remove(at);
+    record.components.push(entry);
+    store(home, &record)
+}
+
+pub fn forget(home: &Path, component: &str, version: &str) -> Result<(), String> {
+    let mut record = load(home);
+    record
+        .components
+        .retain(|entry| entry.component != component || entry.version != version);
+    store(home, &record)
+}
+
+fn store(home: &Path, record: &Record) -> Result<(), String> {
     let target = path(home);
     let staging = target.with_extension("json.partial");
-    let text = serde_json::to_string_pretty(&record)
+    let text = serde_json::to_string_pretty(record)
         .map_err(|e| format!("cannot write the install record: {e}"))?;
     std::fs::create_dir_all(home.join("voice"))
         .and_then(|()| std::fs::write(&staging, text))

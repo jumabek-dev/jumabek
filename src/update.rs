@@ -545,6 +545,52 @@ pub async fn install_now(found: &Available) -> Result<Vec<String>, String> {
     Ok(said)
 }
 
+const VOICE_LATER: &str = "`jumabek voice update`";
+
+fn has_voice_parts(home: Option<&Path>) -> bool {
+    home.is_some_and(|home| !crate::voice::installed::load(home).components.is_empty())
+}
+
+fn session_voice_hint(recorded: bool) -> Option<String> {
+    recorded.then(|| {
+        format!(
+            "the voice servers of this session hold their files, so the voice parts were left \
+             alone: close JumaBek and run {VOICE_LATER}"
+        )
+    })
+}
+
+pub async fn install_in_session(found: &Available) -> Result<Vec<String>, String> {
+    let mut said = install_now(found).await?;
+    let home = crate::configs::jumabek_dir();
+    said.extend(session_voice_hint(has_voice_parts(home.as_deref())));
+    Ok(said)
+}
+
+fn update_voice(
+    exe: &Path,
+    yes: bool,
+    recorded: bool,
+    run: &dyn Fn(&mut std::process::Command) -> io::Result<bool>,
+) -> Option<String> {
+    if !recorded {
+        return None;
+    }
+    let mut command = std::process::Command::new(exe);
+    command.args(["voice", "update"]);
+    if yes {
+        command.arg("--yes").stdin(std::process::Stdio::null());
+    }
+    let why = match run(&mut command) {
+        Ok(true) => return None,
+        Ok(false) => "it did not finish".to_string(),
+        Err(e) => e.to_string(),
+    };
+    Some(format!(
+        "JumaBek is updated, but the voice parts are not ({why}): run {VOICE_LATER} later"
+    ))
+}
+
 pub(crate) fn asked_yes(answer: &str) -> bool {
     matches!(
         answer.trim().to_lowercase().as_str(),
@@ -562,9 +608,11 @@ pub async fn console(check_only: bool, yes: bool, back: bool) -> Result<(), Stri
         }
         return Ok(());
     }
+    let home = crate::configs::jumabek_dir();
     if back {
-        rollback(&exe)?;
-        println!("  went back to the version before. Restart JumaBek to use it.");
+        for line in roll_back_with_voice(&exe, home.as_deref())? {
+            println!("  {line}");
+        }
         return Ok(());
     }
 
@@ -574,6 +622,11 @@ pub async fn console(check_only: bool, yes: bool, back: bool) -> Result<(), Stri
         println!("  {line}");
     }
     println!();
+    if check_only {
+        for line in crate::voice::update::outdated_lines() {
+            println!("  {line}");
+        }
+    }
     let Some(found) = found else {
         return Ok(());
     };
@@ -604,6 +657,12 @@ pub async fn console(check_only: bool, yes: bool, back: bool) -> Result<(), Stri
         println!("  {line}");
     }
     println!();
+    let recorded = has_voice_parts(home.as_deref());
+    if let Some(line) = update_voice(&exe, yes, recorded, &|command| {
+        command.status().map(|status| status.success())
+    }) {
+        println!("  {line}");
+    }
     let _ = std::process::Command::new(&exe)
         .args(["model", "offer"])
         .stdin(if asks_about_model(yes) {
@@ -613,6 +672,15 @@ pub async fn console(check_only: bool, yes: bool, back: bool) -> Result<(), Stri
         })
         .status();
     Ok(())
+}
+
+fn roll_back_with_voice(exe: &Path, home: Option<&Path>) -> Result<Vec<String>, String> {
+    rollback(exe)?;
+    let mut lines = vec!["went back to the version before. Restart JumaBek to use it.".to_string()];
+    if let Some(home) = home {
+        lines.extend(crate::voice::update::roll_back(home));
+    }
+    Ok(lines)
 }
 
 fn asks_about_model(yes: bool) -> bool {
@@ -828,6 +896,79 @@ mod tests {
             "new build",
             "the newer one was thrown away"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn voice_step(yes: bool, outcome: bool) -> (Vec<String>, Option<String>) {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let said = update_voice(Path::new("new-jumabek"), yes, true, &|command| {
+            ran.borrow_mut()
+                .push(command.get_program().to_string_lossy().into_owned());
+            ran.borrow_mut().extend(
+                command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned()),
+            );
+            Ok(outcome)
+        });
+        (ran.into_inner(), said)
+    }
+
+    #[test]
+    fn the_voice_step_is_run_by_the_binary_that_was_just_installed() {
+        assert_eq!(
+            voice_step(false, true).0,
+            ["new-jumabek", "voice", "update"]
+        );
+    }
+
+    #[test]
+    fn yes_is_passed_on_to_the_voice_step() {
+        assert_eq!(voice_step(true, true).0.last().unwrap(), "--yes");
+    }
+
+    #[test]
+    fn a_failed_voice_step_only_says_what_to_run() {
+        let said = voice_step(true, false).1.unwrap();
+
+        assert!(said.contains("jumabek voice update"), "{said}");
+    }
+
+    #[test]
+    fn without_voice_parts_no_voice_step_is_run() {
+        let ran = std::cell::Cell::new(false);
+        update_voice(Path::new("new-jumabek"), true, false, &|_| {
+            ran.set(true);
+            Ok(true)
+        });
+
+        assert!(!ran.get());
+    }
+
+    #[test]
+    fn an_update_in_a_session_leaves_the_voice_parts_and_says_what_to_run() {
+        let said = session_voice_hint(true).unwrap();
+
+        assert!(said.contains("jumabek voice update"), "{said}");
+    }
+
+    #[test]
+    fn a_rollback_of_the_program_also_reports_on_the_voice_parts() {
+        let dir = std::env::temp_dir().join(format!("jumabek-back-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("voice")).unwrap();
+        let exe = dir.join("jumabek");
+        std::fs::write(&exe, "new").unwrap();
+        std::fs::write(dir.join("jumabek.previous"), "old").unwrap();
+        std::fs::write(
+            dir.join("voice").join("previous.json"),
+            format!(r#"{{"by":"{CURRENT}","switched":["speaker-campplus"]}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("config.toml"), "[memory]\ndb_path = \"a\"\ncontext_limit_tokens = 1\n[llm]\nbase_uri = \"b\"\nsystem_prompt_path = \"c\"\nmodel = \"d\"\n[agent]\n").unwrap();
+
+        let said = roll_back_with_voice(&exe, Some(&dir)).unwrap().join("\n");
+
+        assert!(said.contains("jumabek voice setup speaker"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

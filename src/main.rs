@@ -504,7 +504,7 @@ async fn main() -> JumabekResult<()> {
                             )
                             .await?
                         {
-                            match update::install_now(&found).await {
+                            match update::install_in_session(&found).await {
                                 Ok(lines) => {
                                     for line in lines {
                                         ui.show_status(&line).await?;
@@ -1228,6 +1228,14 @@ async fn manage(command: &Manage) -> JumabekResult<()> {
                 voice::setup::console(options)
                     .await
                     .map_err(JumabekError::ConfigError)?;
+            }
+            cli_args::VoiceAction::Update { check, yes } => {
+                voice::update::console(voice::update::Options {
+                    check: *check,
+                    yes: *yes,
+                })
+                .await
+                .map_err(JumabekError::ConfigError)?;
             }
             cli_args::VoiceAction::Enroll { name, file } => {
                 let (config, _) = Config::load()?;

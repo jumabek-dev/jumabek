@@ -765,7 +765,7 @@ impl Screen {
                     let to_screen = self.to_screen.clone();
                     tokio::spawn(async move {
                         let lines = match crate::update::lookup_lines().await {
-                            Ok((_, Some(found))) => crate::update::install_now(&found)
+                            Ok((_, Some(found))) => crate::update::install_in_session(&found)
                                 .await
                                 .unwrap_or_else(|why| vec![why]),
                             Ok((lines, None)) => lines,
