@@ -573,8 +573,10 @@ pub const COMMANDS: &[Command] = &[
         "update JumaBek to the latest release",
         "Looks up the latest release on GitHub, shows what changed and asks before installing it. \
          `/update check` only looks. A snapshot is taken first; restart JumaBek afterwards. \
-         From a terminal, `jumabek update` does the same, and `jumabek update --rollback` goes \
-         back to the version before.",
+         From a terminal, `jumabek update` does the same and then updates the voice parts \
+         JumaBek installed, and `jumabek update --rollback` goes back to the version before. \
+         Inside a session the voice parts are left alone: close JumaBek and run \
+         `jumabek voice update`.",
         "nothing, or check",
         Group::Skills,
         Scope::Both,
@@ -672,7 +674,8 @@ pub const COMMANDS: &[Command] = &[
         "Without an argument turns voice on or off. It needs a Groq key (/secret set voice) \
          or, with [agent] stt_provider = \"local\", a running whisper-server; /mic checks the \
          microphone first. `jumabek voice setup` installs local recognition and speech output \
-         (it asks before downloading). Replies are spoken by the system voice, or with [agent] \
+         (it asks before downloading) and `jumabek voice update` keeps what it installed up to \
+         date. Replies are spoken by the system voice, or with [agent] \
          tts_provider = \"local\" by a speech server at tts_url (needs ffplay). With [agent] \
          speaker_provider = \"local\" each phrase also gets a name label, computed inside \
          JumaBek (get the model once with `jumabek voice setup speaker`) or, if speaker_url \

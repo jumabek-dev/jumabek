@@ -1,7 +1,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 use crate::configs::{self, Config, VoiceServer};
 use crate::supervisor::Supervisor;
@@ -85,9 +85,17 @@ pub enum Change {
         remove_server: bool,
     },
     BuiltInSpeaker,
+    Repoint {
+        part: Part,
+        server: VoiceServer,
+    },
 }
 
 impl HomeConfig {
+    pub fn everything(&self) -> Option<toml::Value> {
+        toml::from_str(&self.text).ok()
+    }
+
     pub fn read(home: &Path) -> Result<HomeConfig, String> {
         let path = home.join("config.toml");
         let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -122,6 +130,7 @@ impl HomeConfig {
         let part = match change {
             Change::Local { part, .. } | Change::Own { part, .. } => *part,
             Change::BuiltInSpeaker => Part::Speaker,
+            Change::Repoint { .. } => return None,
         };
         let key = format!("{}_provider", part.key());
         let before = self.agent(&key).unwrap_or_else(|| {
@@ -192,12 +201,21 @@ impl HomeConfig {
     }
 
     pub fn save(&self, home: &Path, changes: &[Change]) -> Result<Option<String>, String> {
+        self.save_as(home, changes, "before-voice-setup")
+    }
+
+    pub fn save_as(
+        &self,
+        home: &Path,
+        changes: &[Change],
+        reason: &str,
+    ) -> Result<Option<String>, String> {
         let text = self.rewrite(changes)?;
         if text == self.text {
             return Ok(None);
         }
         let snapshot = Supervisor::at(home)
-            .and_then(|supervisor| supervisor.snapshot_config("before-voice-setup", &self.path))
+            .and_then(|supervisor| supervisor.snapshot_config(reason, &self.path))
             .map_err(|e| format!("could not take a snapshot first, so nothing was changed: {e}"))?;
         let staging = self.path.with_extension("toml.partial");
         std::fs::write(&staging, text)
@@ -243,7 +261,45 @@ fn table<'a>(parent: &'a mut Table, name: &str) -> Result<&'a mut Table, String>
         .ok_or_else(|| format!("'{name}' in the config is not a table; edit it by hand"))
 }
 
-fn set(table: &mut Table, key: &str, text: &str) {
+fn repoint(doc: &mut DocumentMut, part: Part, server: &VoiceServer) -> Result<(), String> {
+    let edit = || {
+        format!(
+            "[voice_servers.{}] cannot be edited; edit it by hand",
+            part.key()
+        )
+    };
+    let section = doc
+        .get_mut("voice_servers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|servers| servers.get_mut(part.key()))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(edit)?;
+    set(section, "command", &server.command);
+    if let Some(dir) = &server.dir {
+        set(section, "dir", dir);
+    }
+    if server.args.is_empty() {
+        return Ok(());
+    }
+    let args = section
+        .get_mut("args")
+        .and_then(Item::as_array_mut)
+        .filter(|args| args.len() == server.args.len())
+        .ok_or_else(edit)?;
+    for (at, wanted) in server.args.iter().enumerate() {
+        let Some(old) = args.get_mut(at) else {
+            continue;
+        };
+        if old.as_str() != Some(wanted.as_str()) {
+            let decor = old.decor().clone();
+            *old = toml_edit::Value::from(wanted.as_str());
+            *old.decor_mut() = decor;
+        }
+    }
+    Ok(())
+}
+
+fn set(table: &mut dyn TableLike, key: &str, text: &str) {
     let mut fresh = value(text);
     if let (Some(old), Some(new)) = (
         table.get(key).and_then(Item::as_value),
@@ -271,6 +327,9 @@ fn section(server: &VoiceServer) -> Table {
 }
 
 fn apply(doc: &mut DocumentMut, change: &Change) -> Result<(), String> {
+    if let Change::Repoint { part, server } = change {
+        return repoint(doc, *part, server);
+    }
     let agent = table(doc.as_table_mut(), "agent")?;
     match change {
         Change::BuiltInSpeaker => {
@@ -306,6 +365,7 @@ fn apply(doc: &mut DocumentMut, change: &Change) -> Result<(), String> {
                 servers.remove(part.key());
             }
         }
+        Change::Repoint { .. } => {}
     }
     Ok(())
 }

@@ -53,6 +53,8 @@ cargo install --git https://github.com/jumabek-dev/jumabek jumabek
 </td></tr>
 </table>
 
+At the end of an interactive install the installer asks whether to set up local voice (default no; sizes and licences are shown before anything is downloaded). For unattended installs answer it with `JUMABEK_VOICE=yes` or `JUMABEK_VOICE=no` (`install.sh` also takes `--voice` and `--no-voice`); `--yes` alone does not set voice up. Re-running an installer over an install that has voice parts runs `jumabek voice update` instead.
+
 Everything lives under `~/.jumabek`. Set a key, then start:
 
 ```bash
@@ -69,7 +71,10 @@ jumabek update              # shows what is new and what changed, asks, then ins
 jumabek update --check      # only says whether a newer version exists
 jumabek update --yes        # installs without asking (for scripts)
 jumabek update --rollback   # goes back to the version before
+jumabek voice update        # brings the voice parts JumaBek installed up to date (--check, --yes)
 ```
+
+After replacing the program, `jumabek update` lets the new binary run `voice update` (with `--yes` if you gave it). It handles only what `jumabek voice setup` installed and your config still uses: your own servers, addresses and models are never touched, a part you skipped is not added, and the recognition model keeps its size. It shows old and new version, size, source and licence and asks once, installs beside the old version, tries the servers and only then points `config.toml` at the new one (snapshot first). The version before is kept, older ones are removed. A new speaker model means everybody has to enrol again, so `--yes` never takes it and it is asked about separately. If the voice step fails, the program update stands and it says what to run. `update --check` also lists outdated voice parts, as far as the running version can know: a newer release may pin others. `update --rollback` puts the voice settings of the version before back when it was that update which switched them, and otherwise says what to run. `/update` inside a session leaves the voice parts alone, because the running voice servers hold their files.
 
 Inside a session the same is `/update` (and `/update check`). It looks up the latest GitHub release, prints the changelog entries between your version and that one, and asks `[y/N]`. It installs the way the installer does: the release archive for your system is downloaded and checked against its published checksum, a snapshot of your settings and skills is taken, and the program and the shipped `shell_executor` skill are replaced (the running program is renamed aside, not overwritten, so this works on Windows too; the old one is kept as `jumabek.exe.previous`). Restart JumaBek afterwards. If you run from a source checkout (`cargo run`, `target/`), `update` tells you to `git pull && cargo build --release` instead of touching the build.
 

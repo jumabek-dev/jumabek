@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.4.0
+
+Updating from 3.3.0 does not run the voice step: run `jumabek voice update` once after it.
+
+### Added
+
+- `jumabek voice update [--check] [--yes]` brings the voice parts `voice setup` installed to the
+  versions this binary pins. It never touches your own servers, addresses, sections or models, adds
+  no part you skipped and keeps the size of the recognition model. It shows old and new version,
+  size, source and licence, asks once, installs beside the old version, tries the servers and only
+  then edits the paths in `~/.jumabek/config.toml` (snapshot first). The version before is kept,
+  older ones are removed. A new speaker model is never taken by `--yes`: it has its own question,
+  because every voice must be enrolled again.
+- `jumabek update` has the new binary run `voice update` after the swap; a failed voice step does
+  not fail the update. `--check` also lists outdated voice parts as far as the running version
+  knows. `--rollback` puts the voice settings back. `/update` in a session leaves voice alone and
+  says what to run.
+- The installers ask "Set up local voice now?" (default no) at the end of an interactive install,
+  and run `voice update` when voice parts are already there. `JUMABEK_VOICE=yes|no` (and
+  `--voice`, `--no-voice` in `install.sh`) answers it for unattended installs.
+
 ## 3.3.0
 
 Local voice setup on Linux and macOS has not yet been tried on real machines. The installers and
@@ -11,7 +32,7 @@ Local voice setup on Linux and macOS has not yet been tried on real machines. Th
   from nothing: the whisper.cpp server and a model, Piper in a private Python with Russian, English
   and Kazakh voices, the speaker model, and on Windows ffmpeg if it is missing. It shows source,
   size and licence of every download, checks disk space, asks once, verifies pinned SHA-256, tries
-  the servers with a real sentence and only then writes `~/.jumabek/config.toml` (comments kept,
+  the servers with a real request and only then writes `~/.jumabek/config.toml` (comments kept,
   snapshot first). Your own server can be named instead; your settings are not replaced without a
   question. Every provider it will change (`stt_provider: groq -> local`, also with `--yes`) is
   printed before the download question. The configured whisper-server answers only under a random
@@ -86,7 +107,7 @@ Local voice setup on Linux and macOS has not yet been tried on real machines. Th
   `http://127.0.0.1:8080/v1/audio/transcriptions`) point voice at a whisper.cpp `whisper-server`
   (`whisper-server -m ggml-large-v3-turbo-q5_0.bin -l auto --host 127.0.0.1 --port 8080
   --inference-path /v1/audio/transcriptions`). With `local` no Groq key is needed or sent, the
-  request timeout is 300 s, and an unreachable server is an error naming the URL, never a silent
+  request timeout is 300 s, and an unreachable server is an error naming its host and port, never a silent
   fallback to Groq. Both keys are edited in `config.toml` only: `/set` and the model's
   `SetSetting` refuse them, so the model cannot redirect microphone audio.
 - Voice can speak through a local server. `[agent] tts_provider = "system" | "local"` (default

@@ -52,7 +52,7 @@ impl Plan {
     }
 }
 
-fn confirmed(talk: &mut dyn Talk, question: &str) -> bool {
+pub(crate) fn confirmed(talk: &mut dyn Talk, question: &str) -> bool {
     crate::update::asked_yes(&talk.ask(&format!("{question} [y/N] ")))
 }
 
@@ -127,15 +127,19 @@ fn with_model(old: &VoiceServer, desired: &VoiceServer) -> VoiceServer {
     server
 }
 
-fn recognition_server(env: &Env, model: Model, port: u16, secret: &str) -> Option<VoiceServer> {
+pub(crate) fn whisper_program(env: &Env) -> Option<PathBuf> {
     let whisper = env.catalog.whisper.as_ref()?.dir(&env.home);
-    let program = if env.platform == Platform::WindowsX64 {
+    Some(if env.platform == Platform::WindowsX64 {
         whisper.join("Release").join("whisper-server.exe")
     } else {
         whisper
             .join("whisper-bin-ubuntu-x64")
             .join("whisper-server")
-    };
+    })
+}
+
+fn recognition_server(env: &Env, model: Model, port: u16, secret: &str) -> Option<VoiceServer> {
+    let program = whisper_program(env)?;
     let unit = env.catalog.model(model)?;
     let file = unit.parts.first()?.file_name();
     let port = port.to_string();
@@ -414,7 +418,7 @@ fn fetch(
     }
 }
 
-fn megabytes(bytes: u64) -> String {
+pub(crate) fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
@@ -608,7 +612,7 @@ pub async fn install(
 }
 
 #[derive(Default)]
-struct Terminal {
+pub(crate) struct Terminal {
     shown: Option<u64>,
 }
 
@@ -642,7 +646,7 @@ impl Talk for Terminal {
     }
 }
 
-pub async fn console(options: Options) -> Result<(), String> {
+pub(crate) fn environment() -> Result<Env, String> {
     use std::io::IsTerminal;
 
     let home = crate::configs::jumabek_dir()
@@ -653,16 +657,20 @@ pub async fn console(options: Options) -> Result<(), String> {
         let program = installed::program_in(Some(&home), search.as_deref(), name);
         program.is_absolute() || installed::on_path(name, search.as_deref())
     };
-    let env = Env {
+    Ok(Env {
         platform,
-        catalog: Catalog::for_platform(platform),
+        catalog: Catalog::for_platform(platform).revised_for(&home),
         terminal: std::io::stdin().is_terminal(),
         free: bundle::free_space(&home),
         machine: Machine::inspect(),
         player_found: found("ffmpeg") && found("ffplay"),
         threads: configure::threads(std::thread::available_parallelism().map_or(4, |n| n.get())),
         home,
-    };
+    })
+}
+
+pub async fn console(options: Options) -> Result<(), String> {
+    let env = environment()?;
     let checker = Live {
         logs: env.home.join("logs"),
     };

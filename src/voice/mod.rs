@@ -21,6 +21,7 @@ pub mod state;
 pub mod stt;
 pub mod tts;
 pub mod unpack;
+pub mod update;
 pub mod vad;
 pub mod wav;
 

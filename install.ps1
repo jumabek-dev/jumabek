@@ -134,6 +134,62 @@ Write-Host ""
 Step "checking the setup"
 & (Join-Path $BinDir "jumabek.exe") doctor
 
+function Invoke-Voice($jumabek, $arguments, $later) {
+    try {
+        & $jumabek voice @arguments
+        if ($LASTEXITCODE -ne 0) { Warn "voice is not ready, run:  jumabek voice $later" }
+    } catch {
+        Warn "voice is not ready ($($_.Exception.Message)), run:  jumabek voice $later"
+    }
+}
+
+function Step-Voice($jumabek) {
+    $choice = "$env:JUMABEK_VOICE".ToLower()
+    $wanted = $choice -match '^(y|yes|1)$'
+    $refused = $choice -match '^(n|no|0)$'
+    $asking = -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+
+    $record = Join-Path $Home_ "voice\installed.json"
+    if ((Test-Path $record) -and (Select-String -Path $record -SimpleMatch '"component"' -Quiet)) {
+        $known = $false
+        if (-not $refused) {
+            try {
+                & $jumabek voice update --help | Out-Null
+                $known = $LASTEXITCODE -eq 0
+            } catch {
+                $known = $false
+            }
+        }
+        if ($refused) {
+            Say "Voice parts were not updated. To do it:  jumabek voice update"
+        } elseif (-not $known) {
+            Say "This version cannot update the voice parts."
+        } elseif ($asking) {
+            Invoke-Voice $jumabek @("update") "update"
+        } elseif ($Yes -or $wanted) {
+            Invoke-Voice $jumabek @("update", "--yes") "update"
+        } else {
+            Say "To update the voice parts:  jumabek voice update"
+        }
+        return
+    }
+
+    if (-not $wanted -and -not $refused -and $asking) {
+        Say "Sizes and licences are shown before anything is downloaded."
+        $wanted = (Read-Host "  Set up local voice now? [y/N]") -match '^(y|yes|д|да)$'
+    }
+    if (-not $wanted) {
+        Say "Local voice can be set up any time:  jumabek voice setup"
+    } elseif ($asking) {
+        Invoke-Voice $jumabek @("setup") "setup"
+    } else {
+        Invoke-Voice $jumabek @("setup", "--yes") "setup"
+    }
+}
+
+Write-Host ""
+Step-Voice (Join-Path $BinDir "jumabek.exe")
+
 Write-Host ""
 Write-Host "  Run:  jumabek" -ForegroundColor Cyan
 Write-Host "    An API key can be entered any time (hidden):  jumabek secret set llm" -ForegroundColor DarkGray
