@@ -7,7 +7,7 @@
 | `pull_request` | только раннеры GitHub, без секретов |
 | push в `main`, теги, `workflow_dispatch` | `home-win`, `home-linux` (WSL2), `home-mac`, если `SELF_HOSTED=true` |
 | `x86_64-apple-darwin` в релизах | `home-mac` (кросс-компиляция); без `SELF_HOSTED` на `macos-15-intel` |
-| джобы с правом записи, `gate`, `validate`, `cla` | раннеры GitHub |
+| `lint`, джобы с правом записи, `gate`, `validate`, `cla` | раннеры GitHub |
 
 Пока переменная репозитория `SELF_HOSTED` не равна `true`, всё идёт на раннеры GitHub.
 Это же аварийный выключатель, если домашние машины недоступны.

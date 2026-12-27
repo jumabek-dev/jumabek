@@ -20,7 +20,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ${{ fromJSON(vars.SELF_HOSTED == 'true' && github.event_name != 'pull_request' && '["self-hosted","home-linux"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
